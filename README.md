@@ -30,6 +30,21 @@ One command, one password prompt, no reboot: it fast-forwards the checkout, inst
 
 The shell also checks this repo on its own; pending commits appear under Settings → Updates with a one-click "Update & restart".
 
+### If `cae` cannot fast-forward
+
+Older versions can print “up to date” after a failed update. To see the original Git error and retry the latest release, run
+
+```sh
+cd "${CAELESTIA_SHELL_DIR:-$HOME/.config/quickshell/caelestia}" &&
+git fetch --tags origin main &&
+tag=$(git tag --list 'v*' --sort=-v:refname | sed -n '1p') &&
+test -n "$tag" &&
+git merge --ff-only --no-autostash "$tag^{commit}" &&
+./cae
+```
+
+If Git lists files that would be overwritten, inspect them with `git status --short`. To set local edits and untracked files aside, run `git stash push --include-untracked -m "before cae update"` in the checkout, then retry the commands above. The edits stay in `git stash list` for review. A lock, permissions error or diverged history needs a separate fix. Avoid a hard reset, which can discard local changes.
+
 ## If the shell is gone after a system update
 
 Quickshell links against Qt private API, so a Qt patch release can leave the

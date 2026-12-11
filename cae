@@ -181,7 +181,7 @@ restart_shell() {
 # releases API: no rate limit, no token, and a private repo still answers
 # through the user's own git credentials.
 latest_release_tag() {
-    git -C "$SHELL_DIR" tag --list 'v*' --sort=-v:refname | head -1
+    git -C "$SHELL_DIR" tag --list 'v*' --sort=-v:refname | sed -n '1p'
 }
 
 # The release the checkout is sitting on, or empty when it is between releases.
@@ -200,39 +200,34 @@ hand_over_to_the_new_cae() {
     git -C "$SHELL_DIR" diff --quiet "$PREVIOUS_HEAD" HEAD -- cae release.json && return 0
 
     step "this release updates cae itself; starting again with the new one"
-    CAE_HANDED_OVER=1 exec bash "$SHELL_DIR/cae" ${CAE_ARGV[@]+"${CAE_ARGV[@]}"}
+    CAE_HANDED_OVER=1 CAE_PREVIOUS_HEAD="$PREVIOUS_HEAD" exec bash "$SHELL_DIR/cae" ${CAE_ARGV[@]+"${CAE_ARGV[@]}"}
 }
 
 pull_checkout() {
     local behind tag target
     PREVIOUS_HEAD=$(git -C "$SHELL_DIR" rev-parse HEAD)
 
-    if ! git -C "$SHELL_DIR" fetch --quiet --tags --prune --prune-tags origin main 2>/dev/null; then
-        warn "could not reach GitHub; keeping the current checkout"
-        return 0
-    fi
+    git -C "$SHELL_DIR" fetch --quiet --tags --prune --prune-tags origin main ||
+        die "could not fetch releases. The shell was not restarted."
 
     # Releases, not commits: the checkout only ever moves to a tag someone
     # published on purpose, never to whatever happens to be on main.
     tag=$(latest_release_tag)
-    if [[ -z $tag ]]; then
-        step "no published release yet; leaving the checkout where it is"
-        return 0
-    fi
-    target=$(git -C "$SHELL_DIR" rev-parse --verify "$tag^{commit}" 2>/dev/null) || {
-        warn "release $tag does not resolve to a commit; leaving the checkout alone"
-        return 0
-    }
+    [[ -n $tag ]] || die "no release tag found. The shell was not restarted."
+    target=$(git -C "$SHELL_DIR" rev-parse --verify "$tag^{commit}") ||
+        die "release $tag does not resolve to a commit. The shell was not restarted."
 
     behind=$(git -C "$SHELL_DIR" rev-list --count "HEAD..$target")
     if [[ $behind == 0 ]]; then
         step "shell checkout already on the latest release${tag:+ ($tag)}"
-    elif git -C "$SHELL_DIR" merge --ff-only "$target" >/dev/null 2>&1; then
+    elif git -C "$SHELL_DIR" merge --ff-only --no-autostash "$target" >/dev/null; then
         step "updated to $tag ($behind new commit(s)):"
-        git -C "$SHELL_DIR" log --format="       %h %s" "$PREVIOUS_HEAD"..HEAD | head -10
+        git -C "$SHELL_DIR" log -10 --format="       %h %s" "$PREVIOUS_HEAD"..HEAD
         hand_over_to_the_new_cae
     else
-        warn "cannot fast-forward to $tag (local changes?); leaving the checkout alone"
+        warn "cannot fast-forward to $tag in $SHELL_DIR"
+        git -C "$SHELL_DIR" status --short --branch >&2 || true
+        die "resolve the Git error above and run 'cae' again. The shell was not restarted."
     fi
 }
 
@@ -391,11 +386,19 @@ agreed() {
 # --- commands ---------------------------------------------------------------
 
 cmd_update() {
-    PREVIOUS_HEAD=""
     NEW_PACKAGES=()
 
-    say "updating the shell checkout"
-    pull_checkout
+    # A hand-over has already fetched and merged. Keep its rollback point
+    # and build that exact checkout even if another tag appears meanwhile.
+    if [[ ${CAE_HANDED_OVER:-} == 1 ]]; then
+        # Older updaters only pass the flag. Git saved the previous commit
+        # in ORIG_HEAD when their fast-forward succeeded.
+        PREVIOUS_HEAD=${CAE_PREVIOUS_HEAD:-$(git -C "$SHELL_DIR" rev-parse --verify ORIG_HEAD)}
+        unset CAE_PREVIOUS_HEAD CAE_HANDED_OVER
+    else
+        say "updating the shell checkout"
+        pull_checkout
+    fi
 
     say "checking packages"
     if quickshell_broken; then
@@ -441,16 +444,20 @@ cmd_update() {
         # cae-shell is the bar, the launcher and the notifications. Its
         # installer changes nothing, and so restarts nothing, when the build
         # comes out the same as what is installed.
+        local rust_dir output
         for rust_dir in cli tools cae-shell; do
             [[ -x $SHELL_DIR/$rust_dir/install.sh ]] || continue
-            if "$SHELL_DIR/$rust_dir/install.sh" >/dev/null 2>&1; then
+            if output=$("$SHELL_DIR/$rust_dir/install.sh" 2>&1); then
                 step "$rust_dir current"
             elif [[ $rust_dir == cae-shell ]]; then
-                warn "cae-shell did not build; the one already installed stays in charge"
+                printf '%s\n' "$output" >&2
+                die "cae-shell failed to install. Fix the error above and run 'cae' again."
             else
                 warn "$rust_dir did not build; its Python fallback stays in charge"
             fi
         done
+    elif [[ -x $SHELL_DIR/cae-shell/install.sh ]]; then
+        die "cargo is needed to update cae-shell. Install Rust and run 'cae' again."
     fi
 
     if quickshell_broken; then
