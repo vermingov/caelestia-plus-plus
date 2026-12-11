@@ -157,6 +157,9 @@ pub struct Column {
     /// does. Left to the application's own cache they would be kept, decoded,
     /// for as long as the shell runs: every avatar of every message of the day.
     pictures: Pictures,
+    pictures_changed: bool,
+    _clock: Task<()>,
+    _watch: [gpui::Subscription; 2],
 }
 
 fn now() -> i64 {
@@ -171,16 +174,15 @@ impl Column {
         surfaces: WeakEntity<Surfaces>,
         cx: &mut Context<Self>,
     ) -> Column {
-        cx.observe(&feeds.notifs, |column, _, cx| column.hear(cx)).detach();
-        cx.observe(&feeds.settings, |column, _, cx| {
+        let notifications = cx.observe(&feeds.notifs, |column, _, cx| column.hear(cx));
+        let settings = cx.observe(&feeds.settings, |column, _, cx| {
             column.config = logo::notifs_config();
             cx.notify();
-        })
-        .detach();
+        });
 
         // One clock for every "4m" in the column. Nothing here is finer than
         // a minute, so one reading shared by all of them is all it takes.
-        cx.spawn(async move |column, cx| {
+        let clock = cx.spawn(async move |column, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(20)).await;
                 let ticked = column.update(cx, |column, cx| {
@@ -191,13 +193,15 @@ impl Column {
                     break;
                 }
             }
-        })
-        .detach();
+        });
 
         let mut column = Column {
             output,
             display,
             pictures: Pictures::new(cx),
+            pictures_changed: true,
+            _clock: clock,
+            _watch: [notifications, settings],
             feeds: feeds.clone(),
             surfaces,
             config: logo::notifs_config(),
@@ -217,14 +221,21 @@ impl Column {
 
     /// Brings what is drawn into line with what the server says there is.
     fn hear(&mut self, cx: &mut Context<Self>) {
-        let feed = self.feeds.notifs.read(cx).value.clone();
+        let feed = &self.feeds.notifs.read(cx).value;
         let here = !feed.centre.is_empty() && feed.centre == self.output;
+        self.pictures_changed = true;
+        self.centre.unfolded.retain(|app| feed.list.iter().any(|n| n.app_name == *app));
+        self.pulls.retain(|what, _| match what {
+            What::Toast(_) => true, // May still be animating out.
+            What::Row(id) => feed.list.iter().any(|n| n.id == *id),
+            What::Group(app) => feed.list.iter().any(|n| n.app_name == *app),
+        });
 
         // Nothing pops up beside an open centre. The pane is glass, and
         // toasts leaving behind it would show through it.
-        let popups: Vec<&Notification> = feed.list.iter().filter(|notif| notif.popup && !here).collect();
-        self.waiting = popups.len().saturating_sub(MOST_TOASTS);
-        let shown = &popups[..popups.len().min(MOST_TOASTS)];
+        let mut popups = feed.list.iter().filter(|notif| notif.popup && !here);
+        let shown: Vec<_> = popups.by_ref().take(MOST_TOASTS).collect();
+        self.waiting = popups.count();
 
         for toast in &mut self.toasts {
             match shown.iter().find(|notif| notif.id == toast.notif.id) {
@@ -268,11 +279,20 @@ impl Column {
 
     /// Drops what has finished leaving, and says whether anything is left.
     fn sweep(&mut self) -> bool {
+        let before = (self.toasts.len(), self.centre.drawn);
         self.toasts.retain(|toast| !(toast.leaving && !toast.still_moving()));
         if !self.centre.open && self.centre.aside.is_some_and(|aside| aside.done()) {
             self.centre.drawn = false;
         }
-        self.pulls.retain(|_, pull| !pull.done() || pull.target() != 0.);
+        self.pictures_changed |= before != (self.toasts.len(), self.centre.drawn);
+        self.pulls.retain(|what, pull| {
+            if let What::Toast(id) = what
+                && !self.toasts.iter().any(|toast| toast.notif.id == *id)
+            {
+                return false;
+            }
+            !pull.done() || pull.target() != 0.
+        });
         self.copied.retain(|_, when| when.elapsed() < Duration::from_secs(3));
         !self.toasts.is_empty() || self.centre.drawn
     }
@@ -388,10 +408,10 @@ impl Column {
         }
     }
 
-    pub(super) fn copy(&mut self, notif: &Notification, cx: &mut Context<Self>) {
-        let text = if notif.body.is_empty() { notif.summary.clone() } else { markup::plain(&notif.body) };
+    pub(super) fn copy(&mut self, id: u32, body: &str, summary: &str, cx: &mut Context<Self>) {
+        let text = if body.is_empty() { summary.to_string() } else { markup::plain(body) };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.copied.insert(notif.id, Instant::now());
+        self.copied.insert(id, Instant::now());
         cx.notify();
 
         // The button says it worked, and then stops saying so.
@@ -458,13 +478,18 @@ impl Render for Column {
         let column = cx.weak_entity();
         let (moved, let_go) = (column.clone(), column);
 
-        let feed = &self.feeds.notifs.read(cx).value.list;
-        let shown: Vec<PathBuf> = (self.toasts.iter().map(|toast| &toast.notif).chain(feed))
-            .flat_map(|notif| [&notif.image, &notif.app_icon])
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .collect();
-        self.pictures.keep_only(shown, window, cx);
+        // A centre shows one avatar per group. A closed centre should keep
+        // none of the history decoded, even during a steady stream of toasts.
+        let mut shown = self.pictures_changed.then(Vec::new);
+        let centre = self.centre.drawn.then(|| self.centre(cx, shown.as_mut()));
+        if let Some(mut shown) = shown {
+            shown.extend(self.toasts.iter()
+                .flat_map(|toast| [&toast.notif.image, &toast.notif.app_icon])
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from));
+            self.pictures.keep_only(shown, window, cx);
+            self.pictures_changed = false;
+        }
 
         let toasts: Vec<AnyElement> = self.toasts.iter().map(|toast| self.toast(toast, cx)).collect();
         let waiting = self.waiting;
@@ -487,7 +512,7 @@ impl Render for Column {
                         </div>
                     })}
                 </div>
-                {...self.centre.drawn.then(|| self.centre(cx))}
+                {...centre}
                 {pointer::see_out()}
                 // Last, so that everything above has said where it is.
                 <canvas

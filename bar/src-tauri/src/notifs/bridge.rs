@@ -12,6 +12,7 @@
 //! it changes.
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -23,9 +24,18 @@ pub fn socket_path() -> PathBuf {
     runtime.join("caelestia-notifs.sock")
 }
 
-/// Everyone currently listening. A client that has gone away is found out the
-/// next time something is written to it, and dropped then.
+/// Everyone currently listening. A command-only client may disconnect
+/// without causing any feed update that would otherwise prune the writers.
 type Clients = Arc<Mutex<Vec<UnixStream>>>;
+
+fn connected(stream: &UnixStream) -> bool {
+    // EOF on its own can also mean a subscriber closed only its write half
+    // and still wants updates. POLLHUP means the other end is gone.
+    let mut fd = libc::pollfd { fd: stream.as_raw_fd(), events: 0, revents: 0 };
+    // SAFETY: fd is a single live pollfd and the stream is borrowed throughout.
+    unsafe { libc::poll(&mut fd, 1, 0) };
+    fd.revents & libc::POLLHUP == 0
+}
 
 pub(super) fn listen(notifs: Notifs) {
     let path = socket_path();
@@ -44,8 +54,11 @@ pub(super) fn listen(notifs: Notifs) {
 
     let listening = clients.clone();
     notifs.on_change(move |feed| {
-        let Ok(line) = serde_json::to_string(feed) else { return };
         let Ok(mut clients) = listening.lock() else { return };
+        if clients.is_empty() {
+            return;
+        }
+        let Ok(line) = serde_json::to_string(feed) else { return };
         clients.retain_mut(|client| writeln!(client, "{line}").is_ok());
     });
 
@@ -67,10 +80,14 @@ fn greet(notifs: &Notifs, clients: &Clients, mut stream: UnixStream) {
         clients.push(stream);
     }
 
+    let clients = clients.clone();
     let notifs = notifs.clone();
     std::thread::spawn(move || {
         for line in BufReader::new(reader).lines().map_while(Result::ok) {
             obey(&notifs, line.trim());
+        }
+        if let Ok(mut clients) = clients.lock() {
+            clients.retain(connected);
         }
     });
 }
@@ -106,6 +123,15 @@ fn focused_output() -> String {
 mod tests {
     use super::*;
     use crate::notifs::{store::Store, Notification};
+
+    #[test]
+    fn a_read_only_subscriber_stays_until_it_disconnects() {
+        let (client, writer) = UnixStream::pair().unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(connected(&writer));
+        drop(client);
+        assert!(!connected(&writer));
+    }
 
     fn server_with_two() -> (Notifs, u32) {
         let notifs = Notifs::with_store(Store::nowhere());

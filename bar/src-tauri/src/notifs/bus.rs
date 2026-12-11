@@ -6,6 +6,7 @@
 //! name, which on a real desktop is the hard part.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
@@ -146,9 +147,8 @@ fn run(notifs: Notifs) -> zbus::Result<()> {
         .serve_at(PATH, Server { notifs: notifs.clone() })?
         .build()?;
 
-    if let Ok(mut slot) = notifs.bus.lock() {
-        *slot = Some(connection.clone());
-    }
+    let connection = Arc::new(connection);
+    let _ = notifs.inner.bus.set(Arc::downgrade(&connection));
 
     // Asked for without `DoNotQueue`: if something else holds the name this
     // joins the queue for it, and is handed it the moment the holder lets go

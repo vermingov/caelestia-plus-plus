@@ -28,8 +28,8 @@ pub mod window;
 pub use bridge::socket_path;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -140,11 +140,9 @@ struct State {
     /// The last id handed out. The spec wants them non-zero and unique for
     /// the life of the server.
     last_id: u32,
-    /// One counter per toast, bumped whenever its clock is restarted or
-    /// stopped. A timer thread that wakes to find a different number has been
-    /// superseded — the pointer came to rest on the toast, or it was replaced
-    /// — and does nothing.
-    clocks: HashMap<u32, u64>,
+    /// One deadline per timed popup. Replacing a progress notification
+    /// overwrites its deadline, even when the previous one was hours away.
+    clocks: HashMap<u32, Instant>,
 }
 
 impl State {
@@ -165,16 +163,17 @@ type Listener = Box<dyn Fn(&Feed) + Send + 'static>;
 /// The server, as everything outside this module holds it.
 #[derive(Clone)]
 pub struct Notifs {
-    state: Arc<Mutex<State>>,
-    /// Where the history is kept. A field rather than a constant because a
-    /// test that wrote to the real one would throw away the notifications on
-    /// the machine it ran on — which is exactly what it did before this was
-    /// a field.
+    inner: Arc<Shared>,
+}
+
+struct Shared {
+    state: Mutex<State>,
     store: store::Store,
-    /// Told whenever anything changes: the windows, and the shell's bridge.
-    listeners: Arc<Mutex<Vec<Listener>>>,
-    /// Held so a click on a toast can answer the sender.
-    bus: Arc<Mutex<Option<zbus::blocking::Connection>>>,
+    listeners: Mutex<Vec<Listener>>,
+    /// The connection owns the bus interface, which holds a Notifs itself.
+    bus: OnceLock<Weak<zbus::blocking::Connection>>,
+    /// Wakes the single timer when a new deadline might come first.
+    timer: OnceLock<mpsc::SyncSender<()>>,
 }
 
 fn now_ms() -> i64 {
@@ -231,39 +230,44 @@ impl Notifs {
             ..State::default()
         };
         Notifs {
-            state: Arc::new(Mutex::new(state)),
-            store,
-            listeners: Arc::new(Mutex::new(Vec::new())),
-            bus: Arc::new(Mutex::new(None)),
+            inner: Arc::new(Shared {
+                state: Mutex::new(state),
+                store,
+                listeners: Mutex::new(Vec::new()),
+                bus: OnceLock::new(),
+                timer: OnceLock::new(),
+            }),
         }
     }
 
     /// Adds somewhere for change notifications to go.
     pub fn on_change(&self, listener: impl Fn(&Feed) + Send + 'static) {
-        if let Ok(mut listeners) = self.listeners.lock() {
+        if let Ok(mut listeners) = self.inner.listeners.lock() {
             listeners.push(Box::new(listener));
         }
     }
 
     pub fn feed(&self) -> Feed {
-        self.state.lock().map(|state| state.feed()).unwrap_or_default()
+        self.inner.state.lock().map(|state| state.feed()).unwrap_or_default()
     }
 
     /// Runs one change against the state and tells everybody about it.
     ///
-    /// `change` answers whether it changed anything. The feed is built under
-    /// the same lock the change was made under, so a change and the news of
-    /// it cannot interleave with another change.
+    /// Serialize updates through delivery. A short timeout could otherwise
+    /// arrive at the listeners before its own notification, or race it for
+    /// the store's temporary file. Readers can still see the current state
+    /// while the feed is being saved and sent.
     fn update(&self, change: impl FnOnce(&mut State) -> bool) {
+        let listeners = self.inner.listeners.lock();
         let feed = {
-            let Ok(mut state) = self.state.lock() else { return };
+            let Ok(mut state) = self.inner.state.lock() else { return };
             if !change(&mut state) {
                 return;
             }
             state.feed()
         };
-        self.store.save(&feed.list);
-        if let Ok(listeners) = self.listeners.lock() {
+        self.inner.store.save(&feed.list);
+        if let Ok(listeners) = listeners {
             for listener in listeners.iter() {
                 listener(&feed);
             }
@@ -271,7 +275,7 @@ impl Notifs {
     }
 
     pub fn set_dnd(&self, on: bool) {
-        self.store.save_dnd(on);
+        self.inner.store.save_dnd(on);
         self.update(|state| {
             state.dnd = on;
             // Turning it on clears what is already on screen: the point of
@@ -279,13 +283,14 @@ impl Notifs {
             // toasts up would be a strange way to honour that.
             if on {
                 state.list.iter_mut().for_each(|notif| notif.popup = false);
+                state.clocks.clear();
             }
             true
         });
     }
 
     pub fn toggle_dnd(&self) {
-        let on = self.state.lock().map(|state| state.dnd).unwrap_or(false);
+        let on = self.inner.state.lock().map(|state| state.dnd).unwrap_or(false);
         self.set_dnd(!on);
     }
 
@@ -303,6 +308,7 @@ impl Notifs {
             state.centre = output.to_string();
             if !output.is_empty() {
                 state.list.iter_mut().for_each(|notif| notif.popup = false);
+                state.clocks.clear();
                 state.unseen = 0;
             }
             true
@@ -310,7 +316,7 @@ impl Notifs {
     }
 
     pub fn toggle_centre(&self, output: &str) {
-        let open = self.state.lock().map(|state| !state.centre.is_empty()).unwrap_or(false);
+        let open = self.inner.state.lock().map(|state| !state.centre.is_empty()).unwrap_or(false);
         self.set_centre(if open { "" } else { output });
     }
 
@@ -347,8 +353,14 @@ impl Notifs {
     pub fn close_app(&self, app_name: &str) {
         let mut closed = Vec::new();
         self.update(|state| {
-            closed = state.list.iter().filter(|n| n.app_name == app_name).map(|n| n.id).collect();
-            state.list.retain(|n| n.app_name != app_name);
+            state.list.retain(|n| {
+                if n.app_name != app_name {
+                    return true;
+                }
+                state.clocks.remove(&n.id);
+                closed.push(n.id);
+                false
+            });
             !closed.is_empty()
         });
         for id in closed {
@@ -376,6 +388,7 @@ impl Notifs {
     /// well, and the sender is told why.
     pub fn invoke(&self, id: u32, action: &str) {
         let resident = self
+            .inner
             .state
             .lock()
             .ok()
@@ -399,21 +412,25 @@ impl Notifs {
     where
         B: serde::Serialize + zbus::zvariant::DynamicType,
     {
-        let Ok(bus) = self.bus.lock() else { return };
-        let Some(connection) = bus.as_ref() else { return };
+        let Some(connection) = self.inner.bus.get().and_then(Weak::upgrade) else { return };
         let _ = connection.emit_signal(None::<()>, bus::PATH, bus::NAME, signal, body);
     }
 
     /// Takes one notification from the bus into the history.
-    fn accept(&self, mut notif: Notification, replaces: u32) -> u32 {
-        let moment = Moment::now();
+    fn accept(&self, notif: Notification, replaces: u32) -> u32 {
+        self.accept_at(notif, replaces, &Moment::now())
+    }
+
+    fn accept_at(&self, mut notif: Notification, replaces: u32, moment: &Moment) -> u32 {
         let mut id = 0;
+        let mut timed = false;
 
         self.update(|state| {
             // Replacing keeps the id, which is how a progress notification
             // updates in place instead of stacking up.
             id = if replaces != 0 && state.list.iter().any(|n| n.id == replaces) {
                 state.list.retain(|n| n.id != replaces);
+                state.clocks.remove(&replaces);
                 replaces
             } else {
                 state.last_id = state.last_id.wrapping_add(1).max(1);
@@ -429,46 +446,83 @@ impl Notifs {
                 state.unseen += 1;
             }
 
-            state.list.insert(0, notif.clone());
-            // Anything the sender marked transient is shown and forgotten;
-            // it never belonged in a history.
-            state.list.retain(|n| !n.transient || n.id == id);
-            state.list.truncate(MAX_HISTORY);
+            // Drop old transients and their deadlines before inserting this one.
+            state.list.retain(|n| {
+                if n.transient {
+                    state.clocks.remove(&n.id);
+                }
+                !n.transient
+            });
+            if state.list.len() == MAX_HISTORY {
+                if let Some(oldest) = state.list.pop() {
+                    state.clocks.remove(&oldest.id);
+                }
+            }
+            // Install the new deadline with the popup. Starting it after
+            // notifying listeners could undo a hold or a replacement.
+            if let Some(after) = moment.lifetime(&notif) {
+                state.clocks.insert(id, Instant::now() + after);
+                timed = true;
+            }
+            state.list.insert(0, notif);
             true
         });
 
-        self.start_clock(id, &moment);
+        if timed {
+            self.wake_timer();
+        }
         id
     }
 
-    /// Starts the countdown that takes a toast off the screen.
-    ///
-    /// A thread rather than a timer wheel: notifications arrive a few a
-    /// minute, not a few a millisecond.
     fn start_clock(&self, id: u32, moment: &Moment) {
-        let Ok(mut state) = self.state.lock() else { return };
+        let Ok(mut state) = self.inner.state.lock() else { return };
         let Some(after) = state.list.iter().find(|n| n.id == id).and_then(|n| moment.lifetime(n)) else {
             return;
         };
-        let clock = state.clocks.entry(id).or_insert(0);
-        *clock += 1;
-        let started = *clock;
+        state.clocks.insert(id, Instant::now() + after);
         drop(state);
-
-        let notifs = self.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(after);
-            notifs.expire(id, started);
-        });
+        self.wake_timer();
     }
 
-    /// Stops the countdown: the pointer has come to rest on the toast, and
-    /// taking away something that is being read is rude.
-    pub fn hold(&self, id: u32) {
-        if let Ok(mut state) = self.state.lock() {
-            if let Some(clock) = state.clocks.get_mut(&id) {
-                *clock += 1;
+    fn wake_timer(&self) {
+        // A single pending wakeup covers any number of changes. The worker
+        // reads the current deadlines under the same lock as the list.
+        let wake = self.inner.timer.get_or_init(|| {
+            let (wake, changes) = mpsc::sync_channel(1);
+            let server = Arc::downgrade(&self.inner);
+            std::thread::spawn(move || Self::run_timer(server, changes));
+            wake
+        });
+        let _ = wake.try_send(());
+    }
+
+    fn run_timer(server: Weak<Shared>, changes: mpsc::Receiver<()>) {
+        while let Some(inner) = server.upgrade() {
+            let Ok(state) = inner.state.lock() else { return };
+            let next = state.clocks.values().min().copied();
+            drop(state);
+            let now = Instant::now();
+            if next.is_some_and(|due| due <= now) {
+                let dismiss = crate::logo::notifs_config().expire || crate::hypr::fullscreen_focused();
+                Notifs { inner }.expire(now, dismiss);
+                continue;
             }
+
+            // Never keep the server alive while sleeping. Dropping its
+            // last handle disconnects the channel and ends the worker.
+            drop(inner);
+            if let Some(deadline) = next {
+                let _ = changes.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            } else if changes.recv().is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Keep a toast under the pointer up until it is released.
+    pub fn hold(&self, id: u32) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.clocks.remove(&id);
         }
     }
 
@@ -478,21 +532,22 @@ impl Notifs {
         self.start_clock(id, &Moment::now());
     }
 
-    /// The end of a toast's time on screen — unless its clock was restarted
-    /// or stopped while this thread slept.
-    ///
-    /// The toast goes; the notification does not. It drops into the list and
-    /// waits to be read, which is what the shell's server did and why a
-    /// history exists at all. With `expire` off a toast outstays its clock,
-    /// except over a fullscreen window, where nothing may sit for ever.
-    fn expire(&self, id: u32, started: u64) {
-        let current = self.state.lock().ok().and_then(|state| state.clocks.get(&id).copied());
-        if current != Some(started) {
-            return;
-        }
-        if crate::logo::notifs_config().expire || crate::hypr::fullscreen_focused() {
-            self.dismiss_popup(id);
-        }
+    /// Check the deadlines again under the lock. A toast may have been
+    /// replaced or held while we were reading the fullscreen policy.
+    fn expire(&self, now: Instant, dismiss: bool) {
+        self.update(|state| {
+            let mut changed = false;
+            for notif in &mut state.list {
+                if state.clocks.get(&notif.id).is_some_and(|&due| due <= now) {
+                    state.clocks.remove(&notif.id);
+                    if dismiss && notif.popup {
+                        notif.popup = false;
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        });
     }
 }
 
@@ -668,6 +723,80 @@ mod tests {
         unspecified.expire_timeout = -1;
         let watching = Moment { fullscreen: true, config: crate::logo::NotifsConfig::default() };
         assert!(watching.lifetime(&unspecified) < moment.lifetime(&unspecified));
+    }
+
+    fn timed() -> Notification {
+        Notification { expire_timeout: 3_600_000, ..sample("progress") }
+    }
+
+    #[test]
+    fn progress_replacements_share_one_deadline_and_release_the_server() {
+        let notifs = server();
+        let moment = Moment { fullscreen: false, config: crate::logo::NotifsConfig::default() };
+        let id = notifs.accept_at(timed(), 0, &moment);
+        for _ in 0..1_000 {
+            assert_eq!(notifs.accept_at(timed(), id, &moment), id);
+        }
+        assert_eq!(notifs.inner.state.lock().unwrap().clocks.len(), 1);
+        assert_eq!(notifs.feed().list.len(), 1);
+
+        // The listener must be dropped now, even with an hour still to go.
+        let (sent, received) = mpsc::channel();
+        notifs.on_change(move |_| {
+            let _ = sent.send(());
+        });
+        drop(notifs);
+        assert_eq!(received.recv_timeout(Duration::from_secs(2)), Err(mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn a_replaced_or_held_toast_ignores_its_old_deadline() {
+        let notifs = server();
+        let moment = Moment { fullscreen: false, config: crate::logo::NotifsConfig::default() };
+        let soon = Notification { expire_timeout: 60_000, ..timed() };
+        let id = notifs.accept_at(soon, 0, &moment);
+        let first = notifs.inner.state.lock().unwrap().clocks[&id];
+
+        notifs.accept_at(timed(), id, &moment);
+        notifs.expire(first, true);
+        assert!(notifs.feed().list[0].popup);
+        let later = notifs.inner.state.lock().unwrap().clocks[&id];
+        notifs.hold(id);
+        notifs.expire(later, true);
+        assert!(notifs.feed().list[0].popup);
+
+        notifs.accept_at(timed(), id, &moment);
+        notifs.accept_at(sample("sticky"), id, &moment);
+        assert!(notifs.inner.state.lock().unwrap().clocks.is_empty());
+        assert!(notifs.feed().list[0].popup);
+    }
+
+    #[test]
+    fn deadlines_belong_only_to_live_popups() {
+        let notifs = server();
+        let moment = Moment { fullscreen: false, config: crate::logo::NotifsConfig::default() };
+        let count = || notifs.inner.state.lock().unwrap().clocks.len();
+        let transient = Notification { transient: true, ..timed() };
+        notifs.accept_at(transient, 0, &moment);
+        for _ in 0..MAX_HISTORY + 5 {
+            notifs.accept_at(timed(), 0, &moment);
+        }
+        assert_eq!(count(), MAX_HISTORY);
+        notifs.close_app("test");
+        assert_eq!(count(), 0);
+
+        notifs.accept_at(timed(), 0, &moment);
+        notifs.set_centre("eDP-1");
+        assert_eq!(count(), 0);
+        notifs.set_centre("");
+        notifs.accept_at(timed(), 0, &moment);
+        notifs.set_dnd(true);
+        assert_eq!(count(), 0);
+        notifs.set_dnd(false);
+        notifs.accept_at(timed(), 0, &moment);
+        notifs.expire(Instant::now() + Duration::from_secs(3_601), false);
+        assert_eq!(count(), 0);
+        assert!(notifs.feed().list[0].popup, "expiry disabled");
     }
 
     #[test]

@@ -16,9 +16,10 @@ use crate::ui::rsx;
 
 impl Column {
     /// The close button, the sender's own buttons, and copy.
-    pub(super) fn actions(&self, notif: &Notification, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn actions(&self, notif: &Notification, cx: &Context<Self>) -> impl IntoElement + use<> {
         let id = notif.id;
-        let (closing, copying) = (self.feeds.server.clone(), notif.clone());
+        let closing = self.feeds.server.clone();
+        let (body, summary) = (notif.body.clone(), notif.summary.clone());
         let copied = self.copied.contains_key(&id);
         // A press on a button is not the start of a drag of what it is on.
         let own = |_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation();
@@ -46,7 +47,7 @@ impl Column {
                     base={round(if copied { "inventory" } else { "content_copy" }, false)}
                     id={("copy", id as usize)}
                     onMouseDown={(MouseButton::Left, own)}
-                    onClick={cx.listener(move |column, _, _, cx| column.copy(&copying, cx))}
+                    onClick={cx.listener(move |column, _, _, cx| column.copy(id, &body, &summary, cx))}
                 />
             </div>
         }

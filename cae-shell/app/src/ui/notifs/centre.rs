@@ -1,6 +1,9 @@
 //! The centre: everything that has arrived and not been dealt with, under
 //! the name of whoever sent it.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
 use cae_core::notifs::{Notification, reason};
 use gpui::{
     AnyElement, App, Context, FontWeight, IntoElement, MouseButton, MouseDownEvent, SharedString, Styled, Window, div,
@@ -16,9 +19,9 @@ use crate::ui::glyph::glyph;
 use crate::ui::rsx;
 
 impl Column {
-    fn row(&self, notif: &Notification, expanded: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn row(&self, notif: &Notification, expanded: bool, cx: &Context<Self>) -> AnyElement {
         let id = notif.id;
-        let excerpt = markup::plain(&notif.body);
+        let excerpt = if expanded { String::new() } else { markup::plain(&notif.body) };
         let closing = self.feeds.server.clone();
         rsx! {
             <div
@@ -47,7 +50,7 @@ impl Column {
                     </div>
                     {...(!expanded && !excerpt.is_empty()).then(|| rsx! {
                         <div class="flex-1 min-w-[0px] truncate" text_color={theme::text_faint()}>
-                            {SharedString::from(excerpt.clone())}
+                            {SharedString::from(excerpt)}
                         </div>
                     })}
                     {...expanded.then(|| parts::time(notif.time, self.now))}
@@ -60,7 +63,10 @@ impl Column {
     }
 
     /// Everything one application sent, under its name. Newest first.
-    fn group(&self, index: usize, app: &str, notifs: &[&Notification], cx: &mut Context<Self>) -> AnyElement {
+    fn group(
+        &self, index: usize, app: &str, notifs: &[&Notification], cx: &Context<Self>,
+        shown: Option<&mut Vec<PathBuf>>,
+    ) -> AnyElement {
         let newest = notifs[0];
         let expanded = self.centre.unfolded.contains(app);
         let listed = if expanded { notifs.len() } else { (self.config.group_preview_num.max(1) as usize).min(notifs.len()) };
@@ -70,6 +76,9 @@ impl Column {
         let urgency = notifs.iter().map(|notif| notif.urgency).max().unwrap_or(1);
         let image = notifs.iter().find(|notif| !notif.image.is_empty()).map_or("", |notif| notif.image.as_str());
         let app_icon = notifs.iter().find(|notif| !notif.app_icon.is_empty()).map_or("", |notif| notif.app_icon.as_str());
+        if let Some(shown) = shown {
+            shown.extend([image, app_icon].into_iter().filter(|s| !s.is_empty()).map(PathBuf::from));
+        }
 
         let name = if app.is_empty() { "Unknown" } else { app };
         let (pressed, flipped, toggled, closing) = (app.to_string(), app.to_string(), app.to_string(), self.feeds.server.clone());
@@ -135,8 +144,8 @@ impl Column {
         .into_any_element()
     }
 
-    pub(super) fn centre(&self, cx: &mut Context<Self>) -> AnyElement {
-        let feed = self.feeds.notifs.read(cx).value.clone();
+    pub(super) fn centre(&self, cx: &Context<Self>, mut shown: Option<&mut Vec<PathBuf>>) -> AnyElement {
+        let feed = &self.feeds.notifs.read(cx).value;
         let count = feed.list.len();
         let title = match count {
             0 => "Notifications".to_string(),
@@ -148,11 +157,14 @@ impl Column {
         // list is newest first, so the first sight of an application is its
         // newest.
         let mut groups: Vec<(&str, Vec<&Notification>)> = Vec::new();
+        let mut positions = HashMap::new();
         for notif in &feed.list {
-            match groups.iter_mut().find(|(app, _)| *app == notif.app_name) {
-                Some((_, notifs)) => notifs.push(notif),
-                None => groups.push((notif.app_name.as_str(), vec![notif])),
-            }
+            let app = notif.app_name.as_str();
+            let index = *positions.entry(app).or_insert_with(|| {
+                groups.push((app, Vec::new()));
+                groups.len() - 1
+            });
+            groups[index].1.push(notif);
         }
 
         let (dnd, quietening, clearing) = (feed.dnd, self.feeds.server.clone(), self.feeds.server.clone());
@@ -202,7 +214,7 @@ impl Column {
                         // without the scroller clipping it against the text.
                         <div id="groups" class="flex flex-col flex-1 gap-[16px] min-h-[0px] mx-[-8px] px-[8px] pt-[2px] pb-[8px] overflow-y-scroll">
                             {for (index, (app, notifs)) in groups.iter().enumerate() {
-                                {self.group(index, app, notifs, cx)}
+                                {self.group(index, app, notifs, cx, shown.as_deref_mut())}
                             }}
                         </div>
                     }
