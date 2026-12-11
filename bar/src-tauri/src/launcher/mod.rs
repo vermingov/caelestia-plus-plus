@@ -188,6 +188,18 @@ pub struct Results {
 /// the one thing it may not do.
 impl Launcher {
     pub fn search(&self, query: &str) -> Results {
+        let mut results = self.search_without_previews(query);
+        if results.mode == "wallpapers" {
+            for entry in &mut results.entries {
+                entry.preview = wallpapers::preview_for(&entry.id);
+            }
+        }
+        results
+    }
+
+    /// The native launcher requests only visible thumbnails in the background.
+    /// Ranking wallpapers must not hash the entire result set on each key.
+    pub fn search_without_previews(&self, query: &str) -> Results {
         let (mode, argument) = modes::parse(query, &self.config);
 
         let entries = match mode {
@@ -352,7 +364,6 @@ fn wallpaper_entries(launcher: &Launcher, query: &str) -> Vec<Entry> {
             id: wallpaper.path.clone(),
             name: wallpaper.name.clone(),
             comment: wallpaper.category.clone(),
-            preview: wallpapers::preview_for(&wallpaper.path),
             trailing: "Wallpaper".to_string(),
             marked: wallpaper.path == launcher.current_wallpaper,
             ..Entry::default()

@@ -166,15 +166,27 @@ pub fn runs(body: &str) -> Vec<Run> {
     out
 }
 
-/// The same body as one line of plain text, for the folded preview.
-pub fn plain(body: &str) -> String {
-    let text: String = runs(body).into_iter().map(|run| run.text).collect();
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Collapse the decoded text for a preview or a copy. Escaped angle brackets
+/// are plain characters at this point and must never be parsed a second time.
+pub fn one_line(text: &str) -> String {
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    line
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plain(body: &str) -> String {
+        let text: String = runs(body).into_iter().map(|run| run.text).collect();
+        one_line(&text)
+    }
 
     #[test]
     fn styling_is_carried_and_tags_are_not() {

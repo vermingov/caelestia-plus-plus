@@ -9,12 +9,12 @@ use cae_core::launcher::config::Config;
 use cae_core::launcher::{schemes, variants, wallpapers};
 use cae_core::{scheme, thumbs};
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ObjectFit, PathPromptOptions, Pixels, Render,
-    RetainAllImageCache, SharedString, Window, div, img, prelude::*, px, rgb, rgba,
+    AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, IntoElement, ObjectFit, PathBuilder, PathPromptOptions,
+    Pixels, Render, RetainAllImageCache, SharedString, Window, canvas, div, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgb,
 };
 
 use super::super::Page;
-use super::super::frame::Reach;
+use super::super::frame::{Reach, page_width};
 use super::super::list::ListPage;
 use super::super::rows::{button, chosen_mark, nothing, page, pick, pressable, row, rule, section_title};
 use super::super::schema;
@@ -30,10 +30,11 @@ const SETTLED: Duration = Duration::from_millis(1600);
 const AT_ONCE: usize = 4;
 
 const GAP: Pixels = px(12.);
-const ACROSS: usize = 3;
 
-fn tile_width() -> Pixels {
-    (super::super::rows::COLUMN - GAP * (ACROSS - 1) as f32) / ACROSS as f32
+fn tile_width(window: &Window) -> Pixels {
+    let width = page_width(window);
+    let columns = if width >= px(600.) { 3. } else { 2. };
+    (width - GAP * (columns - 1.)) / columns
 }
 
 fn file_name(path: &str) -> String {
@@ -49,8 +50,44 @@ fn picture(source: Option<&PathBuf>, width: Pixels, height: Pixels) -> gpui::Div
     rsx! {
         <div class="flex flex-none items-center justify-center" w={width} h={height} rounded={ROUNDED} bg={theme::white(0.04)} shadow={theme::edge(0.05)}>
             {...source.map(|source| rsx! {
-                <img src={source.clone()} class="flex-none size-full" rounded={ROUNDED} object_fit={ObjectFit::Cover} />
+                <img src={source.clone()} class="flex-none" w={width} h={height} rounded={ROUNDED} object_fit={ObjectFit::Cover} />
             })}
+        </div>
+    }
+}
+
+/// A small landscape in the current scheme when there is no wallpaper.
+/// Draw the hills at the preview size, with the same corners as a picture.
+fn landscape() -> gpui::Div {
+    let sky = linear_gradient(180., linear_color_stop(theme::accent_tint(0.17), 0.), linear_color_stop(theme::accent_tint(0.60), 1.));
+    rsx! {
+        <div class="relative size-full" rounded={ROUNDED} bg={sky}>
+            <div class="absolute size-[30px] rounded-full" left={gpui::relative(0.68)} top={gpui::relative(0.2)} bg={theme::accent()} />
+            <canvas
+                class="absolute size-full"
+                prepaint={|_, _, _| ()}
+                paint={|bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+                    let at = |x: f32, y: f32| point(bounds.origin.x + bounds.size.width * x, bounds.origin.y + bounds.size.height * y);
+                    let (left, right) = (at(0., 1.), at(1., 1.));
+                    for (start, high, low, end, opacity) in [
+                        (0.54, 0.12, 1.04, 0.48, 0.18),
+                        (0.62, 1.06, 0.21, 0.56, 0.26),
+                        (0.72, 0.53, 1.09, 0.71, 0.38),
+                    ] {
+                        let mut path = PathBuilder::fill();
+                        path.move_to(at(0., start));
+                        path.cubic_bezier_to(at(1., end), at(0.30, high), at(0.68, low));
+                        path.line_to(point(right.x, right.y - ROUNDED));
+                        path.curve_to(point(right.x - ROUNDED, right.y), right);
+                        path.line_to(point(left.x + ROUNDED, left.y));
+                        path.curve_to(point(left.x, left.y - ROUNDED), left);
+                        path.close();
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, theme::black(opacity));
+                        }
+                    }
+                }}
+            />
         </div>
     }
 }
@@ -66,7 +103,7 @@ pub struct Look {
 
 impl Look {
     pub fn new(reach: &Reach, window: &mut Window, cx: &mut Context<Self>) -> Look {
-        cx.observe(&reach.store, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &reach.store);
         let rest = cx.new(|cx| ListPage::new(schema::LOOK, reach, window, cx));
         let mut look = Look {
             reach: reach.clone(),
@@ -107,7 +144,7 @@ impl Look {
 }
 
 impl Render for Look {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = self.reach.store.read(cx).flag(super::super::store::shell("background.wallpaperEnabled"), true);
         let name = match (&self.wallpaper, shown) {
             (_, false) => "The wallpaper is switched off".to_string(),
@@ -119,18 +156,19 @@ impl Render for Look {
         let preview = self.preview.as_ref().filter(|_| shown);
         let (dark, nav) = (self.set.is_dark(), self.reach.nav.clone());
         let to_colours = nav.clone();
+        let width = (page_width(window) * 0.43).clamp(px(168.), px(304.));
 
         rsx! {
             <div base={page()} class="pb-[0px]" image_cache={self.images.clone()}>
-                <div class="flex flex-none items-center gap-[22px] pt-[4px] pb-[18px]">
-                    <div base={picture(preview, px(288.), px(180.))} text_color={theme::text_faint()}>
-                        {...preview.is_none().then(|| glyph("hide_image", px(24.)))}
+                <div class="flex flex-none items-center gap-[24px] pt-[4px] pb-[18px]">
+                    <div base={picture(preview, width, width * 0.625)}>
+                        {...preview.is_none().then(landscape)}
                     </div>
                     <div class="flex flex-col flex-1 gap-[5px] min-w-[0px]">
-                        <div class="truncate" text_size={px(15.)} font_weight={FontWeight::MEDIUM}>{name}</div>
-                        <div class="truncate pb-[10px]" text_size={px(12.)} text_color={theme::text_faint()}>{colours}</div>
-                        <div class="flex items-center gap-[8px]">
-                            <div base={button("wallpaper", "Wallpapers", false)} id="wallpapers" onClick={move |_, window, cx| nav.go(Page::Wallpapers, window, cx)} />
+                        <div class="truncate" text_size={px(16.)} font_weight={FontWeight::MEDIUM}>{name}</div>
+                        <div class="truncate pb-[11px]" text_size={px(13.)} text_color={theme::text_dim()}>{colours}</div>
+                        <div class="flex flex-wrap items-center gap-[8px]">
+                            <div base={button("wallpaper", "Wallpapers", self.wallpaper.is_none())} id="wallpapers" onClick={move |_, window, cx| nav.go(Page::Wallpapers, window, cx)} />
                             <div base={button("palette", "Colours", false)} id="colours" onClick={move |_, window, cx| to_colours.go(Page::Colours, window, cx)} />
                         </div>
                     </div>
@@ -287,8 +325,8 @@ fn tiles_of(folder: &str) -> Vec<Tile> {
 }
 
 impl Render for Wallpapers {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let width = tile_width();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = tile_width(window);
         let height = width * 10. / 16.;
         let tiles: Vec<AnyElement> = self
             .tiles
@@ -303,7 +341,7 @@ impl Render for Wallpapers {
                 };
                 rsx! {
                     <div id={("tile", index)} class="relative flex flex-col flex-none gap-[7px] cursor-pointer" w={width} onClick={cx.listener(move |page, _, window, cx| page.press(index, window, cx))}>
-                        {picture(source, width, height).when(current, |picture| picture.shadow(theme::tile_lifted()))}
+                        {picture(source, width, height).when(current, |picture| picture.shadow(theme::edge_in(theme::accent())))}
                         <div class="flex items-center gap-[6px]" text_size={px(12.)}>
                             {...matches!(tile, Tile::Folder { .. }).then(|| glyph("folder", px(15.)).text_color(theme::text_faint()))}
                             <div class="flex-1 min-w-[0px] truncate" text_color={if current { theme::text() } else { theme::text_dim() }}>{name}</div>
@@ -314,8 +352,8 @@ impl Render for Wallpapers {
                                 class="absolute flex items-center justify-center size-[22px] rounded-full"
                                 top={px(7.)}
                                 right={px(7.)}
-                                bg={rgba(0x0000008c)}
-                                text_color={theme::white(1.)}
+                                bg={theme::accent()}
+                                text_color={theme::on_accent()}
                             >
                                 {glyph("check", px(15.))}
                             </div>

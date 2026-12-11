@@ -5,7 +5,7 @@
 //! quantity. They were the popouts' alone until the settings wanted the same
 //! ones, and a switch that looked different in the two would be two switches.
 
-use gpui::{Div, Hsla, IntoElement, SharedString, Styled, div, prelude::*, px, relative, rgba};
+use gpui::{Div, FontWeight, Hsla, IntoElement, SharedString, Styled, div, prelude::*, px, relative, rgba};
 
 use crate::theme;
 use crate::ui::glyph::glyph;
@@ -13,13 +13,13 @@ use crate::ui::rsx;
 
 /// One shape for every quantity a popout shows: signal, charge, load, memory.
 pub fn meter(percent: f64) -> impl IntoElement {
-    meter_in(percent, theme::white(0.45))
+    meter_in(percent, theme::accent())
 }
 
 pub fn meter_in(percent: f64, fill: Hsla) -> impl IntoElement {
     let filled = (percent.clamp(0., 100.) / 100.) as f32;
     rsx! {
-        <div class="flex-none h-[4px] rounded-full overflow-hidden" bg={theme::white(0.07)}>
+        <div class="flex-none h-[4px] rounded-full overflow-hidden" bg={theme::white(0.12)}>
             <div class="h-full rounded-full" w={relative(filled)} bg={fill} />
         </div>
     }
@@ -28,14 +28,15 @@ pub fn meter_in(percent: f64, fill: Hsla) -> impl IntoElement {
 /// A small pill that is pressed: filled when it is on, or when it is the
 /// thing to press.
 pub fn chip(label: impl Into<SharedString>, lit: bool) -> Div {
-    let (fill, ink) = if lit { (theme::white(0.16), theme::text()) } else { (theme::white(0.07), theme::text_dim()) };
+    let (fill, ink) = if lit { (theme::accent_tint(0.18), theme::accent()) } else { (theme::white(0.07), theme::text_dim()) };
     rsx! {
         <div
-            class="flex flex-none items-center h-[22px] px-[10px] rounded-full cursor-pointer"
-            text_size={px(11.)}
+            class="flex flex-none items-center h-[24px] px-[10px] font-medium cursor-pointer"
+            rounded={px(8.)}
+            text_size={px(11.5)}
             bg={fill}
             text_color={ink}
-            hover={move |style| if lit { style } else { style.bg(theme::white(0.11)).text_color(theme::text()) }}
+            hover={move |style| if lit { style.bg(theme::accent_tint(0.24)) } else { style.bg(theme::white(0.12)).text_color(theme::text()) }}
         >
             {label.into()}
         </div>
@@ -55,13 +56,13 @@ pub fn entry(symbol: &'static str, label: impl Into<SharedString>, current: bool
     rsx! {
         <div
             class="flex flex-none items-center gap-[10px] min-h-[30px] px-[8px] cursor-pointer"
-            rounded={px(7.)}
-            text_size={px(12.)}
+            rounded={px(9.)}
+            text_size={px(12.5)}
             text_color={if current { theme::text() } else { theme::text_dim() }}
-            when={(current, |entry| entry.bg(theme::white(0.09)).shadow(theme::edge(0.08)))}
+            when={(current, |entry| entry.bg(theme::accent_tint(0.13)))}
             when={(!current, |entry| entry.hover(|style| style.bg(theme::white(0.055)).text_color(theme::text())))}
         >
-            {glyph(symbol, px(15.))}
+            {glyph(symbol, px(16.)).when(current, |icon| icon.text_color(theme::accent()))}
             <div class="flex-1 min-w-[0px] truncate">{label.into()}</div>
         </div>
     }
@@ -108,9 +109,9 @@ pub fn round(symbol: &'static str, lit: bool) -> Div {
     rsx! {
         <div
             class="flex flex-none items-center justify-center size-[28px] rounded-full cursor-pointer"
-            bg={theme::white(if lit { 0.16 } else { 0.07 })}
-            text_color={if lit { theme::text() } else { theme::text_dim() }}
-            hover={|style| style.bg(theme::white(0.13)).text_color(theme::text())}
+            bg={if lit { theme::accent_tint(0.18) } else { theme::white(0.07) }}
+            text_color={if lit { theme::accent() } else { theme::text_dim() }}
+            hover={move |style| if lit { style.bg(theme::accent_tint(0.24)) } else { style.bg(theme::white(0.13)).text_color(theme::text()) }}
         >
             {glyph(symbol, px(16.))}
         </div>
@@ -142,15 +143,14 @@ pub fn switch(on: bool) -> impl IntoElement {
     rsx! {
         <div
             class="relative flex-none w-[42px] h-[24px] rounded-full"
-            bg={if on { theme::accent() } else { theme::white(0.09) }}
-            when={(!on, |track| track.shadow(theme::edge(0.07)))}
+            bg={if on { theme::accent() } else { theme::white(0.19) }}
         >
             <div
                 class="absolute flex items-center justify-center size-[18px] rounded-full"
                 top={px(3.)}
                 left={px(if on { 21. } else { 3. })}
-                bg={if on { theme::white(1.) } else { theme::white(0.55) }}
-                text_color={rgba(0x15151aff)}
+                bg={if on { theme::on_accent() } else { theme::white(0.8) }}
+                text_color={if on { theme::accent() } else { rgba(0x15171dff).into() }}
             >
                 {glyph(if on { "check" } else { "close" }, px(13.))}
             </div>

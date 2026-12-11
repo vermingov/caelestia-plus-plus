@@ -1,17 +1,11 @@
 //! What cae looks like, as numbers.
 //!
-//! Near-black glass, one quiet rim, nothing coloured unless it is saying
-//! something. The glass is a constant; the colour is not. What little of the
-//! shell is coloured comes from the scheme the person has set, which the CLI
-//! keeps in `scheme.json` and rewrites every themed config from — the bar
-//! being one more thing themed by it rather than a thing with a colour of
-//! its own.
-//!
-//! These began as the hex the stylesheet had when a webview drew the bar,
-//! and the hex was whatever the scheme happened to be on the machine it was
-//! written on. Anybody else's shell was that machine's red for ever.
+//! Dark surfaces keep text legible over a wallpaper. Active controls,
+//! selected rows and progress pick up the user's colours from scheme.json.
 
-use std::sync::{Arc, LazyLock, RwLock};
+use std::cell::RefCell;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{Background, BoxShadow, FontFeatures, Hsla, Pixels, hsla, linear_color_stop, linear_gradient, px, rgba};
 
@@ -23,7 +17,7 @@ pub const FLOAT: Pixels = px(12.);
 
 pub const PILL_RADIUS: Pixels = px(8.);
 /// A panel's corners: rounder than a pill's, because it is a bigger thing.
-pub const RADIUS: Pixels = px(11.);
+pub const RADIUS: Pixels = px(16.);
 pub const GAP: Pixels = px(6.);
 
 pub const FONT: &str = "Rubik";
@@ -50,62 +44,60 @@ pub fn black(alpha: f32) -> Hsla {
 }
 
 pub fn text() -> Hsla {
-    white(0.92)
+    white(0.96)
 }
 
 pub fn text_dim() -> Hsla {
-    white(0.56)
+    white(0.72)
 }
 
 pub fn text_faint() -> Hsla {
-    white(0.34)
+    white(0.55)
 }
 
-/// What the scheme says, or what the shell was written with.
-///
-/// Read once and kept, because a colour is asked for many times a frame and
-/// the answer only changes when somebody picks a new scheme. The file is
-/// looked at again at most a few times a second, which is far faster than
-/// anyone can choose a colour and far cheaper than a read per quad.
+/// GPUI paints on the UI thread. Keep converted colours there and check
+/// the timestamp at most once per 400ms of drawing.
 fn coloured(key: &str, fallback: u32) -> Hsla {
-    static KEPT: LazyLock<RwLock<(std::time::Instant, Arc<Palette>)>> =
-        LazyLock::new(|| RwLock::new((std::time::Instant::now(), Arc::new(Palette::read()))));
-    const STALE: std::time::Duration = std::time::Duration::from_millis(400);
-
-    let palette = {
-        let kept = KEPT.read().unwrap_or_else(|held| held.into_inner());
-        if kept.0.elapsed() < STALE {
-            Some(Arc::clone(&kept.1))
-        } else {
-            None
+    thread_local! {
+        static KEPT: RefCell<Palette> = RefCell::new(Palette::read(cae_core::scheme::modified()));
+    }
+    KEPT.with_borrow_mut(|palette| {
+        if palette.checked.elapsed() >= Duration::from_millis(400) {
+            let modified = cae_core::scheme::modified();
+            if palette.modified != modified || modified.is_none() || palette.values.is_empty() {
+                *palette = Palette::read(modified);
+            } else {
+                palette.checked = Instant::now();
+            }
         }
-    };
-    let palette = palette.unwrap_or_else(|| {
-        let fresh = Arc::new(Palette::read());
-        if let Ok(mut kept) = KEPT.write() {
-            *kept = (std::time::Instant::now(), Arc::clone(&fresh));
-        }
-        fresh
-    });
-
-    palette.0.get(key).copied().map_or_else(|| rgba(fallback).into(), |colour| rgba(colour).into())
+        palette.values.get(key).copied().unwrap_or_else(|| rgba(fallback).into())
+    })
 }
 
-/// The scheme's colours, by the names the CLI writes them under.
-struct Palette(std::collections::HashMap<String, u32>);
+struct Palette {
+    checked: Instant,
+    modified: Option<SystemTime>,
+    values: std::collections::HashMap<String, Hsla>,
+}
 
 impl Palette {
-    fn read() -> Palette {
-        Palette(
-            cae_core::scheme::colours()
+    fn read(modified: Option<SystemTime>) -> Palette {
+        Palette {
+            checked: Instant::now(),
+            modified,
+            values: cae_core::scheme::colours()
                 .into_iter()
                 .filter_map(|(name, hex)| {
                     let hex = hex.strip_prefix('#').unwrap_or(&hex);
-                    u32::from_str_radix(hex, 16).ok().map(|rgb| (name, rgb << 8 | 0xff))
+                    u32::from_str_radix(hex, 16).ok().map(|rgb| (name, rgba(rgb << 8 | 0xff).into()))
                 })
                 .collect(),
-        )
+        }
     }
+}
+
+pub fn accent_tint(alpha: f32) -> Hsla {
+    accent().opacity(alpha)
 }
 
 /// The one colour, and it is the scheme's own. Used for the logo, the focused
@@ -134,22 +126,17 @@ pub fn on_accent() -> Hsla {
 /// the colour of what is behind it without turning to soup over a busy
 /// wallpaper.
 pub fn face() -> Background {
-    linear_gradient(180., linear_color_stop(rgba(0x1a1a1ed9), 0.), linear_color_stop(rgba(0x0d0d0fe0), 1.))
+    linear_gradient(180., linear_color_stop(rgba(0x21232bf2), 0.), linear_color_stop(rgba(0x181a21f2), 1.))
 }
 
 /// The bar ends at the pill's bottom edge. Only an inset fits there.
 pub fn face_shadows() -> Vec<BoxShadow> {
-    edge(0.07)
-}
-
-/// A trough that groups related readouts.
-pub fn section_shadows() -> Vec<BoxShadow> {
-    vec![BoxShadow::new(px(0.), px(0.), white(0.045)).spread_radius(px(1.)).inset()]
+    edge(0.08)
 }
 
 /// A panel's surface: the pill's own glass, lit from one corner.
 pub fn panel() -> Background {
-    linear_gradient(160., linear_color_stop(rgba(0x1a1a1ed9), 0.), linear_color_stop(rgba(0x0d0d0fe0), 0.6))
+    linear_gradient(160., linear_color_stop(rgba(0x24262ff2), 0.), linear_color_stop(rgba(0x191b22f5), 1.))
 }
 
 /// GPUI draws the Gaussian out to three blur radii beyond the spread.
@@ -159,13 +146,9 @@ fn panel_shadow() -> BoxShadow {
     BoxShadow::new(px(0.), px(16.), black(0.5)).blur_radius(px(10.)).spread_radius(px(-10.))
 }
 
-/// A panel's shadow and the hairlines along the inside and top edges.
+/// One soft shadow and a single rim separate a panel from its backdrop.
 pub fn panel_shadows() -> Vec<BoxShadow> {
-    vec![
-        panel_shadow(),
-        BoxShadow::new(px(0.), px(0.), white(0.055)).spread_radius(px(1.)).inset(),
-        BoxShadow::new(px(0.), px(1.), white(0.07)).inset(),
-    ]
+    vec![panel_shadow(), rim()]
 }
 
 /// A hairline drawn just inside an edge, in white at some strength: what
@@ -186,7 +169,7 @@ pub fn thumb_shadow() -> Vec<BoxShadow> {
 /// The launcher's pane: the same glass as a panel's, thinner, because it is
 /// over a blur the compositor makes for it and a panel is not.
 pub fn pane() -> Background {
-    linear_gradient(160., linear_color_stop(rgba(0x1a1a1eb8), 0.), linear_color_stop(rgba(0x0d0d0fc2), 0.42))
+    linear_gradient(155., linear_color_stop(rgba(0x24262fe3), 0.), linear_color_stop(rgba(0x171920e8), 1.))
 }
 
 /// The short blend at the top of a drawer, over the glass and under the
@@ -202,7 +185,7 @@ pub fn pane() -> Background {
 /// into the glass underneath. The join has nothing to see and the rest is the
 /// quick menu's material.
 pub fn join() -> Background {
-    linear_gradient(180., linear_color_stop(rgba(0x0a0a0cf2), 0.), linear_color_stop(rgba(0x0a0a0c00), 1.))
+    linear_gradient(180., linear_color_stop(rgba(0x181a21f2), 0.), linear_color_stop(rgba(0x181a2100), 1.))
 }
 
 /// How deep that blend runs.
@@ -227,59 +210,31 @@ pub fn hanging_shadows() -> Vec<BoxShadow> {
 /// to be behind it, and with no promise of a blur: the compositor turns that
 /// off on battery.
 pub fn window() -> Background {
-    linear_gradient(160., linear_color_stop(rgba(0x1a1a1eeb), 0.), linear_color_stop(rgba(0x0d0d0ff0), 0.5))
+    linear_gradient(160., linear_color_stop(rgba(0x1d1f27fa), 0.), linear_color_stop(rgba(0x15171dfc), 1.))
 }
 
-fn pane_rim() -> [BoxShadow; 2] {
-    [
-        BoxShadow::new(px(0.), px(0.), white(0.05)).spread_radius(px(1.)).inset(),
-        BoxShadow::new(px(0.), px(1.), white(0.055)).inset(),
-    ]
+fn rim() -> BoxShadow {
+    BoxShadow::new(px(0.), px(0.), white(0.09)).spread_radius(px(1.)).inset()
 }
 
 /// The wide shadow has room to fade on a full-screen surface.
 pub fn pane_shadows() -> Vec<BoxShadow> {
-    let [edge, light] = pane_rim();
-    vec![
-        BoxShadow::new(px(0.), px(20.), black(0.5)).blur_radius(px(48.)).spread_radius(px(-10.)),
-        BoxShadow::new(px(0.), px(4.), black(0.42)).blur_radius(px(14.)).spread_radius(px(-4.)),
-        edge,
-        light,
-    ]
+    vec![BoxShadow::new(px(0.), px(12.), black(0.48)).blur_radius(px(22.)).spread_radius(px(-6.)), rim()]
 }
 
 /// The OSD, utilities and clock have their own close-fitting surfaces.
 pub fn compact_pane_shadows() -> Vec<BoxShadow> {
-    let [edge, light] = pane_rim();
-    vec![BoxShadow::new(px(0.), px(5.), black(0.5)).blur_radius(px(9.)).spread_radius(px(-4.)), edge, light]
+    vec![BoxShadow::new(px(0.), px(5.), black(0.5)).blur_radius(px(9.)).spread_radius(px(-4.)), rim()]
 }
 
-/// One half of the streak of light along the pane's top edge: up to its
-/// brightest, or back down from it.
-pub fn streak(rising: bool) -> Background {
-    let (from, to) = if rising { (0., 0.16) } else { (0.16, 0.) };
-    linear_gradient(90., linear_color_stop(white(from), 0.), linear_color_stop(white(to), 1.))
-}
-
-/// The chosen row: a smaller pane of the same glass, sitting on the first.
+/// A flat selection moves inside the clipped list.
 pub fn highlight() -> Background {
-    linear_gradient(160., linear_color_stop(white(0.075), 0.), linear_color_stop(white(0.03), 1.))
+    accent_tint(0.15).into()
 }
 
-pub fn highlight_shadows() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow::new(px(0.), px(2.), hsla(0., 0., 0., 0.5)).blur_radius(px(10.)).spread_radius(px(-4.)),
-        BoxShadow::new(px(0.), px(0.), white(0.07)).spread_radius(px(1.)).inset(),
-        BoxShadow::new(px(0.), px(1.), white(0.1)).inset(),
-    ]
-}
-
-/// The chosen wallpaper, lifted off the strip.
+/// Keep the selection inside the thumbnail even at the ends of the strip.
 pub fn tile_lifted() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow::new(px(0.), px(8.), hsla(0., 0., 0., 0.55)).blur_radius(px(22.)).spread_radius(px(-8.)),
-        BoxShadow::new(px(0.), px(0.), white(0.16)).spread_radius(px(1.)).inset(),
-    ]
+    vec![BoxShadow::new(px(0.), px(0.), accent()).spread_radius(px(2.)).inset()]
 }
 
 /// A ring of one colour drawn round something, outside its edge: what makes

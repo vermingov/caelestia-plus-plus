@@ -25,8 +25,8 @@ impl Weather {
 
     fn fact(&self, symbol: &'static str, name: &'static str, value: String) -> gpui::Div {
         rsx! {
-            <div class="flex items-center gap-[10px]" text_size={px(12.5)}>
-                <div class="flex-none" text_color={theme::text_faint()}>{glyph(symbol, px(16.))}</div>
+            <div class="flex items-center gap-[10px]" text_size={px(13.)}>
+                <div class="flex-none" text_color={theme::text_dim()}>{glyph(symbol, px(16.))}</div>
                 <div class="flex-1" text_color={theme::text_dim()}>{name}</div>
                 <div font_features={theme::tabular()}>{value}</div>
             </div>
@@ -48,17 +48,17 @@ impl Weather {
             }
         };
         rsx! {
-            <div class="flex flex-col flex-none justify-between w-[290px] h-full p-[24px]">
+            <div class="flex flex-col flex-none justify-between w-[290px] h-full p-[24px]" rounded_bl={px(15.)} bg={theme::accent_tint(0.055)}>
                 <div class="flex flex-col gap-[4px]">
-                    <div class="truncate" text_size={px(17.)} font_weight={FontWeight::MEDIUM}>
+                    <div class="truncate" text_size={px(19.)} font_weight={FontWeight::MEDIUM}>
                         {if weather.place.city.is_empty() { "Here".to_string() } else { weather.place.city.clone() }}
                     </div>
-                    <div text_size={px(12.5)} text_color={theme::text_faint()}>{clock::long_date()}</div>
+                    <div text_size={px(13.)} text_color={theme::text_dim()}>{clock::long_date()}</div>
                 </div>
                 <div class="flex items-center gap-[16px]">
-                    <div class="flex-none" text_color={theme::text_dim()}>{glyph(weather::symbol(now.code, now.daylight), px(32.))}</div>
+                    <div class="flex-none" text_color={theme::accent()}>{glyph(weather::symbol(now.code, now.daylight), px(40.))}</div>
                     <div class="flex flex-col gap-[2px]">
-                        <div text_size={px(40.)} line_height={px(44.)} font_weight={FontWeight::SEMIBOLD} font_features={theme::tabular()}>
+                        <div text_size={px(40.)} line_height={px(44.)} font_weight={FontWeight::MEDIUM} font_features={theme::tabular()}>
                             {units.degrees(now.celsius)}
                         </div>
                         <div text_size={px(13.)} text_color={theme::text_dim()}>{weather::condition(now.code)}</div>
@@ -87,14 +87,14 @@ impl Weather {
                 let daylight = of_day >= sunrise && of_day < sunset;
                 rsx! {
                     <div class="flex flex-col flex-1 items-center gap-[9px] min-w-[0px]">
-                        <div text_size={px(11.)} text_color={theme::text_faint()} font_features={theme::tabular()}>
+                        <div text_size={px(11.)} text_color={theme::text_dim()} font_features={theme::tabular()}>
                             {clock::hour_said(number, units.twelve_hour)}
                         </div>
                         <div text_color={theme::text_dim()}>{glyph(weather::symbol(hour.code, daylight), px(20.))}</div>
                         <div text_size={px(13.)} font_features={theme::tabular()}>{units.degrees(hour.celsius)}</div>
                         // The chance of rain, said only when there is one
                         // worth carrying an umbrella for.
-                        <div text_size={px(11.)} text_color={theme::text_faint()} font_features={theme::tabular()}>
+                        <div text_size={px(11.)} text_color={theme::text_dim()} font_features={theme::tabular()}>
                             {if hour.wet >= 20 { format!("{}%", hour.wet) } else { String::new() }}
                         </div>
                     </div>
@@ -121,13 +121,13 @@ impl Weather {
                 let name = if index == 0 { "Today".to_string() } else { clock::weekday_short(clock::weekday_of(year, month, date)) };
                 let (from, to) = (((day.low - coldest) / span) as f32, ((day.high - coldest) / span) as f32);
                 rsx! {
-                    <div class="flex flex-1 items-center gap-[14px] min-h-[0px]" text_size={px(12.5)}>
-                        <div class="flex-none w-[46px]" text_color={if index == 0 { theme::text() } else { theme::text_dim() }}>{name}</div>
+                    <div class="flex flex-1 items-center gap-[14px] min-h-[0px]" text_size={px(13.)}>
+                        <div class="flex-none w-[46px]" text_color={if index == 0 { theme::accent() } else { theme::text_dim() }}>{name}</div>
                         <div class="flex-none" text_color={theme::text_dim()}>{glyph(weather::symbol(day.code, true), px(18.))}</div>
-                        <div class="flex-none w-[34px] text-right" text_color={theme::text_faint()} font_features={theme::tabular()}>
+                        <div class="flex-none w-[34px] text-right" text_color={theme::text_dim()} font_features={theme::tabular()}>
                             {units.degrees(day.low)}
                         </div>
-                        <div class="relative flex-1 h-[4px] rounded-full" bg={theme::white(0.07)}>
+                        <div class="relative flex-1 h-[5px] rounded-full" bg={theme::white(0.07)}>
                             <div class="absolute h-full rounded-full" left={relative(from)} w={relative((to - from).max(0.04))} bg={theme::accent()} />
                         </div>
                         <div class="flex-none w-[34px]" font_features={theme::tabular()}>{units.degrees(day.high)}</div>
@@ -142,9 +142,9 @@ impl Weather {
 
 impl Render for Weather {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(weather) = self.reach.forecast.read(cx).weather.clone() else {
+        let Some(weather) = self.reach.forecast.read(cx).weather.as_ref() else {
             return rsx! {
-                <div class="flex flex-col size-full items-center justify-center gap-[8px]" text_color={theme::text_faint()}>
+                <div class="flex flex-col size-full items-center justify-center gap-[8px]" text_color={theme::text_dim()}>
                     {glyph("cloud_off", px(26.))}
                     <div text_size={px(13.)}>{"No forecast yet. It needs the network"}</div>
                 </div>
@@ -152,8 +152,7 @@ impl Render for Weather {
         };
         rsx! {
             <div class="flex size-full">
-                {self.now(&weather)}
-                <div class="flex-none w-[1px] h-full" bg={theme::white(0.06)} />
+                {self.now(weather)}
                 <div class="flex flex-col flex-1 min-w-[0px] h-full">
                     {self.hours(&weather.hours, &weather.now.sunrise, &weather.now.sunset)}
                     <div class="flex-none h-[1px] w-full" bg={theme::white(0.06)} />

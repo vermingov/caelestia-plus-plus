@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use cae_core::{config, hypr, levels, system, volume};
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, DispatchPhase, DisplayId, Entity, Global, IntoElement,
+    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, DispatchPhase, DisplayId, Entity, FontWeight, Global, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollWheelEvent, Size, Styled, Task, WeakEntity, Window,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div, layer_shell::*, point, prelude::*, px,
     relative,
@@ -486,6 +486,15 @@ impl Pane {
         };
 
         let part = (shown as f32 / top as f32).clamp(0., 1.);
+        let colour = if muted {
+            theme::text_faint()
+        } else if of == Of::Volume && shown > 100 {
+            theme::warn()
+        } else if of == Of::Brightness {
+            theme::text()
+        } else {
+            theme::accent()
+        };
         rsx! {
             <div
                 id={("level", index)}
@@ -500,14 +509,14 @@ impl Pane {
                     }
                 }}
             >
-                <div class="flex-none" text_size={px(11.5)} text_color={theme::text_dim()} font_features={theme::tabular()}>
+                <div class="flex-none font-medium" text_size={px(if muted { 11. } else { 13. })} text_color={colour} font_features={theme::tabular()}>
                     {if muted { "Muted".to_string() } else { shown.to_string() }}
                 </div>
-                <div class="relative flex flex-col flex-none justify-end w-[8px] rounded-full overflow-hidden" h={BAR} bg={theme::white(0.09)}>
+                <div class="relative flex flex-col flex-none justify-end w-[12px] rounded-full overflow-hidden" h={BAR} bg={theme::white(0.13)}>
                     <canvas class="absolute size-full" prepaint={|_, _, _| ()} paint={move |track, _, window, _| listen(track, window)} />
-                    <div class="w-full rounded-full" h={relative(part)} bg={if muted { theme::white(0.3) } else { theme::text() }} />
+                    <div class="w-full rounded-full" h={relative(part)} bg={colour} />
                 </div>
-                <div class="flex-none" text_color={if muted { theme::text_faint() } else { theme::text_dim() }}>{glyph(symbol, px(18.))}</div>
+                <div class="flex-none" text_color={colour}>{glyph(symbol, px(20.))}</div>
             </div>
         }
         .into_any_element()
@@ -543,7 +552,7 @@ impl Render for Pane {
                         w={width}
                         opacity={shown}
                         ml={px(TRAVEL * (1. - shown))}
-                        rounded={px(15.)}
+                        rounded={px(20.)}
                         bg={theme::pane()}
                         shadow={theme::compact_pane_shadows()}
                         text_color={theme::text()}

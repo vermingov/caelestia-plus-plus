@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::frame::{Commit, Reach};
 use super::rows::{figure, figure_text, leads, page, pressable, row, rule, section_title, step, typed};
-use super::schema::{Control, Item, Row, Section};
+use super::schema::{CLOCK_POSITION, Control, Item, Row, Section};
 use super::store::Source;
 use crate::ui::controls::{chip, switch, warning};
 use crate::ui::field::Field;
@@ -24,11 +24,11 @@ pub struct ListPage {
 
 impl ListPage {
     pub fn new(sections: &'static [Section], reach: &Reach, window: &mut Window, cx: &mut Context<Self>) -> ListPage {
-        cx.observe(&reach.store, |page: &mut ListPage, _, cx| {
+        let follow = cx.observe(&reach.store, |page: &mut ListPage, _, cx| {
             page.follow(cx);
             cx.notify();
-        })
-        .detach();
+        });
+        cx.on_release(move |_, _| drop(follow)).detach();
 
         let typed_rows = sections.iter().flat_map(|section| section.items).filter_map(|item| match item {
             Item::Row(Row { at, control: Control::Text { placeholder }, .. }) => Some((*at, *placeholder)),
@@ -39,7 +39,8 @@ impl ListPage {
                 let field = cx.new(|cx| Field::new(placeholder, cx));
                 // Leaving a box is saying what is in it. While it is being
                 // typed into it says nothing: half a keybind is not one.
-                cx.on_blur(&field.focus_handle(cx), window, move |page: &mut ListPage, _, cx| page.commit(at, cx)).detach();
+                let blur = cx.on_blur(&field.focus_handle(cx), window, move |page: &mut ListPage, _, cx| page.commit(at, cx));
+                cx.on_release(move |_, _| drop(blur)).detach();
                 (at, field)
             })
             .collect();
@@ -146,15 +147,20 @@ impl ListPage {
                 .into_any_element()
             }
             Control::Choice { otherwise, options } => {
-                let kept = store.get(at);
-                let chosen = options.iter().position(|(_, pick)| Some(&pick.to_json()) == kept).unwrap_or(otherwise);
+                let chosen = store.get(at).and_then(|value| options.iter().position(|(_, pick)| pick.matches(value))).unwrap_or(otherwise);
+                // Clock positions map to a 3 × 3 grid, even in a narrow window.
+                let positions = at == CLOCK_POSITION;
                 rsx! {
                     <div base={line}>
-                        <div class="flex flex-wrap justify-end items-center gap-[4px] min-w-[0px]">
+                        <div
+                            class="flex flex-wrap justify-end items-center gap-[4px] min-w-[0px]"
+                            when={(positions, |grid| grid.flex_none().w(px(320.)))}
+                        >
                             {for (option, (label, pick)) in options.iter().enumerate() {
                                 <div
                                     base={chip(*label, option == chosen)}
                                     id={("choice", index * 16 + option)}
+                                    when={(positions, |cell| cell.w(px(104.)).px(px(4.)).justify_center())}
                                     when={(live, |chip| chip.on_click(cx.listener(move |page, _, _, cx| page.set(at, pick.to_json(), cx))))}
                                 />
                             }}

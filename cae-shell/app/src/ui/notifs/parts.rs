@@ -2,7 +2,10 @@
 //! body, its buttons, and how long ago it was. A toast, a row in the centre
 //! and a group's heading are arrangements of these.
 
+use std::cell::OnceCell;
+use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use cae_core::notifs::Notification;
 use gpui::{
@@ -63,7 +66,7 @@ fn fallback_glyph(summary: &str, urgency: u8) -> &'static str {
 /// vanishes, so the vector ones are drawn in the text's colour instead.
 fn icon(path: &str, size: Pixels, otherwise: impl Fn() -> AnyElement + 'static) -> AnyElement {
     if path.contains("symbolic") && path.ends_with(".svg") {
-        return rsx! { <svg external_path={SharedString::from(path.to_string())} class="flex-none" size={size} text_color={theme::white(0.85)} /> }
+        return rsx! { <svg external_path={SharedString::from(path)} class="flex-none" size={size} text_color={theme::white(0.85)} /> }
             .into_any_element();
     }
     rsx! { <img src={PathBuf::from(path)} class="flex-none" size={size} object_fit={ObjectFit::Contain} with_fallback={otherwise} /> }
@@ -72,7 +75,7 @@ fn icon(path: &str, size: Pixels, otherwise: impl Fn() -> AnyElement + 'static) 
 
 /// How far round a notification that reports progress has got, as a ring
 /// outside its face.
-fn ring(progress: i32, across: Pixels) -> impl IntoElement {
+fn ring(progress: i32, across: Pixels, colour: gpui::Hsla) -> impl IntoElement {
     let turn = (progress.clamp(0, 100) as f32 / 100.).min(0.9999);
     rsx! {
         <canvas
@@ -98,7 +101,7 @@ fn ring(progress: i32, across: Pixels) -> impl IntoElement {
                 path.arc_to(point(radius, radius), px(0.), false, true, at(turn / 2.));
                 path.arc_to(point(radius, radius), px(0.), false, true, at(turn));
                 if let Ok(path) = path.build() {
-                    window.paint_path(path, theme::text());
+                    window.paint_path(path, colour);
                 }
             }}
         />
@@ -109,14 +112,14 @@ fn ring(progress: i32, across: Pixels) -> impl IntoElement {
 /// glyph chosen from what it says. With a picture in the slot the sender's
 /// icon rides on its corner, so that it is still clear who is speaking.
 pub fn avatar(notif: &Notification, image: &str, app_icon: &str, urgency: u8, small: bool) -> impl IntoElement + use<> {
-    let across = px(if small { 28. } else { 38. });
+    let across = px(if small { 32. } else { 40. });
     let (ground, ink) = match urgency {
         CRITICAL => (rgba(0xff544929).into(), theme::alert()),
         LOW => (theme::white(0.045), theme::text_faint()),
-        _ => (theme::white(0.08), theme::text_dim()),
+        _ => (theme::accent_tint(0.13), theme::accent()),
     };
     let symbol = fallback_glyph(&notif.summary, urgency);
-    let drawn = move || glyph(symbol, px(if small { 15. } else { 19. })).into_any_element();
+    let drawn = move || glyph(symbol, px(if small { 17. } else { 21. })).into_any_element();
 
     // A picture that will not load is treated as one that was never sent, so
     // the slot falls through to the next best thing rather than showing a
@@ -152,7 +155,7 @@ pub fn avatar(notif: &Notification, image: &str, app_icon: &str, urgency: u8, sm
                     {icon(app_icon, px(11.), || div().into_any_element())}
                 </div>
             })}
-            {...notif.progress.filter(|_| !small).map(|progress| ring(progress, across))}
+            {...notif.progress.filter(|_| !small).map(|progress| ring(progress, across, ink))}
         </div>
     }
 }
@@ -162,13 +165,14 @@ pub fn action(label: &str) -> Div {
     let label = if label.trim().is_empty() { "Open" } else { label.trim() };
     rsx! {
         <div
-            class="flex flex-1 items-center justify-center min-w-[0px] h-[28px] px-[12px] rounded-full cursor-pointer"
+            class="flex flex-1 items-center justify-center min-w-[0px] h-[28px] px-[10px] cursor-pointer"
+            rounded={px(8.)}
             bg={theme::white(0.07)}
-            text_size={px(12.)}
-            text_color={theme::text_dim()}
+            text_size={px(12.5)}
+            text_color={theme::text()}
             hover={|style| style.bg(theme::white(0.13)).text_color(theme::text())}
         >
-            <div class="min-w-[0px] truncate">{SharedString::from(label.to_string())}</div>
+            <div class="min-w-[0px] truncate">{SharedString::from(label)}</div>
         </div>
     }
 }
@@ -176,58 +180,88 @@ pub fn action(label: &str) -> Div {
 /// When something happened, in the corner of whatever it happened to.
 pub fn time(when: i64, now: i64) -> Div {
     rsx! {
-        <div class="flex-none" text_size={px(11.)} font_features={theme::tabular()} text_color={theme::text_faint()}>
+        <div class="flex-none" text_size={px(11.5)} font_features={theme::tabular()} text_color={theme::text_faint()}>
             {ago(when, now)}
         </div>
     }
 }
 
-/// A body in full: its styling kept, its links pressable, and none of it
-/// markup. `id` tells one body's links from another's.
-pub fn body(id: u32, text: &str) -> impl IntoElement + use<> {
-    let runs = markup::runs(text);
-    let whole: String = runs.iter().map(|run| run.text.as_str()).collect();
+/// The text of one displayed notification. The formatted body, folded
+/// preview and copy button all use the same decoded text.
+pub(super) struct Message {
+    pub(super) summary: SharedString,
+    whole: SharedString,
+    preview: OnceCell<SharedString>,
+    styles: Vec<(Range<usize>, HighlightStyle)>,
+    links: Vec<Range<usize>>,
+    addresses: Vec<String>,
+}
 
-    let mut at = 0;
-    let (mut styles, mut links, mut addresses) = (Vec::new(), Vec::new(), Vec::new());
-    for run in &runs {
-        let range = at..at + run.text.len();
-        at = range.end;
-        let linked = !run.href.is_empty();
-        if linked {
-            links.push(range.clone());
-            addresses.push(run.href.clone());
+impl Message {
+    pub(super) fn new(notif: &Notification) -> Rc<Self> {
+        let mut whole = String::new();
+        let (mut styles, mut links, mut addresses) = (Vec::new(), Vec::new(), Vec::new());
+        for run in markup::runs(&notif.body) {
+            let start = whole.len();
+            whole.push_str(&run.text);
+            let range = start..whole.len();
+            let linked = !run.href.is_empty();
+            if linked {
+                links.push(range.clone());
+                addresses.push(run.href);
+            }
+            if run.bold || run.italic || run.underline || linked {
+                styles.push((
+                    range,
+                    HighlightStyle {
+                        color: (run.bold || linked).then(theme::text),
+                        font_weight: run.bold.then_some(FontWeight::SEMIBOLD),
+                        font_style: run.italic.then_some(FontStyle::Italic),
+                        underline: (run.underline || linked).then(|| UnderlineStyle {
+                            thickness: px(1.),
+                            color: Some(theme::white(if linked { 0.3 } else { 0.56 })),
+                            wavy: false,
+                        }),
+                        ..Default::default()
+                    },
+                ));
+            }
         }
-        if run.bold || run.italic || run.underline || linked {
-            styles.push((
-                range,
-                HighlightStyle {
-                    color: (run.bold || linked).then(theme::text),
-                    font_weight: run.bold.then_some(FontWeight::SEMIBOLD),
-                    font_style: run.italic.then_some(FontStyle::Italic),
-                    underline: (run.underline || linked).then(|| UnderlineStyle {
-                        thickness: px(1.),
-                        color: Some(theme::white(if linked { 0.3 } else { 0.56 })),
-                        wavy: false,
-                    }),
-                    ..Default::default()
-                },
-            ));
-        }
+        Rc::new(Self {
+            summary: SharedString::from(&notif.summary),
+            whole: whole.into(),
+            preview: OnceCell::new(),
+            styles,
+            links,
+            addresses,
+        })
     }
 
-    let text = InteractiveText::new(("body", id as usize), StyledText::new(whole).with_highlights(styles))
-        .on_click(links, move |index, _, cx| open_link(addresses[index].clone(), cx));
-    rsx! {
-        <div
-            id={("body-scroll", id as usize)}
-            class="pt-[5px] max-h-[220px] overflow-y-scroll"
-            text_size={px(12.)}
-            line_height={px(17.4)}
-            text_color={theme::text_dim()}
-        >
-            {text}
-        </div>
+    pub(super) fn preview(&self) -> &SharedString {
+        self.preview.get_or_init(|| {
+            let line = markup::one_line(&self.whole);
+            if line == self.whole { self.whole.clone() } else { line.into() }
+        })
+    }
+
+    pub(super) fn body(self: &Rc<Self>, id: u32) -> impl IntoElement + use<> {
+        let styled = StyledText::new(self.whole.clone()).with_highlights(self.styles.iter().cloned());
+        let mut text = InteractiveText::new(("body", id as usize), styled);
+        if !self.links.is_empty() {
+            let message = Rc::clone(self);
+            text = text.on_click(self.links.clone(), move |index, _, cx| open_link(message.addresses[index].clone(), cx));
+        }
+        rsx! {
+            <div
+                id={("body-scroll", id as usize)}
+                class="pt-[5px] max-h-[220px] overflow-y-scroll"
+                text_size={px(13.)}
+                line_height={px(19.)}
+                text_color={theme::text_dim()}
+            >
+                {text}
+            </div>
+        }
     }
 }
 
@@ -249,6 +283,19 @@ fn open_link(address: String, cx: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_keeps_decoded_link_offsets_and_flattens_only_when_asked() {
+        let message = Message::new(&Notification {
+            body: r#"Ü<br><a href="https://example.com">ø &amp; δ</a> &lt;i&gt;"#.into(),
+            ..Default::default()
+        });
+        assert!(message.preview.get().is_none());
+        assert_eq!(message.whole.as_str(), "Ü\nø & δ <i>");
+        assert_eq!(message.addresses, ["https://example.com"]);
+        assert_eq!(&message.whole[message.links[0].clone()], "ø & δ");
+        assert_eq!(message.preview().as_str(), "Ü ø & δ <i>");
+    }
 
     #[test]
     fn how_long_ago_is_said_in_the_largest_unit_that_fits() {

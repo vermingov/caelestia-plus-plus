@@ -34,6 +34,11 @@ fn state_file() -> Option<PathBuf> {
     Some(state.join("caelestia/scheme.json"))
 }
 
+/// Lets the shell check for a new palette without parsing the full scheme.
+pub fn modified() -> Option<std::time::SystemTime> {
+    std::fs::metadata(state_file()?).ok()?.modified().ok()
+}
+
 pub fn current() -> Current {
     let text = state_file().and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
     serde_json::from_str(&text).unwrap_or_default()

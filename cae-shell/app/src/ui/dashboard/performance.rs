@@ -172,22 +172,22 @@ impl Performance {
                 <div class="relative flex flex-none items-center justify-center size-[92px]">
                     <div class="absolute">{dial(busy.unwrap_or(0.), Dial::gauge(px(92.), px(6.)))}</div>
                     <div class="flex flex-col items-center">
-                        <div text_size={px(20.)} font_weight={FontWeight::SEMIBOLD} font_features={theme::tabular()}>
+                        <div text_size={px(20.)} font_weight={FontWeight::MEDIUM} font_features={theme::tabular()}>
                             {busy.map_or("--".to_string(), |busy| format!("{}%", busy.round() as i64))}
                         </div>
                     </div>
                 </div>
                 <div class="flex flex-col flex-1 gap-[6px] min-w-[0px]">
-                    <div class="flex items-center gap-[8px]" text_size={px(14.)} font_weight={FontWeight::MEDIUM}>
+                    <div class="flex items-center gap-[8px]" text_size={px(15.)} font_weight={FontWeight::MEDIUM}>
                         <div text_color={theme::text_dim()}>{glyph(symbol, px(18.))}</div>
                         {what}
                     </div>
-                    <div class="truncate" text_size={px(12.)} text_color={theme::text_faint()}>{SharedString::from(name.to_string())}</div>
+                    <div class="truncate" text_size={px(12.)} text_color={theme::text_dim()}>{SharedString::from(name.to_string())}</div>
                     <div class="flex items-center gap-[8px] pt-[6px]" text_size={px(12.)} text_color={if hot { theme::alert() } else { theme::text_dim() }}>
                         {glyph(if hot { "thermometer_alert" } else { "thermometer" }, px(16.))}
                         <div font_features={theme::tabular()}>{self.degrees(celsius)}</div>
                     </div>
-                    <div class="flex-none h-[4px] rounded-full overflow-hidden" bg={theme::white(0.07)}>
+                    <div class="flex-none h-[5px] rounded-full overflow-hidden" bg={theme::white(0.07)}>
                         <div class="h-full rounded-full" w={relative(warmth)} bg={if hot { theme::alert() } else { theme::white(0.45) }} />
                     </div>
                 </div>
@@ -195,21 +195,26 @@ impl Performance {
         }
     }
 
+    /// Align the gauges when storage has an extra row of disk buttons.
+    fn gauge_bottom(&self) -> Pixels {
+        px(if self.shown.storage && self.disks.len() > 1 { 52. } else { 16. })
+    }
+
     fn memory(&self, cx: &Context<Self>) -> gpui::Div {
         let system = &self.reach.feeds.system.read(cx).value;
         rsx! {
-            <div class="flex flex-col flex-1 items-center justify-center gap-[10px] min-w-[0px] py-[16px]">
+            <div class="flex flex-col flex-1 items-center justify-center gap-[10px] min-w-[0px] pt-[16px]" pb={self.gauge_bottom()}>
                 <div class="relative flex flex-none items-center justify-center size-[84px]">
                     <div class="absolute">{dial(system.memory, Dial::gauge(px(84.), px(6.)))}</div>
-                    <div text_size={px(18.)} font_weight={FontWeight::SEMIBOLD} font_features={theme::tabular()}>
+                    <div text_size={px(18.)} font_weight={FontWeight::MEDIUM} font_features={theme::tabular()}>
                         {format!("{}%", system.memory.round() as i64)}
                     </div>
                 </div>
-                <div class="flex items-center gap-[7px]" text_size={px(13.)}>
+                <div class="flex items-center gap-[7px]" text_size={px(14.)} font_weight={FontWeight::MEDIUM}>
                     <div text_color={theme::text_dim()}>{glyph("memory_alt", px(16.))}</div>
                     {"Memory"}
                 </div>
-                <div text_size={px(12.)} text_color={theme::text_faint()} font_features={theme::tabular()}>
+                <div text_size={px(12.)} text_color={theme::text_dim()} font_features={theme::tabular()}>
                     {format!("{:.1} of {:.1} GB", system.memory_used_gb, system.memory_total_gb)}
                 </div>
             </div>
@@ -225,6 +230,7 @@ impl Performance {
         let others: Vec<AnyElement> = self
             .disks
             .iter()
+            .filter(|_| self.disks.len() > 1)
             .enumerate()
             .map(|(index, disk)| {
                 let (mount, is_chosen) = (disk.mount.clone(), disk.mount == self.disk);
@@ -234,10 +240,12 @@ impl Performance {
                 rsx! {
                     <div
                         id={("disk", index)}
-                        class="flex flex-none items-center h-[22px] px-[9px] rounded-full cursor-pointer max-w-[110px]"
-                        text_size={px(11.)}
-                        bg={theme::white(if is_chosen { 0.16 } else { 0.06 })}
-                        text_color={if is_chosen { theme::text() } else { theme::text_dim() }}
+                        class="flex flex-none items-center h-[26px] px-[9px] cursor-pointer max-w-[110px]"
+                        rounded={px(7.)}
+                        text_size={px(12.)}
+                        bg={if is_chosen { theme::accent_tint(0.12) } else { theme::white(0.04) }}
+                        text_color={if is_chosen { theme::accent() } else { theme::text_dim() }}
+                        when={(!is_chosen, |button| button.hover(|style| style.bg(theme::white(0.08)).text_color(theme::text())))}
                         onClick={cx.listener(move |page, _, _, cx| {
                             page.disk = mount.clone();
                             cx.notify();
@@ -254,15 +262,15 @@ impl Performance {
             <div class="flex flex-col flex-1 items-center justify-center gap-[10px] min-w-[0px] py-[16px]">
                 <div class="relative flex flex-none items-center justify-center size-[84px]">
                     <div class="absolute">{dial(percent, Dial::gauge(px(84.), px(6.)))}</div>
-                    <div text_size={px(18.)} font_weight={FontWeight::SEMIBOLD} font_features={theme::tabular()}>
+                    <div text_size={px(18.)} font_weight={FontWeight::MEDIUM} font_features={theme::tabular()}>
                         {format!("{}%", percent.round() as i64)}
                     </div>
                 </div>
-                <div class="flex items-center gap-[7px]" text_size={px(13.)}>
+                <div class="flex items-center gap-[7px]" text_size={px(14.)} font_weight={FontWeight::MEDIUM}>
                     <div text_color={theme::text_dim()}>{glyph("hard_drive", px(16.))}</div>
                     {"Storage"}
                 </div>
-                <div text_size={px(12.)} text_color={theme::text_faint()} font_features={theme::tabular()}>{amount}</div>
+                <div text_size={px(12.)} text_color={theme::text_dim()} font_features={theme::tabular()}>{amount}</div>
                 {...(self.disks.len() > 1).then(|| rsx! { <div class="flex flex-wrap justify-center gap-[4px] px-[10px]">{...others}</div> })}
             </div>
         }
@@ -282,15 +290,20 @@ impl Performance {
         };
         rsx! {
             <div class="flex flex-col flex-1 gap-[10px] min-w-[0px] px-[22px] py-[18px]">
-                <div class="flex items-center gap-[7px]" text_size={px(13.)}>
+                <div class="flex items-center gap-[7px]" text_size={px(14.)} font_weight={FontWeight::MEDIUM}>
                     <div text_color={theme::text_dim()}>{glyph("swap_vert", px(16.))}</div>
                     {"Network"}
                 </div>
-                <canvas
-                    class="flex-1 w-full min-h-[0px]"
-                    prepaint={|_, _, _| ()}
-                    paint={move |bounds, _, window, _| paint_traffic(bounds, &down, &up, window)}
-                />
+                <div class="relative flex flex-col flex-1 justify-between w-full min-h-[0px]">
+                    {for _ in 0..4 {
+                        <div class="flex-none h-[1px]" bg={theme::white(0.06)} />
+                    }}
+                    <canvas
+                        class="absolute size-full"
+                        prepaint={|_, _, _| ()}
+                        paint={move |bounds, _, window, _| paint_traffic(bounds, &down, &up, window)}
+                    />
+                </div>
                 {rate("download", "Down", format!("{}/s", machine::bytes(traffic.down)), theme::accent())}
                 {rate("upload", "Up", format!("{}/s", machine::bytes(traffic.up)), theme::white(0.6))}
                 {rate("history", "Since startup", format!("{} down, {} up", machine::bytes(traffic.received as f64), machine::bytes(traffic.sent as f64)), theme::text_faint())}
@@ -299,7 +312,7 @@ impl Performance {
     }
 
     fn battery(&self, cx: &Context<Self>) -> Option<gpui::Div> {
-        let battery = self.reach.feeds.system.read(cx).value.battery.clone()?;
+        let battery = self.reach.feeds.system.read(cx).value.battery.as_ref()?;
         let says = match (battery.charging, battery.on_mains, battery.minutes) {
             _ if battery.level >= 100 => "Full".to_string(),
             (true, _, Some(minutes)) if minutes > 0 => format!("Full in {}", hours(minutes)),
@@ -310,18 +323,18 @@ impl Performance {
         };
         let low = battery.level <= 15 && !battery.on_mains;
         Some(rsx! {
-            <div class="flex flex-col flex-none items-center justify-center gap-[10px] w-[150px] py-[16px]">
+            <div class="flex flex-col flex-none items-center justify-center gap-[10px] w-[150px] pt-[16px]" pb={self.gauge_bottom()}>
                 <div class="relative flex flex-none items-center justify-center size-[84px]">
                     <div class="absolute">
                         {dial(battery.level as f64, Dial::gauge(px(84.), px(6.)).coloured(if low { theme::alert() } else { theme::accent() }))}
                     </div>
-                    <div text_size={px(18.)} font_weight={FontWeight::SEMIBOLD} font_features={theme::tabular()}>{format!("{}%", battery.level)}</div>
+                    <div text_size={px(18.)} font_weight={FontWeight::MEDIUM} font_features={theme::tabular()}>{format!("{}%", battery.level)}</div>
                 </div>
-                <div class="flex items-center gap-[7px]" text_size={px(13.)}>
+                <div class="flex items-center gap-[7px]" text_size={px(14.)} font_weight={FontWeight::MEDIUM}>
                     <div text_color={theme::text_dim()}>{glyph(if battery.charging { "battery_charging_full" } else { "battery_full" }, px(16.))}</div>
                     {"Battery"}
                 </div>
-                <div text_size={px(12.)} text_color={theme::text_faint()}>{says}</div>
+                <div text_size={px(12.)} text_color={theme::text_dim()}>{says}</div>
             </div>
         })
     }
@@ -365,7 +378,7 @@ fn paint_traffic(bounds: Bounds<Pixels>, down: &[f64], up: &[f64], window: &mut 
 
 impl Render for Performance {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let system = self.reach.feeds.system.read(cx).value.clone();
+        let system = &self.reach.feeds.system.read(cx).value;
         let reading = self.reading.as_ref();
         let has_gpu = self.shown.gpu && (system.gpu.is_some() || !self.gpu_name.is_empty());
         let down_rule = || rsx! { <div class="flex-none w-[1px] h-full" bg={theme::white(0.06)} /> };
@@ -400,17 +413,15 @@ impl Render for Performance {
 
         if workers.is_empty() && lower.is_empty() {
             return rsx! {
-                <div class="flex flex-col size-full items-center justify-center gap-[8px]" text_color={theme::text_faint()}>
+                <div class="flex flex-col size-full items-center justify-center gap-[8px]" text_color={theme::text_dim()}>
                     {glyph("tune", px(26.))}
-                    <div text_size={px(13.)}>{"Every part of this page is switched off in the settings"}</div>
+                    <div text_size={px(14.)} font_weight={FontWeight::MEDIUM}>{"Every part of this page is switched off in the settings"}</div>
                 </div>
             };
         }
-        let both = !workers.is_empty() && !lower.is_empty();
         rsx! {
             <div class="flex flex-col size-full">
-                {...(!workers.is_empty()).then(|| rsx! { <div class="flex flex-none">{...workers}</div> })}
-                {...both.then(|| rsx! { <div class="flex-none h-[1px] w-full" bg={theme::white(0.06)} /> })}
+                {...(!workers.is_empty()).then(|| rsx! { <div class="flex flex-none" bg={theme::accent_tint(0.055)}>{...workers}</div> })}
                 {...(!lower.is_empty()).then(|| rsx! { <div class="flex flex-1 min-h-[0px]">{...lower}</div> })}
             </div>
         }

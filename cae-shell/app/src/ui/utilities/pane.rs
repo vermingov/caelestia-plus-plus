@@ -138,7 +138,7 @@ impl Render for Pane {
                         opacity={shown}
                         mt={px(TRAVEL * (1. - shown))}
                         mb={FLOAT}
-                        rounded={px(20.)}
+                        rounded={px(25.)}
                         bg={theme::pane()}
                         shadow={theme::compact_pane_shadows()}
                         text_color={theme::text()}

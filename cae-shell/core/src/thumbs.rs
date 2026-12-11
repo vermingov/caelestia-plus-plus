@@ -7,6 +7,7 @@
 //! page costs what thirty small pictures cost.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 /// Wide enough for a tile on a screen that doubles its pixels.
@@ -49,9 +50,13 @@ pub fn thumbnail(picture: &Path) -> Option<PathBuf> {
     let small = image::open(picture).ok()?.thumbnail(WIDTH, HEIGHT).into_rgb8();
     // Beside it and then moved: two pages asking for the same picture at
     // once would otherwise each be reading the other's half-written file.
-    let beside = kept.with_extension(format!("{}.part", std::process::id()));
-    small.save_with_format(&beside, image::ImageFormat::Jpeg).ok()?;
-    std::fs::rename(&beside, &kept).ok()?;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let beside = kept.with_extension(format!("{}-{id}.part", std::process::id()));
+    if small.save_with_format(&beside, image::ImageFormat::Jpeg).is_err() || std::fs::rename(&beside, &kept).is_err() {
+        let _ = std::fs::remove_file(beside);
+        return None;
+    }
     Some(kept)
 }
 

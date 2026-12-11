@@ -120,8 +120,7 @@ impl Strip {
                 let own = settings.workspaces.per_monitor && known;
                 let shown: Vec<_> =
                     hypr.workspaces.iter().filter(|w| !own || w.monitor == self.output).collect();
-                self.marker.aim(workspaces::focused_slot(&shown, &settings.workspaces));
-                workspaces::row(&shown, &settings.workspaces, self.marker).into_any_element()
+                workspaces::row(&shown, &settings.workspaces, &mut self.marker).into_any_element()
             }
             "specials" => specials(&hypr.specials)?,
             "activeWindow" => active_window(&hypr.active, &self.hover),
@@ -216,6 +215,7 @@ fn logo(logo: &cae_core::logo::Logo) -> Option<AnyElement> {
                 id="logo"
                 class="flex flex-none items-center justify-center w-[32px] h-[26px]"
                 rounded={theme::PILL_RADIUS}
+                hover={|style| style.bg(theme::accent_tint(0.12))}
                 onClick={|_, _, cx| actions::toggle_launcher(cx)}
             >
                 // The mark wears the accent, which is the one place a colour
@@ -282,14 +282,14 @@ fn active_window(active: &cae_core::hypr::Active, hover: &Hover) -> AnyElement {
             class="flex flex-shrink-1 items-baseline gap-[8px] min-w-[0px] h-[26px] px-[4px]"
             rounded={theme::PILL_RADIUS}
             text_size={px(12.)}
-            hover={|style| style.bg(theme::white(0.045))}
+            hover={|style| style.bg(theme::white(0.08))}
         >
             <div class="flex-none" text_color={theme::text()}>{name}</div>
             {...detail.map(|title| rsx! {
                 <div
                     class="min-w-[0px] flex-shrink-1 truncate"
                     text_size={px(11.5)}
-                    text_color={theme::text_faint()}
+                    text_color={theme::text_dim()}
                 >
                     {title}
                 </div>
@@ -320,7 +320,8 @@ fn now_playing(playing: Option<&media::NowPlaying>, hover: &Hover) -> Option<Any
                 cx.stop_propagation();
             }}
         >
-            {glyph(if playing.playing { "graphic_eq" } else { "pause" }, px(16.))}
+            {glyph(if playing.playing { "graphic_eq" } else { "pause" }, px(16.))
+                .text_color(if playing.playing { theme::accent() } else { theme::text_dim() })}
             <div class="min-w-[0px] truncate">{label}</div>
         </div>
     };

@@ -39,7 +39,7 @@ pub struct Audio {
 impl Audio {
     pub fn new(reach: &Reach, cx: &mut Context<Self>) -> Audio {
         crate::ui::redraw_on(cx, &reach.feeds.system);
-        cx.observe(&reach.store, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &reach.store);
         let mut audio = Audio {
             reach: reach.clone(),
             sinks: Vec::new(),

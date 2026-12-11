@@ -68,7 +68,7 @@ pub fn slider(
         window.on_mouse_event({
             let (slide, put) = (slide.clone(), put.clone());
             move |event: &MouseDownEvent, phase, window, cx| {
-                // Anywhere on the row counts, not only on the four pixels of
+                // Anywhere on the row counts, not only on the five pixels of
                 // track: the row is the target, the track is the picture.
                 let on_row = travel.dilate(THUMB / 2.).contains(&event.position);
                 if phase == DispatchPhase::Bubble && event.button == MouseButton::Left && on_row {
@@ -109,7 +109,9 @@ pub fn slider(
 
     rsx! {
         <div class="relative flex flex-none items-center h-[16px] cursor-pointer">
-            <div class="flex-1 h-[4px] rounded-full" bg={theme::white(0.07)} />
+            <div class="flex-1 h-[5px] rounded-full" bg={theme::white(0.13)}>
+                <div class="h-full rounded-full" w={relative(along)} bg={theme::accent()} />
+            </div>
             // The thumb's middle travels between the two points where its
             // edge meets an end of the track, so the box it moves in is the
             // track less half a thumb at each end.

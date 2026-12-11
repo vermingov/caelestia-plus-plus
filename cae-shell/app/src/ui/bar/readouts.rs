@@ -4,7 +4,7 @@
 use cae_core::volume::Volume;
 use cae_core::{guards, hypr, logo, notifs, services, system};
 use gpui::{
-    App, FontWeight, IntoElement, ScrollWheelEvent, Styled, Window, div, prelude::*, px, rgba,
+    App, FontWeight, IntoElement, ScrollWheelEvent, Styled, Window, div, prelude::*, px,
 };
 
 use super::pieces::{Tone, badge, pill, section, slot};
@@ -18,14 +18,14 @@ fn stat(name: &'static str, percent: f64, kind: Kind, hover: &Hover) -> impl Int
     let dial = rsx! {
         <div base={slot(Tone::Plain)} id={name} class="gap-[7px]">
             {dial(percent, Dial::ring(px(18.), px(2.)))}
-            <div class="font-semibold" text_size={px(11.)} text_color={theme::text()}>{name}</div>
+            <div class="font-medium" text_size={px(11.)}>{name}</div>
             // Wide enough for "100%" and never narrower: a reading that grows
             // a digit must not push everything to its right along the bar.
             <div
-                class="min-w-[34px]"
-                text_size={px(11.5)}
+                class="min-w-[34px] font-medium"
+                text_size={px(12.)}
                 font_features={theme::tabular()}
-                text_color={theme::text_faint()}
+                text_color={theme::text()}
             >
                 {format!("{}%", percent.round() as i64)}
             </div>
@@ -34,17 +34,23 @@ fn stat(name: &'static str, percent: f64, kind: Kind, hover: &Hover) -> impl Int
     hover.opens(kind, dial)
 }
 
-/// One section, up to three dials. Grouping them says they are the same kind
-/// of thing, which is what stops this end of the bar reading as a row of
-/// unrelated glyphs.
+/// The two separators sit in the gaps beside the dials, outside the buttons.
 pub fn stats(snapshot: &system::Snapshot, metrics: &logo::Stats, hover: &Hover) -> impl IntoElement {
+    let gpu = snapshot.gpu.filter(|_| metrics.gpu);
+    let visible = metrics.cpu || metrics.ram || gpu.is_some();
     rsx! {
-        <div base={section()}>
+        <div base={section()} class="relative">
+            {...visible.then(|| rsx! {
+                <div class="absolute w-[1px] h-[14px]" left={-theme::GAP / 2.} top={px(6.)} bg={theme::white(0.14)} />
+            })}
             {...metrics.cpu.then(|| stat("CPU", snapshot.cpu, Kind::Cpu, hover))}
             {...metrics.ram.then(|| stat("RAM", snapshot.memory, Kind::Memory, hover))}
             // Only where the driver reports it: a dial stuck at zero is worse
             // than no dial.
-            {...snapshot.gpu.filter(|_| metrics.gpu).map(|gpu| stat("GPU", gpu, Kind::Gpu, hover))}
+            {...gpu.map(|gpu| stat("GPU", gpu, Kind::Gpu, hover))}
+            {...visible.then(|| rsx! {
+                <div class="absolute w-[1px] h-[14px]" right={-theme::GAP / 2.} top={px(6.)} bg={theme::white(0.14)} />
+            })}
         </div>
     }
 }
@@ -109,13 +115,13 @@ fn bell(feed: &notifs::Feed, output: &str) -> impl IntoElement {
     } else {
         Tone::Plain
     };
-    let count = if summary.unseen > 99 { "99+".to_string() } else { summary.unseen.to_string() };
-
     let screen = output.to_string();
     rsx! {
         <div base={slot(tone)} id="bell" onClick={move |_, _, cx| actions::toggle_centre(cx, screen.clone())}>
             {glyph(if summary.dnd { "notifications_off" } else { "notifications" }, px(17.))}
-            {...(summary.unseen > 0 && !open).then(|| badge(count))}
+            {...(summary.unseen > 0 && !open).then(|| {
+                badge(if summary.unseen > 99 { "99+".to_string() } else { summary.unseen.to_string() })
+            })}
         </div>
     }
 }
@@ -153,7 +159,7 @@ fn volume(volume: &Volume, hover: &Hover) -> impl IntoElement + use<> {
             }}
         >
             {glyph(name, px(17.))}
-            <div class="min-w-[34px]" text_size={px(11.5)} font_features={theme::tabular()}>{reading}</div>
+            <div class="min-w-[34px]" text_size={px(12.)} font_features={theme::tabular()}>{reading}</div>
         </div>
     };
     hover.opens(Kind::Volume, slot)
@@ -168,12 +174,11 @@ pub fn status(
     output: &str,
     hover: &Hover,
 ) -> impl IntoElement {
-    let bluetooth_glyph = match (&services.bluetooth.powered, services.bluetooth.connected) {
-        (false, _) => "bluetooth_disabled",
-        (true, connected) if connected > 0 => "bluetooth_connected",
-        (true, _) => "bluetooth",
+    let (bluetooth_glyph, bluetooth_tone) = match (services.bluetooth.powered, services.bluetooth.connected) {
+        (false, _) => ("bluetooth_disabled", Tone::Dim),
+        (true, connected) if connected > 0 => ("bluetooth_connected", Tone::Lit),
+        (true, _) => ("bluetooth", Tone::Plain),
     };
-    let bluetooth_tone = if services.bluetooth.powered { Tone::Plain } else { Tone::Dim };
     let (battery_glyph, battery_tone) = battery(snapshot.battery.as_ref(), &services.power.profile);
 
     rsx! {
@@ -256,13 +261,15 @@ pub fn wrench(features: &[services::Feature], hover: &Hover) -> impl IntoElement
 /// for a second set of features is a second font loaded.
 pub fn clock(date: &str, time: &str, hover: &Hover) -> impl IntoElement {
     let clock = rsx! {
-        <div base={section()} id="clock" class="gap-[8px] px-[11px]" text_size={px(12.5)} text_color={theme::text()}>
-            {glyph("calendar_month", px(16.)).text_color(theme::accent())}
+        <div base={pill(Tone::Plain)} id="clock" class="gap-[8px] px-[11px]">
+            {glyph("calendar_month", px(16.))}
             <div text_size={px(12.)} font_features={theme::tabular()} text_color={theme::text_dim()}>
                 {date.to_string()}
             </div>
             <div class="w-[1px] h-[12px]" bg={theme::white(0.14)} />
-            <div class="font-medium" font_features={theme::tabular()}>{time.to_string()}</div>
+            <div class="font-semibold" text_size={px(12.5)} text_color={theme::text()} font_features={theme::tabular()}>
+                {time.to_string()}
+            </div>
         </div>
     };
     hover.opens(Kind::Clock, clock)
@@ -276,7 +283,7 @@ pub fn power() -> impl IntoElement {
             base={pill(Tone::Alert)}
             id="power"
             class="px-[7px]"
-            hover={|style| style.bg(rgba(0xff8a8024))}
+            hover={|style| style.bg(theme::alert().opacity(0.14))}
             onClick={|_, _, cx| actions::session(cx)}
         >
             {glyph("power_settings_new", px(17.))}

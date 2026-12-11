@@ -11,8 +11,7 @@ use gpui::{
 };
 
 use super::column::{ASIDE, CENTRE, Column, What};
-use super::parts::{self, CRITICAL};
-use super::markup;
+use super::parts::{self, CRITICAL, Message};
 use crate::theme;
 use crate::ui::controls::round;
 use crate::ui::glyph::glyph;
@@ -21,15 +20,16 @@ use crate::ui::rsx;
 impl Column {
     fn row(&self, notif: &Notification, expanded: bool, cx: &Context<Self>) -> AnyElement {
         let id = notif.id;
-        let excerpt = if expanded { String::new() } else { markup::plain(&notif.body) };
+        let mut messages = self.centre.messages.borrow_mut();
+        let message = messages.entry(id).or_insert_with(|| Message::new(notif));
         let closing = self.feeds.server.clone();
         rsx! {
             <div
                 id={("row", id as usize)}
                 class="relative flex flex-col flex-none ml-[-8px]"
                 left={px(self.pulled(&What::Row(id)))}
-                rounded={px(9.)}
-                when={(expanded, |row| row.mb(px(5.)).pt(px(9.)).px(px(10.)).pb(px(10.)).bg(theme::white(0.045)))}
+                rounded={px(10.)}
+                when={(expanded, |row| row.mb(px(5.)).p(px(12.)).bg(theme::white(0.045)))}
                 when={(!expanded, |row| row.py(px(3.)).px(px(8.)))}
                 onMouseDown={(MouseButton::Left, cx.listener(move |column, _, _, cx| {
                     column.press(What::Row(id), f32::from(CENTRE));
@@ -39,24 +39,24 @@ impl Column {
                     closing.close(id, reason::DISMISSED)
                 })}
             >
-                <div class="flex items-baseline gap-[8px] min-w-[0px]" text_size={px(12.5)}>
+                <div class="flex items-baseline gap-[8px] min-w-[0px]" text_size={px(13.)}>
                     <div
                         class="min-w-[0px]"
                         text_color={if notif.urgency == CRITICAL { theme::alert() } else { theme::text() }}
                         when={(expanded, |summary| summary.flex_1().font_weight(FontWeight::MEDIUM))}
                         when={(!expanded, |summary| summary.flex_none().max_w(gpui::relative(0.62)).truncate())}
                     >
-                        {SharedString::from(notif.summary.clone())}
+                        {message.summary.clone()}
                     </div>
-                    {...(!expanded && !excerpt.is_empty()).then(|| rsx! {
-                        <div class="flex-1 min-w-[0px] truncate" text_color={theme::text_faint()}>
-                            {SharedString::from(excerpt)}
+                    {...(!expanded && !message.preview().is_empty()).then(|| rsx! {
+                        <div class="flex-1 min-w-[0px] truncate" text_color={theme::text_dim()}>
+                            {message.preview().clone()}
                         </div>
                     })}
                     {...expanded.then(|| parts::time(notif.time, self.now))}
                 </div>
-                {...(expanded && !notif.body.is_empty()).then(|| parts::body(id, &notif.body))}
-                {...expanded.then(|| self.actions(notif, cx))}
+                {...(expanded && !notif.body.is_empty()).then(|| message.body(id))}
+                {...expanded.then(|| self.actions(notif, message, cx))}
             </div>
         }
         .into_any_element()
@@ -110,17 +110,18 @@ impl Column {
                     }))}
                 >
                     {parts::avatar(newest, image, app_icon, urgency, true)}
-                    <div class="flex-1 min-w-[0px] truncate" text_size={px(12.)} text_color={theme::text_dim()}>
-                        {SharedString::from(name.to_string())}
+                    <div class="flex-1 min-w-[0px] truncate" text_size={px(14.)} font_weight={FontWeight::MEDIUM}>
+                        {SharedString::from(name)}
                     </div>
                     {parts::time(newest.time, self.now)}
                     <div
                         id={("count", index)}
-                        class="flex flex-none items-center gap-[1px] h-[22px] pl-[9px] pr-[3px] rounded-full cursor-pointer"
-                        bg={theme::white(0.07)}
-                        text_size={px(11.5)}
+                        class="flex flex-none items-center gap-[2px] h-[26px] pl-[9px] pr-[4px] cursor-pointer"
+                        rounded={px(8.)}
+                        bg={if expanded { theme::accent_tint(0.12) } else { theme::white(0.06) }}
+                        text_size={px(12.)}
                         font_features={theme::tabular()}
-                        text_color={theme::text_dim()}
+                        text_color={if expanded { theme::accent() } else { theme::text_dim() }}
                         hover={|style| style.bg(theme::white(0.13)).text_color(theme::text())}
                         onMouseDown={(MouseButton::Left, |_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation())}
                         onClick={cx.listener(move |column, _, _, cx| {
@@ -134,7 +135,7 @@ impl Column {
                 </div>
                 // Under the name rather than under the face, so that a group
                 // reads as one thing with a face and the rows as what it said.
-                <div class="flex flex-col gap-[1px] pt-[3px] pl-[38px]">
+                <div class="flex flex-col gap-[2px] pt-[4px] pl-[42px]">
                     {for notif in &notifs[..listed] {
                         {self.row(notif, expanded, cx)}
                     }}
@@ -172,13 +173,13 @@ impl Column {
         rsx! {
             <div
                 id="centre"
-                class="absolute flex flex-col gap-[12px] pt-[16px] px-[16px] pb-[10px]"
+                class="absolute flex flex-col gap-[16px] pt-[18px] px-[18px] pb-[12px]"
                 top={px(6.)}
                 bottom={px(12.)}
                 right={px(12. - aside)}
                 w={CENTRE}
                 opacity={self.centre.shown.map_or(1., |shown| shown.value())}
-                rounded={px(14.)}
+                rounded={theme::RADIUS}
                 bg={theme::panel()}
                 shadow={theme::panel_shadows()}
                 text_color={theme::text()}
@@ -186,7 +187,7 @@ impl Column {
             >
                 {self.reachable()}
                 <div class="flex flex-none items-center gap-[6px] min-h-[28px]">
-                    <div class="flex-1 min-w-[0px] font-medium" text_size={px(14.)}>{title}</div>
+                    <div class="flex-1 min-w-[0px] font-medium" text_size={px(17.)}>{title}</div>
                     <div
                         base={round(if dnd { "do_not_disturb_on" } else { "do_not_disturb_off" }, dnd)}
                         id="dnd"
@@ -197,13 +198,13 @@ impl Column {
                     })}
                 </div>
                 {...dnd.then(|| rsx! {
-                    <div class="flex-none" text_size={px(12.)} line_height={px(17.4)} text_color={theme::text_faint()}>
+                    <div class="flex-none" text_size={px(13.)} line_height={px(19.)} text_color={theme::text_dim()}>
                         {"Do not disturb is on. New notifications land here without popping up."}
                     </div>
                 })}
                 {if count == 0 {
                     rsx! {
-                        <div class="flex flex-1 items-center justify-center" text_size={px(13.)} text_color={theme::text_faint()}>
+                        <div class="flex flex-1 items-center justify-center" text_size={px(14.)} text_color={theme::text_dim()}>
                             {"All caught up"}
                         </div>
                     }
@@ -212,7 +213,7 @@ impl Column {
                     rsx! {
                         // Room at the sides for a row to be pulled sideways
                         // without the scroller clipping it against the text.
-                        <div id="groups" class="flex flex-col flex-1 gap-[16px] min-h-[0px] mx-[-8px] px-[8px] pt-[2px] pb-[8px] overflow-y-scroll">
+                        <div id="groups" class="flex flex-col flex-1 gap-[20px] min-h-[0px] mx-[-8px] px-[8px] pt-[2px] pb-[8px] overflow-y-scroll">
                             {for (index, (app, notifs)) in groups.iter().enumerate() {
                                 {self.group(index, app, notifs, cx, shown.as_deref_mut())}
                             }}

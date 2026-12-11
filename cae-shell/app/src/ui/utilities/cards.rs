@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use cae_core::{gamemode, network, recorder, services, volume};
-use gpui::{AnyElement, App, AppContext, Context, IntoElement, Render, SharedString, Styled, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, AppContext, Context, FontWeight, IntoElement, Render, SharedString, Styled, Window, div, prelude::*, px};
 
 use crate::feeds::Feeds;
 use crate::ui::controls::{chip, round, switch as flip};
@@ -22,9 +22,8 @@ fn card(children: Vec<AnyElement>) -> gpui::Div {
     rsx! {
         <div
             class="flex flex-col flex-none gap-[10px] p-[14px]"
-            rounded={px(14.)}
-            bg={theme::white(0.045)}
-            shadow={theme::edge(0.05)}
+            rounded={px(13.)}
+            bg={theme::white(0.048)}
         >
             {...children}
         </div>
@@ -40,8 +39,8 @@ fn mark(symbol: &'static str, lit: bool) -> gpui::Div {
     rsx! {
         <div
             class="flex flex-none items-center justify-center size-[38px] rounded-full"
-            bg={if lit { theme::accent() } else { theme::white(0.08) }}
-            text_color={if lit { theme::on_accent() } else { theme::text_dim() }}
+            bg={theme::accent_tint(if lit { 0.23 } else { 0.10 })}
+            text_color={theme::accent()}
         >
             {glyph(symbol, px(20.))}
         </div>
@@ -52,8 +51,8 @@ fn mark(symbol: &'static str, lit: bool) -> gpui::Div {
 fn saying(what: &'static str, doing: impl Into<SharedString>) -> gpui::Div {
     rsx! {
         <div class="flex flex-col flex-1 min-w-[0px] gap-[1px]">
-            <div class="flex-none" text_size={px(13.5)}>{what}</div>
-            <div class="flex-none" text_size={px(11.5)} text_color={theme::text_dim()}>{doing.into()}</div>
+            <div class="flex-none font-medium" text_size={px(14.)}>{what}</div>
+            <div class="flex-none" text_size={px(12.)} text_color={theme::text_dim()}>{doing.into()}</div>
         </div>
     }
 }
@@ -359,7 +358,7 @@ fn switch(
             rounded={px(12.)}
             bg={if on { theme::accent() } else { theme::white(0.07) }}
             text_color={if on { theme::on_accent() } else { theme::text_dim() }}
-            hover={|style| style.text_color(if on { theme::on_accent() } else { theme::text() })}
+            hover={move |style| if on { style.bg(theme::accent_tint(0.87)) } else { style.bg(theme::white(0.13)).text_color(theme::text()) }}
             onClick={pressed}
         >
             {glyph(symbol, px(20.))}

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyView, App, AppContext, Bounds, Context, Entity, IntoElement, Pixels, Render, ScrollWheelEvent, Size, Styled,
+    AnyView, App, AppContext, Bounds, Context, Entity, FontWeight, IntoElement, Pixels, Render, ScrollWheelEvent, Size, Styled,
     Task, WeakEntity, Window, canvas, div, point, prelude::*, px,
 };
 
@@ -25,8 +25,7 @@ const SHADOW: f32 = 48.;
 const BAR: f32 = 50.;
 pub const SURFACE: Size<Pixels> = Size { width: px(48. + 900. + 48.), height: px(50. + 448. + 48.) };
 
-const HEAD: Pixels = px(46.);
-const TAB: Pixels = px(132.);
+const HEAD: Pixels = px(52.);
 
 const ENTER: Duration = Duration::from_millis(260);
 const LEAVE: Duration = Duration::from_millis(170);
@@ -201,11 +200,12 @@ impl Render for Pane {
         let (shown, marker) = (self.shown.value(), self.marker.value());
         let page = self.page(cx);
         let several = self.tabs.len() > 1;
+        let tab_width = WIDTH / self.tabs.len().max(1) as f32;
 
         let head = rsx! {
             <div
                 id="pages"
-                class="relative flex flex-none items-center px-[14px]"
+                class="relative flex flex-none items-center"
                 h={HEAD}
                 onScrollWheel={cx.listener(|pane, event: &ScrollWheelEvent, _, cx| {
                     let down = f32::from(event.delta.pixel_delta(px(20.)).y) < 0.;
@@ -214,26 +214,24 @@ impl Render for Pane {
             >
                 {...several.then(|| rsx! {
                     <div
-                        class="absolute h-[30px]"
-                        top={px(8.)}
-                        left={px(14.) + TAB * marker}
-                        w={TAB}
-                        rounded={px(9.)}
-                        bg={theme::highlight()}
-                        shadow={theme::highlight_shadows()}
+                        class="absolute h-[3px] w-[104px] rounded-full"
+                        bottom={px(0.)}
+                        left={tab_width * (marker + 0.5) - px(52.)}
+                        bg={theme::accent()}
                     />
                 })}
-                {for (index, tab) in self.tabs.clone().into_iter().enumerate() {
+                {for (index, tab) in self.tabs.iter().copied().enumerate() {
                     <div
                         id={("page", index)}
-                        class="relative flex flex-none items-center justify-center gap-[8px] h-[30px] cursor-pointer"
-                        w={TAB}
-                        text_size={px(12.5)}
-                        text_color={if tab == self.tab { theme::text() } else { theme::text_dim() }}
+                        class="relative flex flex-none items-center justify-center gap-[9px] h-full cursor-pointer"
+                        w={tab_width}
+                        text_size={px(13.5)}
+                        font_weight={FontWeight::MEDIUM}
+                        text_color={if tab == self.tab { theme::accent() } else { theme::text_dim() }}
                         when={(tab != self.tab, |tab| tab.hover(|style| style.text_color(theme::text())))}
                         onClick={cx.listener(move |pane, _, _, cx| pane.turn_to(tab, cx))}
                     >
-                        {glyph(tab.glyph(), px(16.))}
+                        {glyph(tab.glyph(), px(18.))}
                         {tab.title()}
                     </div>
                 }}

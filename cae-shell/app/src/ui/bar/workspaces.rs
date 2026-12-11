@@ -35,7 +35,7 @@ pub struct Marker {
 
 impl Marker {
     /// Points the marker at a pip, starting a journey if that is news.
-    pub fn aim(&mut self, slot: usize) {
+    fn aim(&mut self, slot: usize) {
         if slot != self.to {
             self.from = self.to;
             self.to = slot;
@@ -87,14 +87,9 @@ fn pips(workspaces: &[&hypr::Workspace], options: &logo::BarConfig) -> (Vec<Pip>
     (pips, (focused - 1 - offset).max(0) as usize)
 }
 
-/// Which slot the marker belongs under, for the strip to aim it before it
-/// draws.
-pub fn focused_slot(workspaces: &[&hypr::Workspace], options: &logo::BarConfig) -> usize {
-    pips(workspaces, options).1
-}
-
-pub fn row(workspaces: &[&hypr::Workspace], options: &logo::BarConfig, marker: Marker) -> impl IntoElement {
-    let (pips, _) = pips(workspaces, options);
+pub fn row(workspaces: &[&hypr::Workspace], options: &logo::BarConfig, marker: &mut Marker) -> impl IntoElement + use<> {
+    let (pips, focused) = pips(workspaces, options);
+    marker.aim(focused);
 
     // The run of workspaces that have something on them: it says which part
     // of the row is in use without marking each one.
@@ -108,7 +103,7 @@ pub fn row(workspaces: &[&hypr::Workspace], options: &logo::BarConfig, marker: M
                 left={px(INSET + first as f32 * PITCH)}
                 w={px((last - first + 1) as f32 * PITCH - 2.)}
                 rounded={px(6.)}
-                bg={theme::white(0.05)}
+                bg={theme::accent_tint(0.10)}
             />
         }
     });
@@ -121,8 +116,6 @@ pub fn row(workspaces: &[&hypr::Workspace], options: &logo::BarConfig, marker: M
             class="relative flex flex-none items-center h-[26px]"
             gap={px(PITCH - PIP)}
             px={px(INSET)}
-            rounded={theme::PILL_RADIUS}
-            bg={theme::white(0.03)}
             // Scrolling the row walks the workspaces, and stops there: the
             // bar behind it would take the same scroll for the volume.
             onScrollWheel={|event: &ScrollWheelEvent, window: &mut Window, cx: &mut App| {
@@ -132,7 +125,7 @@ pub fn row(workspaces: &[&hypr::Workspace], options: &logo::BarConfig, marker: M
             }}
         >
             {...occupied_run}
-            {travelling(marker, options.active_trail)}
+            {travelling(*marker, options.active_trail)}
             {for pip in pips {
                 {number(pip, show_windows)}
             }}
@@ -146,8 +139,8 @@ fn number(pip: Pip, show_windows: bool) -> impl IntoElement {
     let id = pip.id;
     let colour = match (pip.focused, pip.occupied) {
         (true, _) => theme::on_accent(),
-        (false, true) => theme::text_dim(),
-        (false, false) => theme::text_faint(),
+        (false, true) => theme::text(),
+        (false, false) => theme::text_dim(),
     };
 
     rsx! {
@@ -156,11 +149,11 @@ fn number(pip: Pip, show_windows: bool) -> impl IntoElement {
             class="relative flex items-center justify-center h-[20px]"
             w={px(PIP)}
             rounded={px(6.)}
-            text_size={px(11.5)}
+            text_size={px(12.)}
             font_features={theme::tabular()}
             text_color={colour}
             when={(pip.focused, |pip| pip.font_weight(FontWeight::SEMIBOLD))}
-            when={(!pip.focused, |pip| pip.hover(|style| style.text_color(theme::text_dim())))}
+            when={(!pip.focused, |pip| pip.hover(|style| style.bg(theme::white(0.08)).text_color(theme::text())))}
             onClick={move |_, _, cx| actions::focus_workspace(cx, id)}
         >
             {pip.label}
@@ -207,4 +200,26 @@ fn travelling(marker: Marker, trail: bool) -> impl IntoElement {
             marker.left(px(left_edge)).w(px(right_edge - left_edge))
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_labels_and_marker_follow_the_same_page() {
+        let occupied = hypr::Workspace { id: 6, windows: 2, ..Default::default() };
+        let focused = hypr::Workspace { id: 9, windows: 1, focused: true, ..Default::default() };
+        let options = logo::BarConfig { occupied_label: "+".into(), active_label: "*".into(), ..Default::default() };
+        let (shown, slot) = pips(&[&occupied, &focused], &options);
+        assert_eq!(shown.iter().map(|pip| pip.label.as_str()).collect::<Vec<_>>(), ["+", "7", "8", "*", "10"]);
+        assert_eq!(shown[slot].id, focused.id);
+        assert!(shown[slot].focused);
+        assert_eq!(shown[0].windows, 2);
+
+        let mut marker = Marker::default();
+        marker.aim(slot);
+        marker.aim(slot);
+        assert_eq!((marker.from, marker.to, marker.journey), (0, 3, 1));
+    }
 }

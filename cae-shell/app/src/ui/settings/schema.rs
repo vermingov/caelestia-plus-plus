@@ -22,6 +22,14 @@ pub enum Pick {
 }
 
 impl Pick {
+    /// Compare the stored value without allocating each option as JSON.
+    pub fn matches(self, value: &serde_json::Value) -> bool {
+        match self {
+            Pick::Flag(flag) => value.as_bool() == Some(flag),
+            Pick::Word(word) => value.as_str() == Some(word),
+        }
+    }
+
     pub fn to_json(self) -> serde_json::Value {
         match self {
             Pick::Flag(flag) => flag.into(),
@@ -205,8 +213,10 @@ const DASHBOARD: &[Section] = &[
     },
 ];
 
-/// The nine places the desktop clock can sit, in the order they are read:
-/// down the screen, then across it. The last is where it is by default.
+pub(super) const CLOCK_POSITION: Source = shell("background.desktopClock.position");
+
+/// The nine places the desktop clock can sit, row by row from the top left.
+/// The last is where it is by default.
 const CLOCK_SPOTS: &[(&str, Pick)] = &[
     ("Top left", Pick::Word("top-left")),
     ("Top centre", Pick::Word("top-center")),
@@ -232,7 +242,7 @@ pub const LOOK: &[Section] = &[
         title: "Desktop clock",
         items: &[
             switch("Show it", shell("background.desktopClock.enabled"), false).noted("The time on the wallpaper, behind everything that is worked in"),
-            choice("Where", shell("background.desktopClock.position"), 8, CLOCK_SPOTS).needs(shell("background.desktopClock.enabled"), false),
+            choice("Where", CLOCK_POSITION, 8, CLOCK_SPOTS).needs(shell("background.desktopClock.enabled"), false),
             scaled("Size", shell("background.desktopClock.scale"), 1., (40., 400., 10.), 100., "%")
                 .needs(shell("background.desktopClock.enabled"), false),
             switch("Plate behind it", shell("background.desktopClock.background.enabled"), true)
@@ -777,6 +787,22 @@ mod tests {
                 assert!(otherwise < options.len(), "{page:?}: {} starts on an option it does not have", row.label);
             }
         }
+    }
+
+    #[test]
+    fn choices_match_their_stored_values_without_coercion() {
+        for Listed { row, .. } in every_row() {
+            if let Control::Choice { options, .. } = row.control {
+                for (_, pick) in options {
+                    let stored = pick.to_json();
+                    for (_, option) in options {
+                        assert_eq!(option.matches(&stored), pick == option);
+                    }
+                }
+            }
+        }
+        assert!(!Pick::Flag(false).matches(&"false".into()));
+        assert!(!Pick::Word("true").matches(&true.into()));
     }
 
     #[test]

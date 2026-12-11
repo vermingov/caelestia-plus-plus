@@ -217,7 +217,7 @@ impl Render for Menu {
                 w={WIDTH}
                 opacity={shown}
                 mr={px(18. - 14. * (1. - shown))}
-                rounded={px(15.)}
+                rounded={px(20.)}
                 bg={theme::pane()}
                 shadow={theme::pane_shadows()}
                 text_color={theme::text()}
@@ -228,9 +228,8 @@ impl Render for Menu {
                     left={px(8.)}
                     right={px(8.)}
                     h={px(ROW)}
-                    rounded={px(10.)}
+                    rounded={px(12.)}
                     bg={theme::highlight()}
-                    shadow={theme::highlight_shadows()}
                 />
                 {for (index, way) in self.ways.iter().enumerate() {
                     <div
@@ -247,7 +246,7 @@ impl Render for Menu {
                             menu.run(window, cx);
                         })}
                     >
-                        {glyph(way.glyph.clone(), px(22.))}
+                        {glyph(way.glyph.clone(), px(21.)).when(index == self.chosen, |icon| icon.text_color(theme::accent()))}
                         {way.label}
                     </div>
                 }}

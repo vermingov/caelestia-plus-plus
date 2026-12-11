@@ -17,7 +17,8 @@ use gpui::{
     prelude::*, px,
 };
 
-use super::{Surfaces, markup};
+use super::Surfaces;
+use super::parts::Message;
 use crate::ease::{Curve, Tween};
 use crate::feeds::Feeds;
 use crate::theme;
@@ -72,6 +73,7 @@ pub(super) struct Toast {
     /// As last heard of. Kept after the notification has gone, because its
     /// toast is still on its way out and has to be drawn as it was.
     pub(super) notif: Notification,
+    pub(super) message: Rc<Message>,
     pub(super) expanded: bool,
     pub(super) leaving: bool,
     /// Off to the left rather than the right: the way it was thrown.
@@ -91,6 +93,7 @@ impl Toast {
         shown.go(1., Duration::from_millis(220), Curve::Out);
         Toast {
             notif: notif.clone(),
+            message: Message::new(notif),
             expanded,
             leaving: false,
             leftwards: false,
@@ -101,6 +104,37 @@ impl Toast {
             aside,
             shown,
         }
+    }
+
+    /// Progress often changes with every feed update. Keep the text and
+    /// pictures in place unless their contents change, even for an update
+    /// that reuses both the ID and the timestamp.
+    fn refresh(&mut self, notif: &Notification) {
+        let old = &mut self.notif;
+        if old.summary != notif.summary || old.body != notif.body {
+            self.message = Message::new(notif);
+            old.summary.clone_from(&notif.summary);
+            old.body.clone_from(&notif.body);
+        }
+        if old.actions != notif.actions {
+            old.actions.clone_from(&notif.actions);
+        }
+        if old.image != notif.image {
+            old.image = notif.image.clone();
+        }
+        if old.app_icon != notif.app_icon {
+            old.app_icon = notif.app_icon.clone();
+        }
+        if old.app_name != notif.app_name {
+            old.app_name.clone_from(&notif.app_name);
+        }
+        old.time = notif.time;
+        old.urgency = notif.urgency;
+        old.progress = notif.progress;
+        old.transient = notif.transient;
+        old.resident = notif.resident;
+        old.has_action_icons = notif.has_action_icons;
+        old.expire_timeout = notif.expire_timeout;
     }
 
     fn leave(&mut self) {
@@ -127,6 +161,9 @@ pub(super) struct Centre {
     /// Which groups are unfolded. Kept here rather than with each group, so
     /// that one redrawn because its notifications changed stays as it was.
     pub(super) unfolded: HashSet<String>,
+    /// Only rows drawn for this snapshot of the feed. A replacement can
+    /// carry the same ID as the notification it replaces.
+    pub(super) messages: RefCell<HashMap<u32, Rc<Message>>>,
     /// The pointer has been in it. Opened from a key, the pointer may be the
     /// other side of the screen, and a centre that shut because the pointer
     /// was not already on it would never be seen.
@@ -224,6 +261,7 @@ impl Column {
         let feed = &self.feeds.notifs.read(cx).value;
         let here = !feed.centre.is_empty() && feed.centre == self.output;
         self.pictures_changed = true;
+        self.centre.messages.get_mut().clear();
         self.centre.unfolded.retain(|app| feed.list.iter().any(|n| n.app_name == *app));
         self.pulls.retain(|what, _| match what {
             What::Toast(_) => true, // May still be animating out.
@@ -239,7 +277,7 @@ impl Column {
 
         for toast in &mut self.toasts {
             match shown.iter().find(|notif| notif.id == toast.notif.id) {
-                Some(notif) if !toast.leaving => toast.notif = (*notif).clone(),
+                Some(notif) if !toast.leaving => toast.refresh(notif),
                 _ => toast.leave(),
             }
         }
@@ -281,8 +319,9 @@ impl Column {
     fn sweep(&mut self) -> bool {
         let before = (self.toasts.len(), self.centre.drawn);
         self.toasts.retain(|toast| !(toast.leaving && !toast.still_moving()));
-        if !self.centre.open && self.centre.aside.is_some_and(|aside| aside.done()) {
+        if self.centre.drawn && !self.centre.open && self.centre.aside.is_some_and(|aside| aside.done()) {
             self.centre.drawn = false;
+            self.centre.messages.get_mut().clear();
         }
         self.pictures_changed |= before != (self.toasts.len(), self.centre.drawn);
         self.pulls.retain(|what, pull| {
@@ -408,9 +447,8 @@ impl Column {
         }
     }
 
-    pub(super) fn copy(&mut self, id: u32, body: &str, summary: &str, cx: &mut Context<Self>) {
-        let text = if body.is_empty() { summary.to_string() } else { markup::plain(body) };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    pub(super) fn copy(&mut self, id: u32, text: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
         self.copied.insert(id, Instant::now());
         cx.notify();
 
@@ -502,9 +540,8 @@ impl Render for Column {
                         <div class="flex flex-none justify-end">
                             <div
                                 class="flex-none py-[4px] px-[11px] rounded-full"
-                                bg={gpui::rgba(0x0d0d0fe0)}
-                                shadow={theme::edge(0.06)}
-                                text_size={px(11.5)}
+                                bg={theme::panel()}
+                                text_size={px(12.)}
                                 text_color={theme::text_dim()}
                             >
                                 {format!("{waiting} more waiting")}
@@ -540,5 +577,44 @@ impl Render for Column {
             </div>
         }
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cae_core::notifs::Action;
+
+    #[test]
+    fn progress_reuses_text_but_a_replacement_can_change_everything_at_once() {
+        let mut notif = Notification {
+            id: 7,
+            time: 123,
+            summary: "Downloading".into(),
+            body: "<b>File</b>".into(),
+            progress: Some(5),
+            popup: true,
+            ..Default::default()
+        };
+        let mut toast = Toast::arriving(&notif, true);
+        let original = Rc::clone(&toast.message);
+        notif.progress = Some(90);
+        toast.refresh(&notif);
+        assert!(Rc::ptr_eq(&original, &toast.message));
+        assert_eq!(toast.notif.progress, Some(90));
+
+        notif.summary = "Complete".into();
+        notif.body = "Ready<br>to open".into();
+        notif.progress = None;
+        notif.actions.push(Action { identifier: "open".into(), text: "Open".into() });
+        notif.image = "/tmp/photo".into();
+        toast.refresh(&notif);
+        assert!(toast.expanded);
+        assert_eq!(toast.notif.progress, None);
+        assert_eq!(toast.notif.image, notif.image);
+        assert_eq!(toast.notif.actions, notif.actions);
+        assert_eq!(toast.message.summary.as_str(), "Complete");
+        assert_eq!(toast.message.preview().as_str(), "Ready to open");
+        assert_eq!(original.preview().as_str(), "File");
     }
 }

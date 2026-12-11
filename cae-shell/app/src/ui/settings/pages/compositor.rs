@@ -553,7 +553,8 @@ impl Options {
             let field = cx.new(|cx| Field::new("", cx));
             field.update(cx, |field, cx| field.set_text(value, cx));
             let option = name.clone();
-            cx.on_blur(&field.focus_handle(cx), window, move |page: &mut Options, _, cx| page.commit(&option, cx)).detach();
+            let blur = cx.on_blur(&field.focus_handle(cx), window, move |page: &mut Options, _, cx| page.commit(&option, cx));
+            cx.on_release(move |_, _| drop(blur)).detach();
             self.fields.insert(name, field);
         }
         cx.notify();

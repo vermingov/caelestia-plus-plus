@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use cae_core::{config, lyrics, media, web};
 use gpui::{
-    AnyElement, AppContext, Context, FontWeight, IntoElement, ObjectFit, Render, ScrollHandle, SharedString, Window,
+    AnyElement, AppContext, Context, FontWeight, IntoElement, ObjectFit, Render, ScrollHandle, SharedString, Task, Window,
     div, img, point, prelude::*, px,
 };
 
@@ -53,6 +53,7 @@ pub struct Media {
     list: ScrollHandle,
     seek: Slide,
     pictures: Pictures,
+    next_line: Option<Task<()>>,
 }
 
 fn minutes(microseconds: i64) -> String {
@@ -87,7 +88,8 @@ impl Media {
 
         // The bar already hears when what is playing changes. The position is
         // asked for, because no player announces it.
-        cx.observe(&reach.feeds.media, |page: &mut Media, _, cx| page.look(cx)).detach();
+        let tracks = cx.observe(&reach.feeds.media, |page: &mut Media, _, cx| page.look(cx));
+        cx.on_release(move |_, _| drop(tracks)).detach();
         cx.spawn(async move |page, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(every.clamp(100, 5000))).await;
@@ -110,6 +112,7 @@ impl Media {
             list: ScrollHandle::new(),
             seek: Slide::default(),
             pictures: Pictures::new(cx),
+            next_line: None,
         };
         page.look(cx);
         page
@@ -210,8 +213,9 @@ impl Media {
                     class="flex flex-none items-center justify-center rounded-full"
                     size={px(if large { 44. } else { 36. })}
                     text_color={if live { theme::text() } else { theme::text_faint() }}
-                    when={(large, |button| button.bg(theme::white(0.09)))}
-                    when={(live, |button| button.cursor_pointer().hover(|style| style.bg(theme::white(0.15))))}
+                    when={(large, |button| button.bg(if live { theme::accent_tint(0.15) } else { theme::white(0.06) }))}
+                    when={(large && live, |button| button.text_color(theme::accent()))}
+                    when={(live, |button| button.cursor_pointer().hover(|style| style.bg(if large { theme::accent_tint(0.23) } else { theme::white(0.09) })))}
                     onClick={cx.listener(move |page, _, _, cx| if live { page.control(action, cx) })}
                 >
                     {glyph(symbol, px(if large { 26. } else { 22. }))}
@@ -250,10 +254,10 @@ impl Media {
                         key={index}
                         class="flex flex-none items-center truncate"
                         h={px(LINE)}
-                        text_size={px(if Some(index) == sung { 16. } else { 14. })}
+                        text_size={px(if Some(index) == sung { 17. } else { 14. })}
                         font_weight={if Some(index) == sung { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }}
                         text_color={match sung {
-                            Some(sung) if index == sung => theme::text(),
+                            Some(sung) if index == sung => theme::accent(),
                             Some(sung) if index < sung => theme::text_faint(),
                             _ => theme::text_dim(),
                         }}
@@ -272,9 +276,9 @@ impl Media {
 
 fn quiet(symbol: &'static str, says: &'static str) -> AnyElement {
     rsx! {
-        <div class="flex flex-col flex-1 items-center justify-center gap-[8px]" text_color={theme::text_faint()}>
-            {glyph(symbol, px(26.))}
-            <div text_size={px(13.)}>{says}</div>
+        <div class="flex flex-col flex-1 items-center justify-center gap-[12px]" text_color={theme::text_dim()}>
+            {glyph(symbol, px(30.))}
+            <div text_size={px(14.)}>{says}</div>
         </div>
     }
     .into_any_element()
@@ -283,31 +287,25 @@ fn quiet(symbol: &'static str, says: &'static str) -> AnyElement {
 impl Render for Media {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.pictures.keep_only(self.cover.clone(), window, cx);
-        let now = self.shown().cloned();
-        let position = self.position();
-        // The words move with the song, so while it plays this is drawn
-        // again as the screen is: nothing else on the page needs it to be.
-        let following = matches!(self.words, Words::Found(_)) && now.as_ref().is_some_and(|now| now.playing);
-        if following || !self.scrolled.done() {
-            window.request_animation_frame();
-        }
-
-        let (title, artist, album, length, can_seek) = match &now {
-            Some(now) => (
-                if now.title.is_empty() { now.identity.clone() } else { now.title.clone() },
-                now.artist.clone(),
-                now.album.clone(),
-                now.length,
-                now.can_seek && now.length > 0 && !now.track.is_empty(),
-            ),
-            None => ("Nothing is playing".to_string(), String::new(), String::new(), 0, false),
+        self.next_line = None;
+        let Some(now) = self.shown() else {
+            return quiet("music_note", "Nothing is playing");
         };
-        let by = [artist, album].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+        let position = self.position();
+        let playing = now.playing;
+        let title = if now.title.is_empty() { now.identity.clone() } else { now.title.clone() };
+        let (artist, album, length) = (now.artist.as_str(), now.album.as_str(), now.length);
+        let can_seek = now.can_seek && length > 0 && !now.track.is_empty();
+        let by = match (artist, album) {
+            ("", album) => album.to_string(),
+            (artist, "") => artist.to_string(),
+            _ => format!("{artist} · {album}"),
+        };
 
         let seek_to = {
-            let target = now.as_ref().map(|now| (now.bus.clone(), now.track.clone()));
+            let target = (now.bus.clone(), now.track.clone());
             move |seconds: i64, cx: &mut gpui::App| {
-                let Some((bus, track)) = target.clone() else { return };
+                let (bus, track) = target.clone();
                 cx.background_spawn(async move { media::set_position(&bus, &track, seconds * 1_000_000) }).detach();
             }
         };
@@ -316,16 +314,19 @@ impl Render for Media {
         let others: Vec<AnyElement> = self
             .players
             .iter()
+            .filter(|_| self.players.len() > 1)
             .enumerate()
             .map(|(index, player)| {
-                let (bus, is_shown) = (player.bus.clone(), now.as_ref().is_some_and(|now| now.bus == player.bus));
+                let (bus, is_shown) = (player.bus.clone(), now.bus == player.bus);
                 rsx! {
                     <div
                         id={("player", index)}
-                        class="flex flex-none items-center h-[22px] px-[10px] rounded-full cursor-pointer max-w-[120px]"
-                        text_size={px(11.)}
-                        bg={theme::white(if is_shown { 0.16 } else { 0.06 })}
-                        text_color={if is_shown { theme::text() } else { theme::text_dim() }}
+                        class="flex flex-none items-center h-[26px] px-[10px] cursor-pointer max-w-[120px]"
+                        rounded={px(7.)}
+                        text_size={px(12.)}
+                        bg={if is_shown { theme::accent_tint(0.12) } else { theme::white(0.04) }}
+                        text_color={if is_shown { theme::accent() } else { theme::text_dim() }}
+                        when={(!is_shown, |button| button.hover(|style| style.bg(theme::white(0.08)).text_color(theme::text())))}
                         onClick={cx.listener(move |page, _, _, cx| {
                             page.chosen = bus.clone();
                             page.follow_track(cx);
@@ -340,11 +341,26 @@ impl Render for Media {
             })
             .collect();
 
+        // Only the line transition needs a repaint every frame. Between
+        // lines, wake when the displayed second or the lyric changes.
+        let words = self.words(position);
+        if !self.scrolled.done() {
+            window.request_animation_frame();
+        } else if playing && self.heard.is_some() && (length <= 0 || position < length)
+            && let Words::Found(lines) = &self.words
+        {
+            let delay = next_change(lines, self.sung, position);
+            self.next_line = Some(cx.spawn(async move |page, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = page.update(cx, |_, cx| cx.notify());
+            }));
+        }
+
         rsx! {
             <div class="flex size-full" image_cache={self.pictures.cache()}>
-                <div class="flex flex-col flex-none justify-between w-[340px] h-full p-[24px]">
+                <div class="flex flex-col flex-none justify-between w-[340px] h-full p-[24px]" rounded_bl={px(15.)} bg={theme::accent_tint(0.055)}>
                     <div class="flex items-center gap-[18px]">
-                        <div class="flex flex-none items-center justify-center size-[112px]" rounded={px(12.)} bg={theme::white(0.05)} shadow={theme::edge(0.06)} text_color={theme::text_faint()}>
+                        <div class="flex flex-none items-center justify-center size-[112px]" rounded={px(12.)} bg={theme::white(0.05)} text_color={theme::text_dim()}>
                             {match &self.cover {
                                 Some(cover) => rsx! { <img src={cover.clone()} class="flex-none size-full" rounded={px(12.)} object_fit={ObjectFit::Cover} /> }
                                     .into_any_element(),
@@ -352,8 +368,8 @@ impl Render for Media {
                             }}
                         </div>
                         <div class="flex flex-col flex-1 gap-[5px] min-w-[0px]">
-                            <div class="truncate" text_size={px(16.)} font_weight={FontWeight::MEDIUM}>{title}</div>
-                            <div class="truncate" text_size={px(12.5)} text_color={theme::text_dim()}>{by}</div>
+                            <div class="truncate" text_size={px(17.)} font_weight={FontWeight::MEDIUM}>{title}</div>
+                            <div class="truncate" text_size={px(13.)} text_color={theme::text_dim()}>{by}</div>
                         </div>
                     </div>
                     <div class="flex flex-col gap-[6px]">
@@ -362,24 +378,40 @@ impl Render for Media {
                         } else {
                             rsx! { <div class="flex-none h-[4px] my-[6px] rounded-full" bg={theme::white(0.07)} /> }.into_any_element()
                         }}
-                        <div class="flex justify-between" text_size={px(11.5)} text_color={theme::text_faint()} font_features={theme::tabular()}>
+                        <div class="flex justify-between" text_size={px(12.)} text_color={theme::text_dim()} font_features={theme::tabular()}>
                             <div>{minutes(shown_at)}</div>
                             <div>{if length > 0 { minutes(length) } else { String::new() }}</div>
                         </div>
                     </div>
                     {self.transport(cx)}
-                    <div class="flex flex-wrap justify-center gap-[4px] min-h-[22px]">{...(self.players.len() > 1).then_some(others).into_iter().flatten()}</div>
+                    <div class="flex flex-wrap justify-center gap-[4px] min-h-[22px]">{...others}</div>
                 </div>
-                <div class="flex-none w-[1px] h-full" bg={theme::white(0.06)} />
-                <div class="flex flex-col flex-1 min-w-[0px] h-full">{self.words(position)}</div>
+                <div class="flex flex-col flex-1 min-w-[0px] h-full">{words}</div>
             </div>
         }
+        .into_any_element()
     }
+}
+
+fn next_change(lines: &[lyrics::Line], sung: Option<usize>, position: i64) -> Duration {
+    let second = 1_000_000 - position.rem_euclid(1_000_000);
+    let next = lines.get(sung.map_or(0, |index| index + 1));
+    let until = next.map(|line| line.at.saturating_mul(1000).saturating_sub(position)).unwrap_or(second);
+    Duration::from_micros(until.clamp(1_000, second.max(1_000)) as u64)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::minutes;
+    use super::*;
+
+    #[test]
+    fn wake_at_the_next_lyric_or_clock_tick() {
+        let lines = [lyrics::Line { at: 350, text: String::new() }, lyrics::Line { at: 3100, text: String::new() }];
+        assert_eq!(next_change(&lines, None, 100_000), Duration::from_millis(250));
+        assert_eq!(next_change(&lines, Some(0), 400_000), Duration::from_millis(600));
+        assert_eq!(next_change(&lines, Some(0), 3_040_000), Duration::from_millis(60));
+        assert_eq!(next_change(&lines, Some(1), 3_500_000), Duration::from_millis(500));
+    }
 
     #[test]
     fn a_position_is_said_as_minutes_and_seconds() {

@@ -38,7 +38,7 @@ pub struct Bar {
 
 impl Bar {
     pub fn new(reach: &Reach, window: &mut Window, cx: &mut Context<Self>) -> Bar {
-        cx.observe(&reach.store, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &reach.store);
         let rest = cx.new(|cx| ListPage::new(schema::BAR, reach, window, cx));
         Bar { reach: reach.clone(), rest }
     }

@@ -1,6 +1,7 @@
 //! Applications: which ones the shell opens things with, and what the
 //! launcher makes of each.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,7 +9,7 @@ use cae_core::gpus::{self, Gpu};
 use cae_core::launcher::apps::{self, App};
 use cae_core::launcher::config::matches_any;
 use cae_core::launcher::icons::Icons;
-use gpui::{AnyElement, AppContext, Context, Entity, Focusable, FontWeight, IntoElement, ObjectFit, Render, Window, div, img, prelude::*, px};
+use gpui::{AnyElement, AppContext, Context, Entity, Focusable, FontWeight, IntoElement, ObjectFit, Render, RetainAllImageCache, Window, div, img, prelude::*, px};
 use serde_json::Value;
 
 use super::super::Page;
@@ -101,7 +102,7 @@ pub struct Apps {
 
 impl Apps {
     pub fn new(reach: &Reach, cx: &mut Context<Self>) -> Apps {
-        cx.observe(&reach.store, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &reach.store);
         cx.spawn(async move |page, cx| {
             let cards = cx.background_spawn(async { gpus::list().len() }).await;
             let _ = page.update(cx, |page: &mut Apps, cx| {
@@ -173,7 +174,8 @@ pub struct AppList {
     search: Entity<Field>,
     apps: Arc<Vec<App>>,
     /// Icon files by icon name, found for the rows that have been shown.
-    icons: Vec<(String, Option<PathBuf>)>,
+    icons: HashMap<String, Option<PathBuf>>,
+    images: Entity<RetainAllImageCache>,
     cards: Vec<Gpu>,
     assigned: std::collections::BTreeMap<String, String>,
     looked: bool,
@@ -181,7 +183,7 @@ pub struct AppList {
 
 impl AppList {
     pub fn new(purpose: Purpose, reach: &Reach, window: &mut Window, cx: &mut Context<Self>) -> AppList {
-        cx.observe(&reach.store, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &reach.store);
         let search = cx.new(|cx| Field::new("Search the apps on this machine", cx));
         cx.subscribe(&search, |list: &mut AppList, _, _: &FieldEvent, cx| list.find_icons(cx)).detach();
         window.focus(&search.focus_handle(cx), cx);
@@ -206,7 +208,8 @@ impl AppList {
             purpose,
             search,
             apps: Arc::default(),
-            icons: Vec::new(),
+            icons: HashMap::new(),
+            images: RetainAllImageCache::new(cx),
             cards: Vec::new(),
             assigned: Default::default(),
             looked: false,
@@ -228,12 +231,13 @@ impl AppList {
     /// draws: each is a walk of the icon theme's directories.
     fn find_icons(&mut self, cx: &mut Context<Self>) {
         cx.notify();
-        let wanted: Vec<String> = self
-            .shown(cx)
-            .iter()
+        // Reserve names before the background lookup. Another keystroke or a
+        // second app with the same icon must not start the same walk again.
+        let mut wanted: Vec<_> = self.shown(cx).iter()
+            .filter(|app| !self.icons.contains_key(&app.icon))
             .map(|app| app.icon.clone())
-            .filter(|icon| !self.icons.iter().any(|(known, _)| known == icon))
             .collect();
+        wanted.retain(|icon| self.icons.insert(icon.clone(), None).is_none());
         if wanted.is_empty() {
             return;
         }
@@ -241,7 +245,10 @@ impl AppList {
             let found = cx
                 .background_spawn(async move {
                     let icons = Icons::new();
-                    wanted.into_iter().map(|icon| (icon.clone(), icons.resolve(&icon).map(PathBuf::from))).collect::<Vec<_>>()
+                    wanted.into_iter().map(|icon| {
+                        let found = icons.resolve(&icon).map(PathBuf::from);
+                        (icon, found)
+                    }).collect::<Vec<_>>()
                 })
                 .await;
             let _ = list.update(cx, |list: &mut AppList, cx| {
@@ -275,7 +282,7 @@ impl AppList {
     }
 
     fn icon(&self, app: &App) -> AnyElement {
-        let file = self.icons.iter().find(|(name, _)| *name == app.icon).and_then(|(_, file)| file.clone());
+        let file = self.icons.get(&app.icon).and_then(Clone::clone);
         match file {
             Some(file) => rsx! { <img src={file} class="flex-none size-[26px]" object_fit={ObjectFit::Contain} /> }.into_any_element(),
             None => rsx! { <div class="flex-none size-[26px]" /> }.into_any_element(),
@@ -358,7 +365,7 @@ impl Render for AppList {
         let nothing_found = self.looked && rows.is_empty();
 
         rsx! {
-            <div base={page()}>
+            <div base={page()} image_cache={self.images.clone()}>
                 {searched(&self.search, self.search.read(cx).is_focused())}
                 {...rows}
                 {...nothing_found.then(|| nothing("search_off", "No app by that name"))}
@@ -383,7 +390,7 @@ pub struct AppInfo {
 
 impl AppInfo {
     pub fn new(id: String, reach: &Reach, cx: &mut Context<Self>) -> AppInfo {
-        cx.observe(&reach.store, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &reach.store);
         let wanted = id.clone();
         cx.spawn(async move |page, cx| {
             let found = cx
