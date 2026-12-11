@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cae_core::logo;
@@ -72,7 +73,7 @@ struct Drag {
 pub(super) struct Toast {
     /// As last heard of. Kept after the notification has gone, because its
     /// toast is still on its way out and has to be drawn as it was.
-    pub(super) notif: Notification,
+    pub(super) notif: Arc<Notification>,
     pub(super) message: Rc<Message>,
     pub(super) expanded: bool,
     pub(super) leaving: bool,
@@ -87,7 +88,7 @@ pub(super) struct Toast {
 }
 
 impl Toast {
-    fn arriving(notif: &Notification, expanded: bool) -> Toast {
+    fn arriving(notif: &Arc<Notification>, expanded: bool) -> Toast {
         let (mut aside, mut shown) = (Tween::still(1.), Tween::still(0.));
         aside.go(0., ARRIVE, Curve::Arrive);
         shown.go(1., Duration::from_millis(220), Curve::Out);
@@ -109,32 +110,14 @@ impl Toast {
     /// Progress often changes with every feed update. Keep the text and
     /// pictures in place unless their contents change, even for an update
     /// that reuses both the ID and the timestamp.
-    fn refresh(&mut self, notif: &Notification) {
-        let old = &mut self.notif;
-        if old.summary != notif.summary || old.body != notif.body {
+    fn refresh(&mut self, notif: &Arc<Notification>) {
+        if Arc::ptr_eq(&self.notif, notif) {
+            return;
+        }
+        if self.notif.summary != notif.summary || self.notif.body != notif.body {
             self.message = Message::new(notif);
-            old.summary.clone_from(&notif.summary);
-            old.body.clone_from(&notif.body);
         }
-        if old.actions != notif.actions {
-            old.actions.clone_from(&notif.actions);
-        }
-        if old.image != notif.image {
-            old.image = notif.image.clone();
-        }
-        if old.app_icon != notif.app_icon {
-            old.app_icon = notif.app_icon.clone();
-        }
-        if old.app_name != notif.app_name {
-            old.app_name.clone_from(&notif.app_name);
-        }
-        old.time = notif.time;
-        old.urgency = notif.urgency;
-        old.progress = notif.progress;
-        old.transient = notif.transient;
-        old.resident = notif.resident;
-        old.has_action_icons = notif.has_action_icons;
-        old.expire_timeout = notif.expire_timeout;
+        self.notif = notif.clone();
     }
 
     fn leave(&mut self) {
@@ -161,6 +144,8 @@ pub(super) struct Centre {
     /// Which groups are unfolded. Kept here rather than with each group, so
     /// that one redrawn because its notifications changed stays as it was.
     pub(super) unfolded: HashSet<String>,
+    /// Computed once per feed change while the centre is visible.
+    pub(super) groups: Vec<Vec<Arc<Notification>>>,
     /// Only rows drawn for this snapshot of the feed. A replacement can
     /// carry the same ID as the notification it replaces.
     pub(super) messages: RefCell<HashMap<u32, Rc<Message>>>,
@@ -262,6 +247,9 @@ impl Column {
         let here = !feed.centre.is_empty() && feed.centre == self.output;
         self.pictures_changed = true;
         self.centre.messages.get_mut().clear();
+        if here || self.centre.drawn {
+            self.centre.groups = super::centre::grouped(&feed.list);
+        }
         self.centre.unfolded.retain(|app| feed.list.iter().any(|n| n.app_name == *app));
         self.pulls.retain(|what, _| match what {
             What::Toast(_) => true, // May still be animating out.
@@ -321,6 +309,7 @@ impl Column {
         self.toasts.retain(|toast| !(toast.leaving && !toast.still_moving()));
         if self.centre.drawn && !self.centre.open && self.centre.aside.is_some_and(|aside| aside.done()) {
             self.centre.drawn = false;
+            self.centre.groups.clear();
             self.centre.messages.get_mut().clear();
         }
         self.pictures_changed |= before != (self.toasts.len(), self.centre.drawn);
@@ -596,10 +585,10 @@ mod tests {
             popup: true,
             ..Default::default()
         };
-        let mut toast = Toast::arriving(&notif, true);
+        let mut toast = Toast::arriving(&Arc::new(notif.clone()), true);
         let original = Rc::clone(&toast.message);
         notif.progress = Some(90);
-        toast.refresh(&notif);
+        toast.refresh(&Arc::new(notif.clone()));
         assert!(Rc::ptr_eq(&original, &toast.message));
         assert_eq!(toast.notif.progress, Some(90));
 
@@ -608,7 +597,7 @@ mod tests {
         notif.progress = None;
         notif.actions.push(Action { identifier: "open".into(), text: "Open".into() });
         notif.image = "/tmp/photo".into();
-        toast.refresh(&notif);
+        toast.refresh(&Arc::new(notif.clone()));
         assert!(toast.expanded);
         assert_eq!(toast.notif.progress, None);
         assert_eq!(toast.notif.image, notif.image);

@@ -174,7 +174,7 @@ impl ListPage {
                 let (lower, raise) = (live && shown > from, live && shown < to);
                 rsx! {
                     <div base={line}>
-                        <div class="flex flex-none items-center gap-[2px] p-[3px] rounded-full" bg={theme::glass_well()} shadow={theme::edge(0.06)}>
+                        <div class="flex flex-none items-center gap-[2px] p-[3px]" rounded={px(10.)} bg={theme::glass_well()}>
                             <div
                                 base={step("remove", lower)}
                                 id={("lower", index)}
@@ -200,9 +200,8 @@ impl ListPage {
                     <div base={line} when={(positions, |row| row.flex_wrap())}>
                         <div
                             class="flex flex-wrap justify-end items-center gap-[3px] p-[3px] min-w-[0px]"
-                            rounded={px(12.)}
+                            rounded={px(10.)}
                             bg={theme::glass_well()}
-                            shadow={theme::edge(0.06)}
                             when={(positions, |grid| grid.flex_none().w(px(300.)))}
                         >
                             {for (option, (label, pick)) in options.iter().enumerate() {

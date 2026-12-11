@@ -100,7 +100,9 @@ pub struct Notification {
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Feed {
-    pub list: Vec<Notification>,
+    /// Readers share one immutable snapshot. Replacing a progress notification
+    /// leaves the other entries, including their images and actions, in place.
+    pub list: Arc<[Arc<Notification>]>,
     pub dnd: bool,
     /// The output the notification centre is open on; empty while it is shut.
     /// One of them at most: it follows the person, not the desktop.
@@ -131,7 +133,7 @@ impl Summary {
 #[derive(Default)]
 struct State {
     /// Newest first, which is the order both the toasts and the list want.
-    list: Vec<Notification>,
+    list: Vec<Arc<Notification>>,
     dnd: bool,
     centre: String,
     /// Arrived since the centre was last open. Everything restored from disk
@@ -148,7 +150,7 @@ struct State {
 impl State {
     fn feed(&self) -> Feed {
         Feed {
-            list: self.list.clone(),
+            list: Arc::from(self.list.as_slice()),
             dnd: self.dnd,
             centre: self.centre.clone(),
             // Never more than there are: closing them one by one from a toast
@@ -226,7 +228,7 @@ impl Notifs {
             // notification, or closing the new one would close the old.
             last_id: stored.iter().map(|n| n.id).max().unwrap_or(0),
             dnd: store.load_dnd(),
-            list: stored,
+            list: stored.into_iter().map(Arc::new).collect(),
             ..State::default()
         };
         Notifs {
@@ -258,15 +260,24 @@ impl Notifs {
     /// the store's temporary file. Readers can still see the current state
     /// while the feed is being saved and sent.
     fn update(&self, change: impl FnOnce(&mut State) -> bool) {
+        self.apply(true, change);
+    }
+
+    /// The centre and DND flags live outside the history. Switching them
+    /// only needs a history write if a popup was actually dismissed.
+    fn apply(&self, edit_history: bool, change: impl FnOnce(&mut State) -> bool) {
         let listeners = self.inner.listeners.lock();
-        let feed = {
+        let (feed, save) = {
             let Ok(mut state) = self.inner.state.lock() else { return };
+            let save = edit_history || state.list.iter().any(|n| n.popup);
             if !change(&mut state) {
                 return;
             }
-            state.feed()
+            (state.feed(), save)
         };
-        self.inner.store.save(&feed.list);
+        if save {
+            self.inner.store.save(&feed.list);
+        }
         if let Ok(listeners) = listeners {
             for listener in listeners.iter() {
                 listener(&feed);
@@ -276,13 +287,13 @@ impl Notifs {
 
     pub fn set_dnd(&self, on: bool) {
         self.inner.store.save_dnd(on);
-        self.update(|state| {
+        self.apply(false, |state| {
             state.dnd = on;
             // Turning it on clears what is already on screen: the point of
             // the switch is to stop being interrupted, and leaving three
             // toasts up would be a strange way to honour that.
             if on {
-                state.list.iter_mut().for_each(|notif| notif.popup = false);
+                state.list.iter_mut().filter(|n| n.popup).for_each(|n| Arc::make_mut(n).popup = false);
                 state.clocks.clear();
             }
             true
@@ -301,13 +312,13 @@ impl Notifs {
     /// noise. While it is open nothing new pops up either, for the same
     /// reason.
     pub fn set_centre(&self, output: &str) {
-        self.update(|state| {
+        self.apply(false, |state| {
             if state.centre == output {
                 return false;
             }
             state.centre = output.to_string();
             if !output.is_empty() {
-                state.list.iter_mut().for_each(|notif| notif.popup = false);
+                state.list.iter_mut().filter(|n| n.popup).for_each(|n| Arc::make_mut(n).popup = false);
                 state.clocks.clear();
                 state.unseen = 0;
             }
@@ -326,7 +337,7 @@ impl Notifs {
             state.clocks.remove(&id);
             match state.list.iter_mut().find(|n| n.id == id && n.popup) {
                 Some(notif) => {
-                    notif.popup = false;
+                    Arc::make_mut(notif).popup = false;
                     true
                 }
                 None => false,
@@ -464,7 +475,7 @@ impl Notifs {
                 state.clocks.insert(id, Instant::now() + after);
                 timed = true;
             }
-            state.list.insert(0, notif);
+            state.list.insert(0, Arc::new(notif));
             true
         });
 
@@ -541,7 +552,7 @@ impl Notifs {
                 if state.clocks.get(&notif.id).is_some_and(|&due| due <= now) {
                     state.clocks.remove(&notif.id);
                     if dismiss && notif.popup {
-                        notif.popup = false;
+                        Arc::make_mut(notif).popup = false;
                         changed = true;
                     }
                 }
@@ -559,12 +570,12 @@ impl Notifs {
 pub fn start() -> Notifs {
     let notifs = Notifs::new();
     notifs.update(|state| {
-        state.list.iter_mut().for_each(images::normalise);
+        state.list.iter_mut().for_each(|n| images::normalise(Arc::make_mut(n)));
         true
     });
 
     let pictures: Vec<String> =
-        notifs.feed().list.into_iter().flat_map(|n| [n.image, n.app_icon]).filter(|p| !p.is_empty()).collect();
+        notifs.feed().list.iter().flat_map(|n| [&n.image, &n.app_icon]).filter(|p| !p.is_empty()).cloned().collect();
     images::prune(&pictures);
 
     bus::serve(notifs.clone());
@@ -588,6 +599,24 @@ mod tests {
             expire_timeout: 0,
             ..Notification::default()
         }
+    }
+
+    #[test]
+    fn snapshots_share_unchanged_entries_and_preserve_wire_format() {
+        let notifs = server();
+        let moment = Moment { fullscreen: false, config: crate::logo::NotifsConfig::default() };
+        notifs.accept_at(sample("old"), 0, &moment);
+        let id = notifs.accept_at(sample("progress"), 0, &moment);
+        let before = notifs.feed();
+        notifs.accept_at(sample("complete"), id, &moment);
+        let after = notifs.feed();
+        assert!(Arc::ptr_eq(&before.list[1], &after.list[1]));
+        assert!(!Arc::ptr_eq(&before.list[0], &after.list[0]));
+        assert_eq!(before.list[0].summary, "progress");
+        assert_eq!(serde_json::to_value(&after).unwrap()["list"][0]["summary"], "complete");
+        notifs.set_centre("one");
+        assert!(!notifs.feed().list[0].popup);
+        assert!(after.list[0].popup);
     }
 
     #[test]
@@ -808,7 +837,7 @@ mod tests {
         // `accept` decides `popup` from the compositor, which a test machine
         // may not have; what is under test is the clock.
         notifs.update(|state| {
-            state.list.iter_mut().for_each(|n| n.popup = true);
+            state.list.iter_mut().for_each(|n| Arc::make_mut(n).popup = true);
             true
         });
         notifs.start_clock(id, &Moment { fullscreen: false, config: crate::logo::NotifsConfig::default() });

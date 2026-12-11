@@ -91,15 +91,27 @@ struct CpuTimes {
 }
 
 fn read_cpu_times() -> CpuTimes {
-    let Ok(stat) = fs::read_to_string("/proc/stat") else { return CpuTimes::default() };
-    let Some(line) = stat.lines().next() else { return CpuTimes::default() };
+    // The aggregate is the first line. Avoid allocating the per-core
+    // and interrupt tables every second on machines with many CPUs.
+    use std::io::{BufRead, BufReader};
+    let Ok(file) = fs::File::open("/proc/stat") else { return CpuTimes::default() };
+    let mut line = String::new();
+    if BufReader::with_capacity(256, file).read_line(&mut line).is_err() {
+        return CpuTimes::default();
+    }
+    cpu_times(&line)
+}
 
-    let fields: Vec<u64> = line.split_whitespace().skip(1).filter_map(|f| f.parse().ok()).collect();
-    let total: u64 = fields.iter().sum();
-    // user, nice, system, (idle), (iowait), irq, softirq, steal — idle and
-    // iowait are the two the machine was not working during.
-    let idle: u64 = fields.iter().skip(3).take(2).sum();
-    CpuTimes { busy: total.saturating_sub(idle), total }
+fn cpu_times(line: &str) -> CpuTimes {
+    let mut times = CpuTimes::default();
+    for (index, value) in line.split_ascii_whitespace().skip(1).enumerate() {
+        let Ok(value) = value.parse::<u64>() else { continue };
+        times.total += value;
+        if index != 3 && index != 4 { // idle and iowait
+            times.busy += value;
+        }
+    }
+    times
 }
 
 fn read_memory() -> (f64, f64, f64) {
@@ -350,6 +362,12 @@ mod tests {
         let mut found = Found::default();
         found.fresh();
         found
+    }
+
+    #[test]
+    fn cpu_counters_exclude_idle_and_io_wait_from_busy_time() {
+        let times = cpu_times("cpu  10 2 3 100 8 1 4 2 0 0");
+        assert_eq!((times.busy, times.total), (22, 130));
     }
 
     #[test]

@@ -244,7 +244,7 @@ pub const LOOK: &[Section] = &[
         title: "",
         items: &[
             switch("Show wallpaper", shell("background.wallpaperEnabled"), true),
-            switch("Transparency", shell("appearance.transparency.enabled"), true).noted("Show the desktop through glass panels"),
+            switch("Transparency", shell("appearance.transparency.enabled"), true).noted("Show the desktop through shell panels"),
             choice("Glass tint", shell("appearance.transparency.tint"), 1, &[
                 ("Clear", Pick::Word("clear")),
                 ("Balanced", Pick::Word("balanced")),

@@ -14,10 +14,55 @@ use crate::ui::popout::{Hover, Kind};
 use crate::ui::{gpu, rsx};
 use crate::{actions, theme};
 
-fn stat(name: &'static str, percent: Option<f64>, kind: Kind, hover: &Hover) -> impl IntoElement + use<> {
+/// Only values visible on the bar can invalidate its cached strip. The
+/// dashboard and popouts still receive the full, unrounded measurements.
+#[derive(Default, PartialEq)]
+pub(super) struct Readings {
+    cpu: Option<i64>,
+    ram: Option<i64>,
+    show_gpu: bool,
+    gpu: Option<i64>,
+    battery: Option<(&'static str, Tone)>,
+    network: Option<&'static str>,
+    muted: Option<bool>,
+    volume: Option<Volume>,
+}
+
+impl Readings {
+    pub fn from_snapshot(snapshot: &system::Snapshot, layout: &logo::Layout) -> Self {
+        let mut readings = Self::default();
+        let percent = |n: f64| n.round() as i64;
+        if layout.entries.iter().any(|e| e == "sysStats") {
+            readings.cpu = layout.stats.cpu.then(|| percent(snapshot.cpu));
+            readings.ram = layout.stats.ram.then(|| percent(snapshot.memory));
+            if layout.stats.gpu && gpu::visible(snapshot) {
+                readings.show_gpu = true;
+                readings.gpu = snapshot.gpu.map(percent);
+            }
+        }
+        if layout.entries.iter().any(|e| e == "statusIcons") {
+            let show = &layout.status;
+            if show.show_microphone {
+                readings.muted = snapshot.microphone.as_ref().map(|mic| mic.muted);
+            }
+            if show.show_audio {
+                readings.volume = snapshot.volume.clone();
+            }
+            if show.show_battery {
+                readings.battery = snapshot.battery.as_ref().map(|cell| battery(Some(cell), ""));
+            }
+            if show.show_network {
+                readings.network = Some(network_glyph(&snapshot.network));
+            }
+        }
+        readings
+    }
+}
+
+fn stat(name: &'static str, percent: Option<i64>, kind: Kind, hover: &Hover) -> impl IntoElement + use<> {
     let dial = rsx! {
         <div base={slot(Tone::Plain)} id={name} class="gap-[7px]">
-            {dial(percent.unwrap_or_default(), Dial::ring(px(18.), px(2.)))}
+            {dial(percent.unwrap_or_default() as f64, Dial::ring(px(18.), px(2.)))}
             <div class="font-medium" text_size={px(11.)}>{name}</div>
             // Wide enough for "100%" and never narrower: a reading that grows
             // a digit must not push everything to its right along the bar.
@@ -27,7 +72,7 @@ fn stat(name: &'static str, percent: Option<f64>, kind: Kind, hover: &Hover) -> 
                 font_features={theme::tabular()}
                 text_color={theme::text()}
             >
-                {percent.map_or_else(|| "—".to_string(), |busy| format!("{}%", busy.round() as i64))}
+                {percent.map_or_else(|| "—".to_string(), |busy| format!("{busy}%"))}
             </div>
         </div>
     };
@@ -35,17 +80,16 @@ fn stat(name: &'static str, percent: Option<f64>, kind: Kind, hover: &Hover) -> 
 }
 
 /// The two separators sit in the gaps beside the dials, outside the buttons.
-pub fn stats(snapshot: &system::Snapshot, metrics: &logo::Stats, hover: &Hover) -> impl IntoElement {
-    let show_gpu = metrics.gpu && gpu::visible(snapshot);
-    let visible = metrics.cpu || metrics.ram || show_gpu;
+pub fn stats(readings: &Readings, hover: &Hover) -> impl IntoElement {
+    let visible = readings.cpu.is_some() || readings.ram.is_some() || readings.show_gpu;
     rsx! {
         <div base={section()} class="relative">
             {...visible.then(|| rsx! {
                 <div class="absolute w-[1px] h-[14px]" left={-theme::GAP / 2.} top={px(6.)} bg={theme::white(0.14)} />
             })}
-            {...metrics.cpu.then(|| stat("CPU", Some(snapshot.cpu), Kind::Cpu, hover))}
-            {...metrics.ram.then(|| stat("RAM", Some(snapshot.memory), Kind::Memory, hover))}
-            {...show_gpu.then(|| stat("GPU", snapshot.gpu, Kind::Gpu, hover))}
+            {...readings.cpu.map(|cpu| stat("CPU", Some(cpu), Kind::Cpu, hover))}
+            {...readings.ram.map(|ram| stat("RAM", Some(ram), Kind::Memory, hover))}
+            {...readings.show_gpu.then(|| stat("GPU", readings.gpu, Kind::Gpu, hover))}
             {...visible.then(|| rsx! {
                 <div class="absolute w-[1px] h-[14px]" right={-theme::GAP / 2.} top={px(6.)} bg={theme::white(0.14)} />
             })}
@@ -286,5 +330,34 @@ pub fn power() -> impl IntoElement {
         >
             {glyph("power_settings_new", px(17.))}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_visible_change_invalidates_the_bar() {
+        let mut layout = logo::Layout {
+            entries: vec!["sysStats".into()],
+            glass: logo::Glass::Balanced,
+            stats: logo::Stats::default(),
+            status: logo::Status::default(),
+        };
+        let mut system = system::Snapshot { cpu: 4.1, ..Default::default() };
+        let shown = Readings::from_snapshot(&system, &layout);
+        system.cpu = 4.4;
+        system.brightness = Some(60);
+        system.gpu_celsius = Some(47.);
+        assert!(shown == Readings::from_snapshot(&system, &layout));
+        system.cpu = 4.6;
+        assert!(shown != Readings::from_snapshot(&system, &layout));
+        layout.stats.cpu = false;
+        let hidden = Readings::from_snapshot(&system, &layout);
+        system.cpu = 90.;
+        assert!(hidden == Readings::from_snapshot(&system, &layout));
+        system.gpu_type = "missing".into();
+        assert!(hidden != Readings::from_snapshot(&system, &layout));
     }
 }

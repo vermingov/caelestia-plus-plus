@@ -234,7 +234,7 @@ impl Pane {
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.remove_window();
-        let _ = self.launchers.update(cx, |launchers, cx| launchers.gone(cx));
+        let _ = self.launchers.update(cx, |launchers, _| launchers.gone());
     }
 
     /// What Enter does to the chosen row.

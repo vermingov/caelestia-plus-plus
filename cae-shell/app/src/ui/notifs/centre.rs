@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use cae_core::notifs::{Notification, reason};
 use gpui::{
@@ -16,6 +17,21 @@ use crate::theme;
 use crate::ui::controls::round;
 use crate::ui::glyph::glyph;
 use crate::ui::rsx;
+
+/// Newest first within each group. Group order follows the last message
+/// from each app, regardless of how often the column is repainted.
+pub(super) fn grouped(list: &[Arc<Notification>]) -> Vec<Vec<Arc<Notification>>> {
+    let mut groups = Vec::new();
+    let mut positions = HashMap::new();
+    for notif in list {
+        let index = *positions.entry(notif.app_name.as_str()).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[index].push(notif.clone());
+    }
+    groups
+}
 
 impl Column {
     fn row(&self, notif: &Notification, expanded: bool, cx: &Context<Self>) -> AnyElement {
@@ -64,10 +80,10 @@ impl Column {
 
     /// Everything one application sent, under its name. Newest first.
     fn group(
-        &self, index: usize, app: &str, notifs: &[&Notification], cx: &Context<Self>,
+        &self, index: usize, app: &str, notifs: &[Arc<Notification>], cx: &Context<Self>,
         shown: Option<&mut Vec<PathBuf>>,
     ) -> AnyElement {
-        let newest = notifs[0];
+        let newest = &notifs[0];
         let expanded = self.centre.unfolded.contains(app);
         let listed = if expanded { notifs.len() } else { (self.config.group_preview_num.max(1) as usize).min(notifs.len()) };
 
@@ -154,20 +170,6 @@ impl Column {
             many => format!("{many} notifications"),
         };
 
-        // One group for each application, in the order each last spoke. The
-        // list is newest first, so the first sight of an application is its
-        // newest.
-        let mut groups: Vec<(&str, Vec<&Notification>)> = Vec::new();
-        let mut positions = HashMap::new();
-        for notif in &feed.list {
-            let app = notif.app_name.as_str();
-            let index = *positions.entry(app).or_insert_with(|| {
-                groups.push((app, Vec::new()));
-                groups.len() - 1
-            });
-            groups[index].1.push(notif);
-        }
-
         let (dnd, quietening, clearing) = (feed.dnd, self.feeds.server.clone(), self.feeds.server.clone());
         let aside = self.centre.aside.map_or(0., |aside| aside.value()) * ASIDE;
         rsx! {
@@ -214,8 +216,8 @@ impl Column {
                         // Room at the sides for a row to be pulled sideways
                         // without the scroller clipping it against the text.
                         <div id="groups" class="flex flex-col flex-1 gap-[20px] min-h-[0px] mx-[-8px] px-[8px] pt-[2px] pb-[8px] overflow-y-scroll">
-                            {for (index, (app, notifs)) in groups.iter().enumerate() {
-                                {self.group(index, app, notifs, cx, shown.as_deref_mut())}
+                            {for (index, notifs) in self.centre.groups.iter().enumerate() {
+                                {self.group(index, &notifs[0].app_name, notifs, cx, shown.as_deref_mut())}
                             }}
                         </div>
                     }

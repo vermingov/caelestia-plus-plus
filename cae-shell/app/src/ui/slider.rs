@@ -7,17 +7,16 @@ use std::time::Duration;
 
 use gpui::{
     App, Bounds, DispatchPhase, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Styled, Window, canvas, div, glass_background, point, prelude::*, px, relative,
+    Styled, Window, canvas, div, point, prelude::*, px, relative,
 };
 
 use crate::theme;
-use crate::ui::controls::thumb;
 use crate::ui::rsx;
 
 /// The thumb overhangs its track at the ends. Preserve the pointer travel
-/// and vertical hit area independently of the width of the lens.
+/// and vertical hit area independently of the width of the thumb.
 const INSET: Pixels = px(6.);
-const THUMB: Pixels = px(22.);
+const THUMB: Pixels = px(16.);
 
 /// What a slider has to remember from one frame to the next. Lives in the
 /// panel that owns the slider, because the slider itself is rebuilt every
@@ -68,7 +67,7 @@ pub fn slider(
             }
         };
 
-        // Include the ends of the lens without reaching into adjacent rows.
+        // Include the ends of the thumb without reaching into adjacent rows.
         let target = Bounds::from_corners(
             point(travel.left() - THUMB / 2., travel.top() - INSET),
             point(travel.right() + THUMB / 2., travel.bottom() + INSET),
@@ -114,8 +113,8 @@ pub fn slider(
 
     rsx! {
         <div class="relative flex flex-none items-center h-[16px] cursor-pointer">
-            <div class="flex-1 h-[7px] rounded-full" bg={theme::glass_well()}>
-                <div class="h-full rounded-full" w={relative(along)} bg={glass_background(theme::accent(), theme::accent_tint(0.77), 0.65)} />
+            <div class="flex-1 h-[5px] rounded-full" bg={theme::white(0.16)}>
+                <div class="h-full rounded-full" w={relative(along)} bg={theme::accent()} />
             </div>
             <div class="absolute h-full" left={INSET} right={INSET}>
                 <canvas
@@ -128,7 +127,7 @@ pub fn slider(
                     w={THUMB}
                     left={relative(along)}
                     ml={-THUMB / 2.}
-                    bg={thumb()}
+                    bg={theme::text()}
                     shadow={theme::thumb_shadow()}
                 />
             </div>

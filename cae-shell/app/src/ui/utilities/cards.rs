@@ -39,8 +39,8 @@ fn mark(symbol: &'static str, lit: bool) -> gpui::Div {
     rsx! {
         <div
             class="flex flex-none items-center justify-center size-[38px] rounded-full"
-            bg={if lit { theme::highlight() } else { theme::glass_well() }}
-            text_color={if lit { theme::accent() } else { theme::text_dim() }}
+            bg={theme::accent_tint(if lit { 0.23 } else { 0.10 })}
+            text_color={theme::accent()}
         >
             {glyph(symbol, px(20.))}
         </div>
@@ -97,7 +97,7 @@ impl Render for KeepAwake {
 /// Recording the screen: what it is doing, how to start it, and what has
 /// been made.
 pub struct Recorder {
-    now: recorder::Recording,
+    now: Option<recorder::Recording>,
     made: Vec<recorder::Made>,
     /// What the next recording will be of.
     region: bool,
@@ -110,12 +110,12 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn new(cx: &mut Context<Self>) -> Recorder {
-        cx.spawn(async move |card, cx| {
+        let poll = cx.spawn(async move |card, cx| {
             loop {
                 let (now, made) = cx.background_spawn(async { (recorder::now(), recorder::made()) }).await;
                 let landed = card.update(cx, |card: &mut Recorder, cx| {
-                    if (&card.now, &card.made) != (&now, &made) {
-                        (card.now, card.made) = (now, made);
+                    if card.now.as_ref() != Some(&now) || card.made != made {
+                        (card.now, card.made) = (Some(now), made);
                         cx.notify();
                     }
                 });
@@ -124,9 +124,10 @@ impl Recorder {
                 }
                 cx.background_executor().timer(TICK).await;
             }
-        })
-        .detach();
-        Recorder { now: recorder::now(), made: Vec::new(), region: false, sound: false, listing: false, asking: None }
+        });
+        // Never run pidof on the UI thread, or poll after this pane closes.
+        cx.on_release(move |_, _| drop(poll)).detach();
+        Recorder { now: None, made: Vec::new(), region: false, sound: false, listing: false, asking: None }
     }
 
     fn start(&self, cx: &mut App) {
@@ -186,13 +187,17 @@ impl Recorder {
 
 impl Render for Recorder {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let running = self.now.running;
-        let doing = if running { format!("Recording {}", clock::counted(self.now.elapsed)) } else { "Ready".to_string() };
+        let running = self.now.as_ref().is_some_and(|now| now.running);
+        let doing = match &self.now {
+            Some(now) if running => format!("Recording {}", clock::counted(now.elapsed)),
+            Some(_) => "Ready".to_string(),
+            None => "Checking…".to_string(),
+        };
         let head = rsx! {
             <div class="flex flex-none items-center gap-[12px]">
                 {mark("screen_record", running)}
                 {saying("Screen recorder", doing)}
-                {...(!running).then(|| rsx! {
+                {...(self.now.is_some() && !running).then(|| rsx! {
                     <div
                         base={chip("Record", true)}
                         id="record"
@@ -280,9 +285,9 @@ pub struct Toggles {
 
 impl Toggles {
     pub fn new(feeds: &Feeds, cx: &mut Context<Self>) -> Toggles {
-        crate::ui::redraw_on(cx, &feeds.system);
-        crate::ui::redraw_on(cx, &feeds.services);
-        crate::ui::redraw_on(cx, &feeds.notifs);
+        crate::ui::redraw_when(cx, &feeds.system, |feed| feed.value.microphone.as_ref().is_some_and(|mic| mic.muted));
+        crate::ui::redraw_when(cx, &feeds.services, |feed| feed.value.bluetooth.powered);
+        crate::ui::redraw_when(cx, &feeds.notifs, |feed| feed.value.dnd);
         let toggles = Toggles { feeds: feeds.clone(), wifi: false, playing: false };
         toggles.look(cx);
         toggles
@@ -296,8 +301,10 @@ impl Toggles {
             cx.background_executor().timer(Duration::from_millis(600)).await;
             let (wifi, playing) = cx.background_spawn(async { (network::wifi_enabled(), gamemode::enabled()) }).await;
             let _ = card.update(cx, |card: &mut Toggles, cx| {
-                (card.wifi, card.playing) = (wifi, playing);
-                cx.notify();
+                if (card.wifi, card.playing) != (wifi, playing) {
+                    (card.wifi, card.playing) = (wifi, playing);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -358,10 +365,10 @@ fn switch(
         <div
             id={id}
             class="flex flex-1 items-center justify-center h-[44px] cursor-pointer"
-            rounded={px(22.)}
-            bg={if on { gpui::glass_background(theme::accent(), theme::accent_tint(0.78), 0.96) } else { theme::glass_tile() }}
-            text_color={if on { theme::on_accent() } else { theme::text() }}
-            hover={move |style| if on { style.bg(theme::accent()) } else { style.bg(theme::highlight()) }}
+            rounded={px(12.)}
+            bg={if on { theme::accent() } else { theme::white(0.07) }}
+            text_color={if on { theme::on_accent() } else { theme::text_dim() }}
+            hover={move |style| if on { style.bg(theme::accent_tint(0.87)) } else { style.bg(theme::white(0.13)).text_color(theme::text()) }}
             onClick={pressed}
         >
             {glyph(symbol, px(20.))}

@@ -26,8 +26,8 @@ pub fn group() -> Div {
     rsx! {
         <div
             class="flex flex-col flex-none px-[18px] py-[6px]"
-            rounded={theme::RADIUS}
-            bg={theme::glass_tile()}
+            rounded={px(14.)}
+            bg={theme::settings_group()}
         />
     }
 }
@@ -67,7 +67,7 @@ pub fn row(label: impl Into<SharedString>, note: impl Into<SharedString>, live: 
             when={(!live, |row| row.opacity(0.55))}
         >
             <div class="flex flex-col flex-1 gap-[3px]" min_w={px(112.)}>
-                <div text_size={px(14.)} font_weight={FontWeight::MEDIUM} text_color={theme::text()}>{label.into()}</div>
+                <div text_size={px(14.)} text_color={theme::text()}>{label.into()}</div>
                 {...(!note.is_empty()).then(|| rsx! {
                     <div text_size={px(12.5)} line_height={px(18.)} text_color={theme::text_dim()}>{note}</div>
                 })}
@@ -80,7 +80,7 @@ pub fn row(label: impl Into<SharedString>, note: impl Into<SharedString>, live: 
 /// that leads somewhere. It answers to the pointer along its whole length,
 /// a little past the text at each end.
 pub fn pressable(row: Div) -> Div {
-    row.mx(px(-12.)).px(px(12.)).rounded(px(14.)).cursor_pointer().hover(|style| style.bg(theme::white(0.08)))
+    row.mx(px(-12.)).px(px(12.)).rounded(px(9.)).cursor_pointer().hover(|style| style.bg(theme::white(0.055)))
 }
 
 /// A row that leads to another page: a glyph, where it goes, what is there.
@@ -190,7 +190,7 @@ pub fn press(symbol: &'static str, lit: bool) -> Div {
 pub fn step(symbol: &'static str, live: bool) -> Div {
     rsx! {
         <div
-            class="flex flex-none items-center justify-center size-[28px] rounded-full"
+            class="flex flex-none items-center justify-center size-[28px]" rounded={px(7.)}
             bg={theme::glass_tile()}
             text_color={if live { theme::text() } else { theme::text_faint() }}
             when={(live, |step| step.cursor_pointer().hover(|style| style.bg(theme::white(0.12)).text_color(theme::text())))}
@@ -267,7 +267,8 @@ pub fn searched(field: &Entity<Field>, focused: bool) -> Div {
 pub fn button(symbol: &'static str, label: impl Into<SharedString>, strong: bool) -> Div {
     rsx! {
         <div
-            class="flex flex-none items-center gap-[8px] h-[36px] pl-[14px] pr-[16px] rounded-full cursor-pointer"
+            class="flex flex-none items-center gap-[8px] h-[36px] pl-[14px] pr-[16px] cursor-pointer"
+            rounded={px(10.)}
             text_size={px(13.)}
             font_weight={FontWeight::MEDIUM}
             bg={if strong { theme::accent().into() } else { theme::glass_tile() }}

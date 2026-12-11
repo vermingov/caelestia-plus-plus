@@ -114,12 +114,18 @@ pub struct Axis {
     pub direction: [f32; 2],
 }
 
+/// Pack far-to-near depth and the original draw order once per visible
+/// shape. Integer sorting compares both fields in a single operation.
+fn draw_order(depth: f32, index: u32) -> u64 {
+    (u64::from(!depth.to_bits()) << 32) | u64::from(index)
+}
+
 /// The frame being built, kept between frames so that none of it is
 /// allocated again.
 #[derive(Default)]
 pub struct Helix {
     shapes: Vec<Shape>,
-    order: Vec<(f32, u32)>,
+    order: Vec<u64>,
     last: Option<((u32, u32), f64, Colours)>,
     axis: Axis,
 }
@@ -141,21 +147,19 @@ impl Helix {
             self.molecule(&lens, spin, &palette);
             self.dust(&lens, time, &palette);
 
-            // Sort small keys in place. The index breaks equal-depth ties
-            // deterministically without a scratch allocation per frame.
-            self.order.sort_unstable_by_key(|&(depth, index)| (std::cmp::Reverse(depth.to_bits()), index));
+            self.order.sort_unstable();
             debug_assert!(self.order.len() <= MOST);
             self.order.truncate(MOST);
             self.axis = lens.axis();
             self.last = Some(key);
         }
         let shapes = &self.shapes;
-        (self.order.iter().map(move |(_, at)| &shapes[*at as usize]), self.axis)
+        (self.order.iter().map(move |&key| &shapes[key as u32 as usize]), self.axis)
     }
 
     fn keep(&mut self, depth: f32, shape: Shape, lens: &Lens) {
         if lens.shows(&shape) {
-            self.order.push((depth, self.shapes.len() as u32));
+            self.order.push(draw_order(depth, self.shapes.len() as u32));
             self.shapes.push(shape);
         }
     }
@@ -166,6 +170,7 @@ impl Helix {
         let (groove_sin, groove_cos) = GROOVE.sin_cos();
         let (mut sin, mut cos) = (farthest as f32 * TWIST + spin).sin_cos();
         let mut previous = [None, None];
+        let glass = mix(palette.backbone, palette.hot, 0.44);
 
         for sample in (nearest * STEPS..=farthest * STEPS).rev() {
             let along = sample as f32 * (RISE / STEPS as f32);
@@ -185,7 +190,6 @@ impl Helix {
                 let [a, b] = ends;
                 self.rod(lens, palette, trimmed((a, b), BALL * 0.72), PAIR, palette.bases(sample / STEPS), kind::PAIR);
                 for at in ends {
-                    let glass = mix(palette.backbone, palette.hot, 0.44);
                     let pearl = palette.fog(glass, at[2]);
                     if let Some(ball) = lens.ball(at, BALL, pearl, kind::BALL, 1.) {
                         // Keep the joint above its own foreshortened ribbon at a bend.
@@ -212,20 +216,15 @@ impl Helix {
     /// Dust in the air, near and far, drifting along the helix. Nearly all
     /// of it out of focus, which is what makes it read as depth.
     fn dust(&mut self, lens: &Lens, time: f64, palette: &Palette) {
-        for mote in 0..MOTES {
-            let roll = |salt: u32| hash(mote * 7 + salt);
-            let depth = MOTE_NEAR + (MOTE_FAR - MOTE_NEAR) * roll(1);
+        for (mote, &[depth, start_x, start_y, speed, radius, strength, tint]) in DUST.iter().enumerate() {
             // Spread over what the screen shows at that depth, and a little
             // past it, so that none comes in at an edge in plain sight.
             let (half_width, half_height) = lens.half_extent(depth);
             let span = (2.4 * half_width, 2.4 * half_height);
-            let speed = 0.02 + 0.05 * roll(4);
             let drift = (time * f64::from(speed)) as f32;
-            let x = wrap(roll(2) * span.0 + drift * span.0 * 0.6, span.0) - span.0 / 2.;
-            let y = wrap(roll(3) * span.1 - drift * span.1 * 0.25, span.1) - span.1 / 2.;
-            let radius = 0.004 + 0.021 * roll(5);
-            let strength = 0.13 + 0.63 * roll(6);
-            let colour = if roll(8) < 0.3 { palette.hot } else { palette.backbone };
+            let x = wrap(start_x * span.0 + drift * span.0 * 0.6, span.0) - span.0 / 2.;
+            let y = wrap(start_y * span.1 - drift * span.1 * 0.25, span.1) - span.1 / 2.;
+            let colour = if tint < 0.3 { palette.hot } else { palette.backbone };
             let at = [x, y, depth];
             let Some(mut shape) = lens.ball(at, radius, colour, kind::MOTE, strength) else { continue };
             shape.from[3] *= if mote % 5 == 0 { 0.82 } else { 0.11 };
@@ -426,9 +425,30 @@ fn wrap(value: f32, span: f32) -> f32 {
     value.rem_euclid(span)
 }
 
+/// Dust properties never change. Generate the same seeds at compile time
+/// and leave only motion, projection and palette selection in the frame.
+static DUST: [[f32; 7]; MOTES as usize] = {
+    let mut dust = [[0.; 7]; MOTES as usize];
+    let mut i = 0;
+    while i < MOTES {
+        let seed = i * 7;
+        dust[i as usize] = [
+            MOTE_NEAR + (MOTE_FAR - MOTE_NEAR) * hash(seed + 1),
+            hash(seed + 2),
+            hash(seed + 3),
+            0.02 + 0.05 * hash(seed + 4),
+            0.004 + 0.021 * hash(seed + 5),
+            0.13 + 0.63 * hash(seed + 6),
+            hash(seed + 8),
+        ];
+        i += 1;
+    }
+    dust
+};
+
 /// A number from nought to one that looks random and is the same every time
 /// for the same `seed`.
-fn hash(seed: u32) -> f32 {
+const fn hash(seed: u32) -> f32 {
     let mut x = seed.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
     x ^= x >> 16;
     x = x.wrapping_mul(0x7FEB_352D);
@@ -463,6 +483,15 @@ mod tests {
             let balls = shapes.iter().filter(|shape| shape.first[3] == kind::BALL).count();
             assert!(balls > 40, "{size:?} has {balls} beads on it");
         }
+    }
+
+    #[test]
+    fn packed_keys_match_depth_then_insertion_order() {
+        let mut reference: Vec<_> = (0..MOST as u32).map(|i| (hash(i % 37), i)).collect();
+        let mut keys: Vec<_> = reference.iter().map(|&(depth, i)| draw_order(depth, i)).collect();
+        reference.sort_unstable_by_key(|&(depth, i)| (std::cmp::Reverse(depth.to_bits()), i));
+        keys.sort_unstable();
+        assert!(keys.iter().zip(reference).all(|(&key, (_, i))| key as u32 == i));
     }
 
     /// Farther shapes are smaller and come first: what is drawn later is

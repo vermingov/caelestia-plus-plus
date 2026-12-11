@@ -44,7 +44,7 @@ impl Store {
         parse(&text)
     }
 
-    pub fn save(&self, list: &[Notification]) {
+    pub fn save(&self, list: &[std::sync::Arc<Notification>]) {
         let Some(path) = self.path("notifs.json") else { return };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);

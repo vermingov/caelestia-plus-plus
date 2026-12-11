@@ -33,7 +33,7 @@ impl Tone {
 /// Keep status colours visible on hover.
 fn hovered(tone: Tone) -> impl Fn(StyleRefinement) -> StyleRefinement {
     move |style| {
-        let style = style.bg(theme::glass_tile());
+        let style = style.bg(theme::white(0.08));
         if tone == Tone::Plain { style.text_color(theme::text()) } else { style }
     }
 }

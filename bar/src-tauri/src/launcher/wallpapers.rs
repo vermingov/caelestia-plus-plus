@@ -58,18 +58,25 @@ fn cached_thumbnail(path: &Path) -> Option<String> {
 }
 
 pub fn load(root: &Path) -> Vec<Wallpaper> {
+    scan(root, &mut |_| {})
+}
+
+/// Record directories before reading their entries so a concurrent change
+/// is visible on the next check. Empty and missing directories count too.
+pub(super) fn scan(root: &Path, visit: &mut impl FnMut(&Path)) -> Vec<Wallpaper> {
     let mut found = Vec::new();
-    collect(root, root, &mut found);
-    found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    collect(root, root, &mut found, visit);
+    found.sort_by_cached_key(|wallpaper| wallpaper.name.to_lowercase());
     found
 }
 
-fn collect(root: &Path, dir: &Path, out: &mut Vec<Wallpaper>) {
+fn collect(root: &Path, dir: &Path, out: &mut Vec<Wallpaper>, visit: &mut impl FnMut(&Path)) {
+    visit(dir);
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect(root, &path, out);
+            collect(root, &path, out, visit);
             continue;
         }
         if !is_image(&path) {

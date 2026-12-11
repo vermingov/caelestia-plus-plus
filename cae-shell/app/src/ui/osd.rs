@@ -14,8 +14,9 @@ use std::time::Duration;
 use cae_core::{config, hypr, levels, system, volume};
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, DispatchPhase, DisplayId, Entity, FontWeight, Global, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollWheelEvent, SharedString, Size, Styled, Task, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div, glass_background, layer_shell::*, point, prelude::*, px,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollWheelEvent, Size, Styled, Task, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div, layer_shell::*, point, prelude::*, px,
+    relative,
 };
 
 use crate::actions;
@@ -33,12 +34,10 @@ const NAMESPACE: &str = "caelestia-panel";
 /// The strip along the right-hand edge that opens it, half way down.
 const EDGE: Size<Pixels> = Size { width: px(2.), height: px(260.) };
 
-/// The filled capsule fits inside the glass with three pixels of clearance.
 const BAR: Pixels = px(150.);
-const TRACK: Pixels = px(50.);
-const INSET: Pixels = px(3.);
-const COLUMN: Pixels = px(70.);
-const HIT_PADDING: Pixels = px(9.);
+const TRACK: Pixels = px(14.);
+const COLUMN: Pixels = px(46.);
+const HIT_PADDING: Pixels = px(13.);
 const FLOAT: Pixels = px(12.);
 const SHADOW: Pixels = px(44.);
 const TRAVEL: f32 = 14.;
@@ -409,7 +408,8 @@ impl Pane {
         }));
     }
 
-    /// A vertical glass track with the level above it and its icon at the foot.
+    /// One level: a bar that fills from its foot, and under it what it is
+    /// the level of.
     fn column(&self, index: usize, of: Of, cx: &mut Context<Self>) -> AnyElement {
         let system = &self.feeds.system.read(cx).value;
         let (level, muted, top) = match of {
@@ -419,13 +419,13 @@ impl Pane {
         };
         let held = self.held[index].clone();
         let shown = held.at.get().unwrap_or(level).clamp(0, top);
-        let symbol: SharedString = match of {
-            Of::Volume if muted || shown == 0 => "volume_off".into(),
-            Of::Volume if shown <= 40 => "volume_down".into(),
-            Of::Volume => "volume_up".into(),
-            Of::Microphone if muted => "mic_off".into(),
-            Of::Microphone => "mic".into(),
-            Of::Brightness => format!("brightness_{}", (shown as f32 / 100. * 6.).round() as i64 + 1).into(),
+        let symbol = match of {
+            Of::Volume if muted || shown == 0 => "volume_off".to_string(),
+            Of::Volume if shown <= 40 => "volume_down".to_string(),
+            Of::Volume => "volume_up".to_string(),
+            Of::Microphone if muted => "mic_off".to_string(),
+            Of::Microphone => "mic".to_string(),
+            Of::Brightness => format!("brightness_{}", (shown as f32 / 100. * 6.).round() as i64 + 1),
         };
         let set = move |value: i64, cx: &mut App| {
             cx.background_spawn(async move {
@@ -488,30 +488,14 @@ impl Pane {
         };
 
         let part = (shown as f32 / top as f32).clamp(0., 1.);
-        let boosted = of == Of::Volume && shown > 100;
         let colour = if muted {
             theme::text_faint()
-        } else if boosted {
+        } else if of == Of::Volume && shown > 100 {
             theme::warn()
         } else if of == Of::Brightness {
             theme::text()
         } else {
             theme::accent()
-        };
-        let fill = if muted { theme::white(0.35) } else if boosted { theme::warn() } else { theme::white(0.96) };
-        let ink = if boosted || muted {
-            theme::black(0.78)
-        } else {
-            // Light theme accents need a darker tone against the white fill.
-            let tint = if of == Of::Brightness { theme::warn() } else { theme::accent() };
-            gpui::Hsla { l: tint.l.min(0.39), ..tint }
-        };
-        let icon = |colour| {
-            rsx! {
-                <div class="absolute flex items-center justify-center w-full" h={TRACK} bottom={px(0.)} text_color={colour}>
-                    {glyph(symbol.clone(), px(24.))}
-                </div>
-            }
         };
         rsx! {
             <div
@@ -530,27 +514,11 @@ impl Pane {
                 <div class="flex-none font-medium" text_size={px(if muted { 11. } else { 13. })} text_color={colour} font_features={theme::tabular()}>
                     {if muted { "Muted".to_string() } else { shown.to_string() }}
                 </div>
-                <div
-                    class="relative flex flex-none items-center justify-center rounded-full"
-                    w={TRACK + INSET * 2.}
-                    h={BAR + INSET * 2.}
-                    bg={glass_background(theme::white(0.20), theme::white(0.07), 0.94)}
-                >
-                    <div class="relative flex-none" w={TRACK} h={BAR}>
-                        <canvas class="absolute size-full" prepaint={|_, _, _| ()} paint={move |track, _, window, _| listen(track, window)} />
-                        {icon(theme::text())}
-                        // Reveal a full-size capsule from below so the waterline
-                        // stays flat. The same clip changes the icon's colour
-                        // precisely where the fill crosses it.
-                        {...(part > 0.).then(|| rsx! {
-                            <div class="absolute w-full overflow-hidden" bottom={px(0.)} h={BAR * part}>
-                                <div class="absolute w-full rounded-full" bottom={px(0.)} h={BAR} bg={fill}>
-                                    {icon(ink)}
-                                </div>
-                            </div>
-                        })}
-                    </div>
+                <div class="relative flex flex-col flex-none justify-end rounded-full overflow-hidden" w={TRACK} h={BAR} bg={theme::white(0.13)}>
+                    <canvas class="absolute size-full" prepaint={|_, _, _| ()} paint={move |track, _, window, _| listen(track, window)} />
+                    <div class="w-full rounded-full" h={relative(part)} bg={colour} />
                 </div>
+                <div class="flex-none" text_color={colour}>{glyph(symbol, px(20.))}</div>
             </div>
         }
         .into_any_element()
@@ -586,7 +554,7 @@ impl Render for Pane {
                         w={width}
                         opacity={shown}
                         ml={px(TRAVEL * (1. - shown))}
-                        rounded={px(32.)}
+                        rounded={px(20.)}
                         bg={theme::pane()}
                         shadow={theme::compact_pane_shadows()}
                         text_color={theme::text()}

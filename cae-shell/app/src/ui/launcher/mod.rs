@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use cae_core::launcher as backend;
 use futures::StreamExt;
-use futures::channel::mpsc::{UnboundedSender, unbounded};
+use futures::channel::mpsc::{Sender, UnboundedSender, channel, unbounded};
 use gpui::{
     App, AppContext, Bounds, Context, Entity, Global, Size, WindowBackgroundAppearance, WindowBounds, WindowHandle,
     WindowKind, WindowOptions, layer_shell::*, point, px,
@@ -45,6 +45,7 @@ enum Ask {
 pub struct Launchers {
     index: Index,
     open: Option<WindowHandle<Pane>>,
+    refresh: Sender<()>,
 }
 
 /// Where the rest of the shell finds it.
@@ -85,14 +86,14 @@ impl Launchers {
     pub fn start(cx: &mut App, feeds: &Feeds) {
         let feeds = feeds.clone();
         cx.spawn(async move |cx| {
-            let index = cx
+            let (index, sources) = cx
                 .background_spawn(async {
-                    let launcher = backend::Launcher::new();
+                    let (launcher, sources) = backend::Launcher::tracked();
                     launcher.warm();
-                    Arc::new(Mutex::new(launcher))
+                    (Arc::new(Mutex::new(launcher)), sources)
                 })
                 .await;
-            cx.update(|cx| Launchers::serve(index, &feeds, cx));
+            cx.update(|cx| Launchers::serve(index, sources, &feeds, cx));
         })
         .detach();
     }
@@ -100,16 +101,17 @@ impl Launchers {
     /// Starts answering the socket, unless something already is: there is
     /// one socket, and taking it would take the launcher key from the shell
     /// that is in use.
-    fn serve(index: Index, feeds: &Feeds, cx: &mut App) {
+    fn serve(index: Index, sources: backend::Sources, feeds: &Feeds, cx: &mut App) {
+        let refresh = refresh_on_close(index.clone(), sources, cx);
         let launchers = cx.new(|cx| {
             // Another workspace coming to the front is the person looking
             // away, and a launcher holding the keyboard cannot lose focus to
             // notice that for itself.
             let mut view = feeds.hypr.read(cx).value.view.clone();
             cx.observe(&feeds.hypr, move |launchers: &mut Launchers, hypr, cx| {
-                let now = hypr.read(cx).value.view.clone();
-                if now != view {
-                    view = now;
+                let now = &hypr.read(cx).value.view;
+                if *now != view {
+                    view.clone_from(now);
                     launchers.answer(Ask::Hide, cx);
                     return;
                 }
@@ -121,7 +123,7 @@ impl Launchers {
                 }
             })
             .detach();
-            Launchers { index: index.clone(), open: None }
+            Launchers { index: index.clone(), open: None, refresh }
         });
         cx.set_global(Shared(launchers.clone()));
 
@@ -160,7 +162,7 @@ impl Launchers {
             }
             (Ask::Hide | Ask::Toggle(_), Some(window)) => {
                 let _ = window.update(cx, |_, window, _| window.remove_window());
-                self.refresh(cx);
+                let _ = self.refresh.try_send(());
             }
             (Ask::Hide, None) => {}
         }
@@ -169,9 +171,9 @@ impl Launchers {
     /// The pane has taken itself down: something was launched, or Escape. It
     /// does that itself because it is the one being updated at the time, and
     /// a window cannot be reached into from inside its own update.
-    fn gone(&mut self, cx: &mut Context<Self>) {
+    fn gone(&mut self) {
         self.open = None;
-        self.refresh(cx);
+        let _ = self.refresh.try_send(());
     }
 
     fn show(&mut self, query: String, cx: &mut Context<Self>) -> Option<WindowHandle<Pane>> {
@@ -213,26 +215,28 @@ impl Launchers {
             }
         }
     }
+}
 
-    /// Reads everything that can go stale, once the window is out of the way.
-    ///
-    /// On the way out rather than on the way in: it is hundreds of
-    /// milliseconds, and between pressing the key and seeing anything is the
-    /// one place those may not be spent. Here nobody is waiting, and what is
-    /// listed is at most one open out of date.
-    fn refresh(&self, cx: &mut Context<Self>) {
-        let index = self.index.clone();
-        cx.background_spawn(async move {
-            // Built before the lock is taken, so that a launcher opened again
-            // at once is searching the old list rather than waiting for this.
-            let fresh = backend::Launcher::new();
-            if let Ok(mut index) = index.lock() {
-                fresh.inherit_icons(&index);
-                *index = fresh;
+/// A single sender has one reserved slot. Closures during a slow refresh
+/// queue at most one more check, and an older scan can never win the race.
+fn refresh_on_close(index: Index, mut sources: backend::Sources, cx: &mut App) -> Sender<()> {
+    let (refresh, mut requests) = channel(0);
+    cx.background_spawn(async move {
+        while requests.next().await.is_some() {
+            if !sources.changed() {
+                continue;
             }
-        })
-        .detach();
-    }
+            let (fresh, next) = backend::Launcher::tracked();
+            let Ok(mut index) = index.lock() else { break };
+            fresh.inherit_icons(&index);
+            let old = std::mem::replace(&mut *index, fresh);
+            drop(index);
+            drop(old);
+            sources = next;
+        }
+    })
+    .detach();
+    refresh
 }
 
 /// Keeps the list of applications in step with the disk, so that something

@@ -28,6 +28,7 @@ pub struct Strip {
     output: String,
     feeds: Feeds,
     marker: Marker,
+    readings: readouts::Readings,
     icons: tray::Icons,
     hover: Hover,
     date: String,
@@ -49,12 +50,30 @@ impl Strip {
             strip.changed(cx);
         })
         .detach();
-        cx.observe(&feeds.system, |strip: &mut Strip, _, cx| strip.changed(cx)).detach();
+        cx.observe(&feeds.system, |strip: &mut Strip, _, cx| {
+            if !strip.covered && strip.readings != strip.visible_readings(cx) {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe(&feeds.services, |strip: &mut Strip, _, cx| strip.changed(cx)).detach();
         cx.observe(&feeds.tray, |strip: &mut Strip, _, cx| strip.tray_changed(cx)).detach();
         cx.observe(&feeds.media, |strip: &mut Strip, _, cx| strip.changed(cx)).detach();
         cx.observe(&feeds.settings, |strip: &mut Strip, _, cx| strip.tray_changed(cx)).detach();
-        cx.observe(&feeds.notifs, |strip: &mut Strip, _, cx| strip.changed(cx)).detach();
+        // The text and progress of an individual toast never reach the bell.
+        let name = output.clone();
+        let badge = move |feed: &cae_core::notifs::Feed| {
+            (feed.centre == name, feed.dnd, feed.unseen.min(100))
+        };
+        let mut last = badge(&feeds.notifs.read(cx).value);
+        cx.observe(&feeds.notifs, move |strip: &mut Strip, feed, cx| {
+            let next = badge(&feed.read(cx).value);
+            if next != last {
+                last = next;
+                strip.changed(cx);
+            }
+        })
+        .detach();
 
         // Aligned to the minute rather than ticking every second: the clock
         // shows minutes, so a second of work per second is fifty-nine wasted.
@@ -80,6 +99,7 @@ impl Strip {
             output,
             feeds: feeds.clone(),
             marker: Marker::default(),
+            readings: readouts::Readings::default(),
             icons: tray::Icons::new(cx),
             hover,
             date,
@@ -93,6 +113,10 @@ impl Strip {
         if !self.covered {
             cx.notify();
         }
+    }
+
+    fn visible_readings(&self, cx: &App) -> readouts::Readings {
+        readouts::Readings::from_snapshot(&self.feeds.system.read(cx).value, &self.feeds.settings.read(cx).value.layout)
     }
 
     fn tray_changed(&mut self, cx: &mut Context<Self>) {
@@ -125,7 +149,7 @@ impl Strip {
             "specials" => specials(&hypr.specials)?,
             "activeWindow" => active_window(&hypr.active, &self.hover),
             "media" => now_playing(self.feeds.media.read(cx).value.as_ref(), &self.hover)?,
-            "sysStats" => readouts::stats(system, &settings.layout.stats, &self.hover).into_any_element(),
+            "sysStats" => readouts::stats(&self.readings, &self.hover).into_any_element(),
             // The shield carries the wrench with it unless the config gives
             // the wrench a place of its own.
             "firewall" => rsx! {
@@ -165,6 +189,7 @@ impl Strip {
 
 impl Render for Strip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.readings = self.visible_readings(cx);
         self.icons.refresh(&self.feeds, window, cx);
         let entries = &self.feeds.settings.read(cx).value.layout.entries;
         let row: Vec<AnyElement> = entries.iter().filter_map(|name| self.entry(name, cx)).collect();
@@ -282,7 +307,7 @@ fn active_window(active: &cae_core::hypr::Active, hover: &Hover) -> AnyElement {
             class="flex flex-shrink-1 items-baseline gap-[8px] min-w-[0px] h-[26px] px-[4px]"
             rounded={theme::PILL_RADIUS}
             text_size={px(12.)}
-            hover={|style| style.bg(theme::glass_tile())}
+            hover={|style| style.bg(theme::white(0.08))}
         >
             <div class="flex-none" text_color={theme::text()}>{name}</div>
             {...detail.map(|title| rsx! {

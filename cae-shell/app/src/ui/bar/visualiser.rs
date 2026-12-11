@@ -70,13 +70,13 @@ pub fn keep_wanted(cx: &mut App, feeds: &Feeds) {
 }
 
 impl Render for Visualiser {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let frame = self.spectrum.read(cx).value.clone();
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let spectrum = self.spectrum.clone();
         rsx! {
             <canvas
                 class="size-full"
                 prepaint={|_, _, _| ()}
-                paint={move |bounds, _, window, _| paint(&frame, bounds, window)}
+                paint={move |bounds, _, window, cx| paint(&spectrum.read(cx).value, bounds, window)}
             />
         }
     }
@@ -99,13 +99,10 @@ fn bands(frame: &Spectrum, bounds: Bounds<Pixels>, window: &mut Window) {
     let width = f32::from(bounds.size.width);
     let radius = height / 2.;
     let pitch = BAND + GAP;
-    let cycle = frame.bars.len() * 2;
-
-    for index in 0..(width / pitch) as usize {
-        // Walk the spectrum out and back, so bass meets bass where the
-        // pattern repeats rather than cutting from treble to bass.
-        let step = index % cycle;
-        let level = frame.bars[if step < frame.bars.len() { step } else { cycle - 1 - step }];
+    let colour = theme::white(0.14);
+    // Walk the spectrum out and back, so bass meets bass at the repeat.
+    let levels = frame.bars.iter().chain(frame.bars.iter().rev()).cycle();
+    for (index, &level) in levels.take((width / pitch) as usize).enumerate() {
         let tall = (f32::from(level) / 255. * height * 0.75).max(1.);
 
         // The pill's ends are round and a rectangle is not. Where the pill
@@ -113,7 +110,7 @@ fn bands(frame: &Spectrum, bounds: Bounds<Pixels>, window: &mut Window) {
         // what clipping to the pill's shape did when a stylesheet could.
         let x = index as f32 * pitch;
         let into_corner = (radius - x).max(x + BAND - (width - radius)).max(0.);
-        let lift = radius - (radius * radius - into_corner * into_corner).max(0.).sqrt();
+        let lift = if into_corner > 0. { radius - (radius * radius - into_corner * into_corner).max(0.).sqrt() } else { 0. };
         let tall = tall.min(height - 2. * lift);
         if tall <= 0. {
             continue;
@@ -123,6 +120,6 @@ fn bands(frame: &Spectrum, bounds: Bounds<Pixels>, window: &mut Window) {
             point(bounds.origin.x + px(x), bounds.origin.y + px(height - lift - tall)),
             Size::new(px(BAND), px(tall)),
         );
-        window.paint_quad(fill(band, theme::white(0.14)));
+        window.paint_quad(fill(band, colour));
     }
 }

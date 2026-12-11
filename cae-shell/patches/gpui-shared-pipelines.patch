@@ -1,0 +1,101 @@
+Transient layer windows use the same shader modules, layouts and pipeline
+descriptors as the bar. Compile that set once per GPU context and clone the
+handles for matching surfaces. Per-window bindings, textures and buffers
+are never cached here. Different targets retain the original creation path.
+
+--- a/crates/gpui_wgpu/src/wgpu_context.rs
++++ b/crates/gpui_wgpu/src/wgpu_context.rs
+@@ -15,6 +15,7 @@
+     dual_source_blending: bool,
+     color_texture_format: wgpu::TextureFormat,
+     device_lost: Arc<AtomicBool>,
++    pub(crate) shared_pipelines: std::sync::OnceLock<crate::wgpu_renderer::PipelineSet>,
+ }
+
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+@@ -138,6 +139,7 @@
+             dual_source_blending,
+             color_texture_format,
+             device_lost,
++            shared_pipelines: Default::default(),
+         })
+     }
+
+@@ -229,6 +231,7 @@
+             dual_source_blending,
+             color_texture_format,
+             device_lost,
++            shared_pipelines: Default::default(),
+         };
+         Ok(PreparedWebGraphics { context, surface })
+     }
+--- a/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+@@ -121,6 +121,17 @@
+     pub preferred_present_mode: Option<wgpu::PresentMode>,
+ }
+
++/// The backend and device features are fixed for the life of the context.
++/// Surface dimensions only affect per-window buffers and textures.
++pub(crate) struct PipelineSet {
++    format: wgpu::TextureFormat,
++    alpha: wgpu::CompositeAlphaMode,
++    samples: u32,
++    layouts: WgpuBindGroupLayouts,
++    pipelines: WgpuPipelines,
++}
++
++#[derive(Clone)]
+ struct WgpuPipelines {
+     quads: wgpu::RenderPipeline,
+     shadows: wgpu::RenderPipeline,
+@@ -154,6 +165,7 @@
+     polychrome_sprites: InstanceBinding,
+ }
+
++#[derive(Clone)]
+ struct WgpuBindGroupLayouts {
+     globals: wgpu::BindGroupLayout,
+     instances: wgpu::BindGroupLayout,
+@@ -426,16 +438,31 @@
+         let uses_webgl_instance_data = context.uses_webgl_instance_data();
+         let dual_source_blending =
+             context.supports_dual_source_blending() && !uses_webgl_instance_data;
+-        let bind_group_layouts = Self::create_bind_group_layouts(&device, uses_webgl_instance_data);
+-        let pipelines = Self::create_pipelines(
+-            &device,
+-            &bind_group_layouts,
+-            surface_format,
+-            alpha_mode,
+-            rendering_params.path_sample_count,
+-            dual_source_blending,
+-            uses_webgl_instance_data,
+-        );
++        let samples = rendering_params.path_sample_count;
++        let compile = || {
++            let layouts = Self::create_bind_group_layouts(&device, uses_webgl_instance_data);
++            let pipelines = Self::create_pipelines(
++                &device,
++                &layouts,
++                surface_format,
++                alpha_mode,
++                samples,
++                dual_source_blending,
++                uses_webgl_instance_data,
++            );
++            PipelineSet { format: surface_format, alpha: alpha_mode, samples, layouts, pipelines }
++        };
++        // One bounded set per device. A surface with a different target gets
++        // private pipelines. Device recovery creates a fresh context and cache.
++        let shared = context.shared_pipelines.get_or_init(compile);
++        let (bind_group_layouts, pipelines) = if shared.format == surface_format
++            && shared.alpha == alpha_mode && shared.samples == samples
++        {
++            (shared.layouts.clone(), shared.pipelines.clone())
++        } else {
++            let own = compile();
++            (own.layouts, own.pipelines)
++        };
+
+         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+             label: Some("atlas_sampler"),

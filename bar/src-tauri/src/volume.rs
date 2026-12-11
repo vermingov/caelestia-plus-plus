@@ -43,8 +43,30 @@ pub struct Levels {
     pub microphone: Option<Volume>,
 }
 
-fn read() -> Levels {
-    Levels { volume: read_node(SPEAKERS), microphone: read_node(MICROPHONE) }
+/// A single volume key should only query the end that moved. Hotplug,
+/// server changes and reconnects can change both defaults.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Changed {
+    Output,
+    Input,
+    Both,
+}
+
+impl Changed {
+    fn merge(self, other: Self) -> Self {
+        if self == other { self } else { Self::Both }
+    }
+
+    fn read(self, known: Option<&Levels>, mut query: impl FnMut(&str) -> Option<Volume>) -> Levels {
+        let mut levels = known.cloned().unwrap_or_default();
+        if self != Self::Input || known.is_none() {
+            levels.volume = query(SPEAKERS);
+        }
+        if self != Self::Output || known.is_none() {
+            levels.microphone = query(MICROPHONE);
+        }
+        levels
+    }
 }
 
 fn read_node(node: &str) -> Option<Volume> {
@@ -58,14 +80,16 @@ fn parse(reply: &str) -> Option<Volume> {
     Some(Volume { level: (level * 100.0).round() as i64, muted: reply.contains("MUTED") })
 }
 
-/// Whether a line of `pactl subscribe` can have moved either level.
-///
-/// "Event 'change' on sink #56". Sinks and sources carry the levels, and the
-/// server is where the choice of default lives. The rest is noise — above all
-/// `client`, which is how every `wpctl` run from here shows up: an answer
-/// that counted as a question would never stop asking.
-fn concerns_levels(event: &str) -> bool {
-    matches!(event.split_whitespace().nth(3), Some("sink" | "source" | "server"))
+/// Ignore client events, including the ones created by our own wpctl.
+fn affected(event: &str) -> Option<Changed> {
+    let mut fields = event.split_whitespace();
+    let action = fields.nth(1)?;
+    match (action, fields.nth(1)?) {
+        ("'change'", "sink") => Some(Changed::Output),
+        ("'change'", "source") => Some(Changed::Input),
+        (_, "server" | "sink" | "source") => Some(Changed::Both),
+        _ => None,
+    }
 }
 
 fn subscription() -> Command {
@@ -83,7 +107,7 @@ fn subscription() -> Command {
 /// What the event stream had to say.
 enum Heard {
     /// Something that can have moved a level.
-    Levels,
+    Levels(Changed),
     /// Something else: a client coming or going, a stream starting.
     Noise,
     /// Nothing, in the time allowed.
@@ -113,18 +137,17 @@ impl Events {
         self.line.clear();
         match self.lines.read_line(&mut self.line) {
             Ok(0) | Err(_) => Heard::Closed,
-            Ok(_) if concerns_levels(&self.line) => Heard::Levels,
-            Ok(_) => Heard::Noise,
+            Ok(_) => affected(&self.line).map_or(Heard::Noise, Heard::Levels),
         }
     }
 
     /// Reads through everything already waiting, and says whether any of it
     /// can have moved a level.
-    fn moved_meanwhile(&mut self) -> bool {
-        let mut moved = false;
+    fn moved_meanwhile(&mut self) -> Option<Changed> {
+        let mut moved: Option<Changed> = None;
         loop {
             match self.next(Some(Duration::ZERO)) {
-                Heard::Levels => moved = true,
+                Heard::Levels(next) => moved = Some(moved.map_or(next, |earlier| earlier.merge(next))),
                 Heard::Noise => {}
                 // A stream that has ended says so again to whoever asks
                 // next, which leaves what came before the end to be answered.
@@ -141,20 +164,19 @@ impl Events {
 /// key shows without delay. After that it is once per `SETTLE` for as long as
 /// the events keep coming, and whatever arrived in between is answered at
 /// the end of it, so the last change of a burst is never the one dropped.
-fn follow(stdout: ChildStdout, mut on_move: impl FnMut()) {
+fn follow(stdout: ChildStdout, mut on_move: impl FnMut(Changed)) {
     let mut events = Events::new(stdout);
     loop {
-        match events.next(None) {
-            Heard::Levels => {}
+        let mut changed = match events.next(None) {
+            Heard::Levels(changed) => changed,
             Heard::Noise | Heard::Nothing => continue,
             Heard::Closed => return,
-        }
+        };
         loop {
-            on_move();
+            on_move(changed);
             std::thread::sleep(SETTLE);
-            if !events.moved_meanwhile() {
-                break;
-            }
+            let Some(next) = events.moved_meanwhile() else { break };
+            changed = next;
         }
     }
 }
@@ -165,8 +187,8 @@ fn follow(stdout: ChildStdout, mut on_move: impl FnMut()) {
 /// Blocks; meant for its own thread.
 pub fn watch(mut on_change: impl FnMut(Levels)) {
     let mut known = None;
-    let mut look = move || {
-        let levels = read();
+    let mut look = move |changed: Changed| {
+        let levels = changed.read(known.as_ref(), read_node);
         if known.as_ref() != Some(&levels) {
             known = Some(levels.clone());
             on_change(levels);
@@ -178,7 +200,7 @@ pub fn watch(mut on_change: impl FnMut(Levels)) {
         // subscription is coming up while the look is being taken and little
         // can move unseen between the two.
         let pactl = subscription().spawn();
-        look();
+        look(Changed::Both);
         if let Ok(mut pactl) = pactl {
             if let Some(stdout) = pactl.stdout.take() {
                 follow(stdout, &mut look);
@@ -247,16 +269,36 @@ mod tests {
 
     #[test]
     fn only_sinks_sources_and_the_server_concern_the_levels() {
-        assert!(concerns_levels("Event 'change' on sink #56\n"));
-        assert!(concerns_levels("Event 'change' on source #57\n"));
-        assert!(concerns_levels("Event 'change' on server #4294967295\n"));
+        assert_eq!(affected("Event 'change' on sink #56\n"), Some(Changed::Output));
+        assert_eq!(affected("Event 'change' on source #57\n"), Some(Changed::Input));
+        assert_eq!(affected("Event 'change' on server #4294967295\n"), Some(Changed::Both));
+        assert_eq!(affected("Event 'remove' on sink #56"), Some(Changed::Both));
+        assert_eq!(affected("Event 'new' on source #57"), Some(Changed::Both));
+        assert_eq!(affected("Event 'new' on client #317825"), None);
+        assert_eq!(affected("Event 'new' on sink-input #112"), None);
+        assert_eq!(affected("Event 'change' on card #52"), None);
+        assert_eq!(affected("\n"), None);
+    }
 
-        // Every `wpctl` this module runs shows up as one of these.
-        assert!(!concerns_levels("Event 'new' on client #317825\n"));
-        // A stream starting is not the sink changing, whatever it is called.
-        assert!(!concerns_levels("Event 'new' on sink-input #112\n"));
-        assert!(!concerns_levels("Event 'change' on card #52\n"));
-        assert!(!concerns_levels("\n"));
+    #[test]
+    fn changing_volume_preserves_the_microphone_without_querying_it() {
+        let known = Levels { microphone: parse("Volume: 0.21 [MUTED]"), ..Levels::default() };
+        let next = Changed::Output.read(Some(&known), |node| {
+            assert_eq!(node, SPEAKERS);
+            parse("Volume: 0.42")
+        });
+        assert_eq!(next.microphone, known.microphone);
+        assert_eq!(next.volume, parse("Volume: 0.42"));
+    }
+
+    #[test]
+    fn a_mixed_burst_updates_both_ends() {
+        let mut changes = Vec::new();
+        follow(
+            scripted("echo \"Event 'change' on sink #1\"; echo \"Event 'change' on source #2\"; echo \"Event 'change' on sink #1\""),
+            |what| changes.push(what),
+        );
+        assert_eq!(changes, [Changed::Output, Changed::Both]);
     }
 
     #[test]
@@ -272,7 +314,7 @@ mod tests {
         let mut looks = 0;
         follow(
             scripted("echo \"Event 'new' on client #1\"; echo \"Event 'new' on sink-input #2\""),
-            || looks += 1,
+            |_| looks += 1,
         );
         assert_eq!(looks, 0);
     }
@@ -282,7 +324,7 @@ mod tests {
         let mut looks = 0;
         follow(
             scripted("for change in 1 2 3 4 5 6; do echo \"Event 'change' on sink #56\"; done"),
-            || looks += 1,
+            |_| looks += 1,
         );
         assert_eq!(looks, 2, "one look for the first event, one for the five behind it");
     }
@@ -294,7 +336,7 @@ mod tests {
             scripted(
                 "echo \"Event 'change' on sink #56\"; sleep 0.3; echo \"Event 'change' on source #57\"",
             ),
-            || looks += 1,
+            |_| looks += 1,
         );
         assert_eq!(looks, 2);
     }

@@ -21,6 +21,7 @@ use super::super::schema;
 use crate::theme;
 use crate::ui::controls::switch;
 use crate::ui::glyph::glyph;
+use crate::ui::pictures::Pictures;
 use crate::ui::rsx;
 
 /// A scheme is a dozen files rewritten by another program.
@@ -127,7 +128,7 @@ pub struct Look {
     wallpaper: Option<String>,
     preview: Option<PathBuf>,
     set: scheme::Current,
-    images: Entity<RetainAllImageCache>,
+    images: Pictures,
     refresh: Option<Task<()>>,
 }
 
@@ -141,34 +142,34 @@ impl Look {
             wallpaper: None,
             preview: None,
             set: scheme::current(),
-            images: RetainAllImageCache::new(cx),
+            images: Pictures::new(cx),
             refresh: None,
         };
+        // The shared settings feed also watches the wallpaper path and scheme.
+        cx.observe(&reach.feeds.settings, |look: &mut Look, _, cx| look.look(Duration::ZERO, cx)).detach();
         look.look(Duration::ZERO, cx);
         look
     }
 
     fn look(&mut self, after: Duration, cx: &mut Context<Self>) {
-        // A scheme change can still be in flight when returning from Colours.
-        // Confirm once it has settled. A subsequent change cancels this read.
+        // Replacing the task cancels a stale result if another file changed.
         self.refresh = Some(cx.spawn(async move |look, cx| {
-            for wait in std::iter::once(after).chain(after.is_zero().then_some(SETTLED)) {
-                cx.background_executor().timer(wait).await;
-                let found = cx
-                    .background_spawn(async {
-                        let wallpaper = wallpapers::current();
-                        let preview = wallpaper.as_ref().and_then(|path| thumbs::thumbnail(Path::new(path)));
-                        (wallpaper, preview, scheme::current())
-                    })
-                    .await;
-                let applied = look.update(cx, |look, cx| {
-                    (look.wallpaper, look.preview, look.set) = found;
-                    cx.notify();
-                });
-                if applied.is_err() {
-                    break;
-                }
+            if !after.is_zero() {
+                cx.background_executor().timer(after).await;
             }
+            let (wallpaper, preview, scheme) = cx
+                .background_spawn(async {
+                    let wallpaper = wallpapers::current();
+                    let preview = wallpaper.as_ref().and_then(|path| thumbs::thumbnail(Path::new(path)));
+                    (wallpaper, preview, scheme::current())
+                })
+                .await;
+            let _ = look.update(cx, |look, cx| {
+                if look.wallpaper != wallpaper || look.preview != preview || look.set != scheme {
+                    (look.wallpaper, look.preview, look.set) = (wallpaper, preview, scheme);
+                    cx.notify();
+                }
+            });
         }));
     }
 
@@ -193,7 +194,7 @@ fn active_colours() -> gpui::Div {
     rsx! {
         <div class="flex flex-none items-center gap-[5px]">
             {for colour in swatches.into_iter().filter(|colour| colour.a > 0.) {
-                <div class="flex-1 h-[24px]" rounded={px(6.)} bg={colour} shadow={theme::edge(0.13)} />
+                <div class="flex-1 h-[18px]" rounded={px(5.)} bg={colour} />
             }}
         </div>
     }
@@ -208,14 +209,15 @@ impl Render for Look {
             (None, true) => "Choose a wallpaper".to_string(),
         };
         let preview = self.preview.as_ref().filter(|_| shown);
+        self.images.keep_only(preview.cloned(), window, cx);
         let (dark, nav) = (self.set.is_dark(), self.reach.nav.clone());
         let to_colours = nav.clone();
         let width = (page_width(window) - px(14.)) * 0.50;
-        let height = px(204.);
+        let height = px(194.);
         let shade = linear_gradient(180., linear_color_stop(theme::black(0.), 0.), linear_color_stop(theme::black(0.84), 1.));
 
         rsx! {
-            <div base={page()} class="pb-[0px]" image_cache={self.images.clone()}>
+            <div base={page()} class="pb-[0px]" image_cache={self.images.cache()}>
                 <div class="flex flex-none gap-[14px] pb-[14px]">
                     <div
                         base={picture(preview, width, height)}
@@ -231,7 +233,7 @@ impl Render for Look {
                             bg={shade}
                             text_color={theme::white(1.)}
                         >
-                            <div class="flex items-center gap-[6px]" text_size={px(12.5)} text_color={theme::white(0.85)}>
+                            <div class="flex items-center gap-[7px]" text_size={px(13.)} text_color={theme::white(0.91)}>
                                 {glyph("wallpaper", px(16.))}
                                 {"Wallpaper"}
                             </div>
@@ -242,10 +244,10 @@ impl Render for Look {
                         </div>
                         <div class="absolute size-full" rounded={ROUNDED} shadow={theme::glass_rim()} hover={|style| style.bg(theme::white(0.06))} />
                     </div>
-                    <div class="flex flex-col flex-1 min-w-[0px] px-[18px]" h={height} rounded={ROUNDED} bg={theme::glass_tile()}>
+                    <div class="flex flex-col flex-1 min-w-[0px] px-[18px]" h={height} rounded={ROUNDED} bg={theme::settings_group()}>
                         <div
                             id="colours"
-                            class="flex flex-col flex-1 justify-center gap-[9px] cursor-pointer mx-[-12px] px-[12px] my-[5px]"
+                            class="flex flex-col flex-1 justify-center gap-[7px] cursor-pointer mx-[-12px] px-[12px] my-[5px]"
                             rounded={px(10.)}
                             hover={|style| style.bg(theme::white(0.05))}
                             onClick={move |_, window, cx| to_colours.go(Page::Colours, window, cx)}
@@ -256,7 +258,7 @@ impl Render for Look {
                                 {glyph("chevron_right", px(18.))}
                             </div>
                             <div class="flex flex-col gap-[2px] min-w-[0px]">
-                                <div class="truncate" text_size={px(18.)} font_weight={FontWeight::MEDIUM}>{scheme_name(&self.set.name, &self.set.flavour)}</div>
+                                <div class="truncate" text_size={px(16.)} font_weight={FontWeight::MEDIUM}>{scheme_name(&self.set.name, &self.set.flavour)}</div>
                                 {...(!self.set.variant.is_empty()).then(|| rsx! {
                                     <div class="truncate" text_size={px(13.)} text_color={theme::text_dim()}>
                                         {SharedString::from(variant_name(&self.set.variant))}

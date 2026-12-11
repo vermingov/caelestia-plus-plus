@@ -302,12 +302,14 @@ impl Frame {
         let pages = || rsx! {
             <div class="relative flex flex-col flex-none" gap={GROUP_GAP}>
                 <div
-                    class="absolute w-full"
+                    class="absolute flex items-center w-full"
                     top={px(self.marker.value())}
                     h={ROOT_ROW}
-                    rounded={px(13.)}
+                    rounded={px(10.)}
                     bg={theme::highlight()}
-                />
+                >
+                    <div class="w-[3px] h-[18px] rounded-full" bg={theme::accent()} />
+                </div>
                 {for (group, title) in ROOTS.iter().zip(GROUP_NAMES) {
                     <div class="flex flex-col flex-none">
                         <div
@@ -320,23 +322,16 @@ impl Frame {
                             {for root in group.iter() {
                                 <div
                                     id={root.word}
-                                    class="relative flex flex-none items-center gap-[11px] px-[10px] cursor-pointer"
+                                    class="relative flex flex-none items-center gap-[11px] px-[12px] cursor-pointer"
                                     h={ROOT_ROW}
-                                    rounded={px(13.)}
+                                    rounded={px(10.)}
                                     text_size={px(14.)}
                                     text_color={if root.page == *open { theme::text() } else { theme::white(0.82) }}
                                     when={(root.page == *open, |row| row.font_weight(FontWeight::MEDIUM))}
                                     when={(root.page != *open, |row| row.hover(|style| style.bg(theme::white(0.065)).text_color(theme::text())))}
                                     onClick={cx.listener(|frame, _, window, cx| frame.show(root.page.clone(), window, cx))}
                                 >
-                                    <div
-                                        class="flex flex-none items-center justify-center size-[26px]"
-                                        rounded={px(9.)}
-                                        bg={if root.page == *open { theme::accent() } else { theme::white(0.075) }}
-                                        text_color={if root.page == *open { theme::on_accent() } else { theme::text() }}
-                                    >
-                                        {glyph(root.glyph, px(17.))}
-                                    </div>
+                                    {glyph(root.glyph, px(19.)).text_color(if root.page == *open { theme::accent() } else { theme::text_dim() })}
                                     <div class="min-w-[0px] truncate">{root.page.title()}</div>
                                 </div>
                             }}
@@ -348,15 +343,15 @@ impl Frame {
 
         rsx! {
             <div
-                class="flex flex-col flex-none px-[10px] pb-[10px]"
-                w={width}
-                my={FRAME}
-                ml={FRAME}
-                rounded={px(20.)}
+                class="flex flex-col flex-none px-[16px] pb-[16px]"
+                w={width + FRAME}
+                pt={FRAME}
+                rounded_tl={px(24.)}
+                rounded_bl={px(24.)}
                 bg={theme::sidebar()}
             >
                 <div
-                    class="flex flex-none items-center h-[56px] gap-[10px] px-[10px]"
+                    class="flex flex-none items-center h-[56px] gap-[10px] px-[8px]"
                     text_size={px(20.)}
                     font_weight={FontWeight::SEMIBOLD}
                     onMouseDown={(MouseButton::Left, |_, window: &mut Window, _: &mut App| window.start_window_move())}
@@ -368,9 +363,9 @@ impl Frame {
                     id="search-settings"
                     key_context="SettingsSearch"
                     class="flex flex-none items-center w-full h-[36px] gap-[8px] px-[10px] mb-[5px]"
-                    rounded={px(12.)}
-                    bg={theme::glass_well()}
-                    shadow={if focused { theme::edge_in(theme::accent()) } else { theme::edge(0.12) }}
+                    rounded={px(9.)}
+                    bg={theme::white(0.065)}
+                    shadow={if focused { theme::edge_in(theme::accent()) } else { theme::edge(0.075) }}
                     text_size={px(13.5)}
                     onMouseDown={(MouseButton::Left, cx.listener(|frame, _, window, cx| window.focus(&frame.search.focus_handle(cx), cx)))}
                     on_action={cx.listener(|frame, _: &NextMatch, _, cx| frame.move_match(1, cx))}
@@ -380,7 +375,7 @@ impl Frame {
                     {glyph("search", px(18.)).text_color(if focused { theme::accent() } else { theme::text_dim() })}
                     {self.search.clone()}
                     {...(!focused && self.found.is_none()).then(|| rsx! {
-                        <div class="flex-none" text_size={px(11.5)} text_color={theme::text_faint()}>{"Ctrl F"}</div>
+                        <div class="flex-none" text_size={px(11.5)} text_color={theme::text_faint()}>{"Ctrl+F"}</div>
                     })}
                     {...self.found.is_some().then(|| rsx! {
                         <div
@@ -464,7 +459,7 @@ impl Frame {
                         <div
                             id={("crumb", depth)}
                             class="min-w-[0px] truncate"
-                            text_size={px(if depth == last { 25. } else { 13. })}
+                            text_size={px(if depth == last { 23. } else { 13. })}
                             font_weight={if depth == last { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }}
                             text_color={if depth == last { theme::text() } else { theme::text_dim() }}
                             when={(depth != last, |crumb| crumb.cursor_pointer().hover(|style| style.text_color(theme::text())))}
@@ -482,7 +477,6 @@ impl Frame {
                     base={ghost("close")}
                     id="close"
                     class="size-[32px]"
-                    bg={theme::glass_tile()}
                     onMouseDown={(MouseButton::Left, |_, _: &mut Window, cx: &mut App| cx.stop_propagation())}
                     onClick={|_, window, _| window.remove_window()}
                 />

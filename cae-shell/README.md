@@ -149,10 +149,9 @@ and **Enter** to open it. Matching rows scroll into view.
 
 In **Appearance**, select **Clear**, **Balanced** (the default) or **Dense**
 under **Glass tint**. Switching off **Transparency** keeps the tint for next
-time. The shell bends light at panel edges using a shared 512 × 288 copy
-of the wallpaper. Hyprland supplies live blur behind translucent surfaces
-when enabled. No window contents are captured. With the helix, the shader
-keeps the highlights and tint and skips the wallpaper effect.
+time. Each panel has a translucent graphite tint. With compositor blur
+enabled, Hyprland softens the desktop behind it, including animated
+wallpapers such as the helix. The shell needs no copy of the wallpaper.
 
 On a stock Hyprland setup, `cae` offers to update the shell blur rules.
 Run `cae migrate` to apply the change later. From this directory,

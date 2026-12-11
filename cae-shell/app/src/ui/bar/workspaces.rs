@@ -102,7 +102,7 @@ pub fn row(workspaces: &[&hypr::Workspace], options: &logo::BarConfig, marker: &
                 top={px(3.)}
                 left={px(INSET + first as f32 * PITCH)}
                 w={px((last - first + 1) as f32 * PITCH - 2.)}
-                rounded={theme::PILL_RADIUS}
+                rounded={px(6.)}
                 bg={theme::accent_tint(0.10)}
             />
         }
@@ -148,12 +148,12 @@ fn number(pip: Pip, show_windows: bool) -> impl IntoElement {
             id={("workspace", id as usize)}
             class="relative flex items-center justify-center h-[20px]"
             w={px(PIP)}
-            rounded={theme::PILL_RADIUS}
+            rounded={px(6.)}
             text_size={px(12.)}
             font_features={theme::tabular()}
             text_color={colour}
             when={(pip.focused, |pip| pip.font_weight(FontWeight::SEMIBOLD))}
-            when={(!pip.focused, |pip| pip.hover(|style| style.bg(theme::glass_tile()).text_color(theme::text())))}
+            when={(!pip.focused, |pip| pip.hover(|style| style.bg(theme::white(0.08)).text_color(theme::text())))}
             onClick={move |_, _, cx| actions::focus_workspace(cx, id)}
         >
             {pip.label}
@@ -183,9 +183,7 @@ fn travelling(marker: Marker, trail: bool) -> impl IntoElement {
     let edge = |slot: usize| INSET + slot as f32 * PITCH;
     let (from, to) = (edge(marker.from), edge(marker.to));
 
-    let marker_shape = rsx! {
-        <div class="absolute h-[20px]" top={px(3.)} rounded={theme::PILL_RADIUS} bg={theme::accent()} shadow={theme::glass_rim()} />
-    };
+    let marker_shape = rsx! { <div class="absolute h-[20px]" top={px(3.)} rounded={px(6.)} bg={theme::accent()} /> };
 
     marker_shape.with_animation(
         ElementId::NamedInteger("workspace-marker".into(), marker.journey as u64),

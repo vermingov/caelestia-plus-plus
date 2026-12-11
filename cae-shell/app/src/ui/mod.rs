@@ -41,6 +41,23 @@ fn redraw_on<T: 'static, U: 'static>(cx: &mut gpui::Context<T>, feed: &gpui::Ent
     cx.on_release(move |_, _| drop(subscription)).detach();
 }
 
+/// A short-lived view may only show one bit of a fast-moving feed.
+fn redraw_when<T: 'static, U: 'static, V: PartialEq + 'static>(
+    cx: &mut gpui::Context<T>,
+    feed: &gpui::Entity<U>,
+    visible: impl Fn(&U) -> V + 'static,
+) {
+    let mut last = visible(feed.read(cx));
+    let subscription = cx.observe(feed, move |_, feed, cx| {
+        let next = visible(feed.read(cx));
+        if next != last {
+            last = next;
+            cx.notify();
+        }
+    });
+    cx.on_release(move |_, _| drop(subscription)).detach();
+}
+
 /// What a key, or somebody at the door, asks of a panel that opens and
 /// shuts. The launcher has one of its own: what it opens with is a query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

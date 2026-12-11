@@ -196,7 +196,7 @@ fn main() {
             ui::dashboard::keep_on_every_output(cx, &screens, &feeds);
             ui::osd::keep_on_every_output(cx, &screens, &feeds);
             ui::utilities::keep(cx, &screens, &feeds);
-            background::keep(cx, &feeds);
+            background::keep(cx, &screens, &feeds);
             idle::keep(cx, &feeds);
             battery::keep(cx, &feeds);
             setup::keep(cx);

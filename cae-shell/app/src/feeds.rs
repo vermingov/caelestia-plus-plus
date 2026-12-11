@@ -247,8 +247,10 @@ impl Feeds {
         if serving {
             std::thread::spawn(watch_for_a_release);
         }
-        let (tx, notifications) = unbounded();
-        server.on_change(move |feed| drop(tx.unbounded_send(feed.clone())));
+        // Each update contains the full history and popup state. A burst of
+        // progress updates needs only one pending snapshot on the UI thread.
+        let (publish, notifications) = latest();
+        server.on_change(move |feed| publish(feed.clone()));
         deliver(cx, &feeds.notifs, notifications);
 
         feeds

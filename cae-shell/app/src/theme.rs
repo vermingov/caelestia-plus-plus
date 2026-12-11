@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use cae_core::logo::Glass;
-use gpui::{Background, BoxShadow, FontFeatures, Hsla, Pixels, glass_background, hsla, linear_color_stop, linear_gradient, px, rgba};
+use gpui::{Background, BoxShadow, FontFeatures, Hsla, Pixels, hsla, linear_color_stop, linear_gradient, px, rgba};
 
 /// The pill's own height, and the gap above it. The bar's surface is exactly
 /// the two together: popouts are windows of their own, so nothing taller has
@@ -49,11 +49,11 @@ pub fn text() -> Hsla {
 }
 
 pub fn text_dim() -> Hsla {
-    white(0.83)
+    white(0.79)
 }
 
 pub fn text_faint() -> Hsla {
-    white(0.68)
+    white(0.62)
 }
 
 /// GPUI paints on the UI thread. Keep converted colours there and check
@@ -130,42 +130,42 @@ pub fn set_glass(value: Glass) -> bool {
     MATERIAL.replace(value) != value
 }
 
-/// Body opacity stays above the compositor's layer blur cutoff (0.18).
-/// The shader adds the curved rim and preserves the parent animation's fade.
-fn glass(top: u32, bottom: u32, reflection: f32) -> Background {
+/// Hyprland blurs the actual scene behind each surface. Only its outer
+/// layer gets a tint. Child rows and controls share the same background.
+fn frost(top: u32, bottom: u32) -> Background {
     let material = MATERIAL.get();
-    let tint = |colour: u32| {
-        let mut colour: Hsla = rgba(colour).into();
-        colour.a = match material {
-            Glass::Opaque => 1.,
-            Glass::Clear => (colour.a - 0.14).max(0.23),
-            Glass::Balanced => colour.a,
-            Glass::Dense => (colour.a + 0.26).min(0.92),
-        };
-        colour
+    linear_gradient(160., linear_color_stop(tint(top, material), 0.), linear_color_stop(tint(bottom, material), 1.))
+}
+
+fn tint(colour: u32, material: Glass) -> Hsla {
+    let mut colour: Hsla = rgba(colour).into();
+    colour.a = match material {
+        Glass::Clear => (colour.a - 0.14).max(0.),
+        Glass::Balanced => colour.a,
+        Glass::Dense => (colour.a + 0.14).min(1.),
+        Glass::Opaque => 1.,
     };
-    glass_background(tint(top), tint(bottom), reflection)
+    colour
 }
 
 pub fn face() -> Background {
-    glass(0x252d437e, 0x0b10248f, 0.98)
+    frost(0x1e2029b3, 0x14161ebf)
 }
 
 pub fn panel() -> Background {
-    glass(0x25314c70, 0x1013268b, 1.)
+    frost(0x20232bab, 0x14161eb8)
 }
 
-/// Raised lenses share the backdrop already blurred by the compositor.
 pub fn glass_tile() -> Background {
-    glass_background(rgba(0xe4f0ff28).into(), rgba(0xa6c8ff0b).into(), 0.54)
+    white(0.055).into()
 }
 
 pub fn glass_well() -> Background {
-    linear_gradient(180., linear_color_stop(black(0.24), 0.), linear_color_stop(black(0.10), 1.))
+    black(0.18).into()
 }
 
 pub fn glass_rim() -> Vec<BoxShadow> {
-    vec![BoxShadow::new(px(0.), px(0.5), white(0.13)).spread_radius(px(0.75)).inset()]
+    edge(0.06)
 }
 
 /// GPUI draws the Gaussian out to three blur radii beyond the spread.
@@ -175,7 +175,6 @@ fn panel_shadow() -> BoxShadow {
     BoxShadow::new(px(0.), px(16.), black(0.5)).blur_radius(px(10.)).spread_radius(px(-10.))
 }
 
-/// The material itself supplies the rim.
 pub fn panel_shadows() -> Vec<BoxShadow> {
     vec![panel_shadow()]
 }
@@ -196,7 +195,7 @@ pub fn thumb_shadow() -> Vec<BoxShadow> {
 }
 
 pub fn pane() -> Background {
-    glass(0x28354d62, 0x0d15247a, 1.)
+    frost(0x1e212ba4, 0x14161fb5)
 }
 
 /// The short blend at the top of a drawer, over the glass and under the
@@ -232,17 +231,19 @@ pub fn hanging_shadows() -> Vec<BoxShadow> {
     ]
 }
 
-/// A window's surface: the same glass again, and the densest of the three.
-/// A window is read for minutes rather than glanced at, over whatever happens
-/// to be behind it, and with no promise of a blur: the compositor turns that
-/// off on battery.
+/// A denser surface behind longer passages of text in Settings.
 pub fn window() -> Background {
-    glass(0x1d2c486d, 0x0a102582, 1.)
+    frost(0x1e202aba, 0x15171ec4)
 }
 
-/// The inset navigation shares the window tint, with a lighter leading edge.
+/// A little extra contrast behind settings labels over bright wallpaper
+/// and the desktop clock. The margins and sidebar keep the full backdrop.
+pub fn settings_group() -> Background {
+    rgba(0x2a2c3675).into()
+}
+
 pub fn sidebar() -> Background {
-    glass_background(rgba(0xdaedff30).into(), rgba(0x9db7ed14).into(), 0.81)
+    black(0.17).into()
 }
 
 /// The wide shadow has room to fade on a full-screen surface.
@@ -257,7 +258,7 @@ pub fn compact_pane_shadows() -> Vec<BoxShadow> {
 
 /// A selection moves inside the clipped list.
 pub fn highlight() -> Background {
-    glass_background(accent_tint(0.37), white(0.13), 0.86)
+    accent_tint(0.16).into()
 }
 
 /// Keep the selection inside the thumbnail even at the ends of the strip.
@@ -298,6 +299,17 @@ mod tests {
             assert!(pane().opacity(0.).is_transparent());
         }
         set_glass(previous);
+    }
+
+    #[test]
+    fn frost_preserves_hue_and_orders_tints_by_opacity() {
+        let [clear, balanced, dense, opaque] = [Glass::Clear, Glass::Balanced, Glass::Dense, Glass::Opaque]
+            .map(|material| tint(0x1e202aba, material));
+        assert!(0. < clear.a && clear.a < balanced.a && balanced.a < dense.a && dense.a < 1.);
+        assert!(opaque.is_opaque());
+        for colour in [clear, balanced, dense] {
+            assert_eq!(Hsla { a: 1., ..colour }, opaque);
+        }
     }
 
     #[test]

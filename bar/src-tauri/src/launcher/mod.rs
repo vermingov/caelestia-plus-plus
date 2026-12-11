@@ -26,12 +26,65 @@ pub mod variants;
 pub mod wallpapers;
 mod watch;
 
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
 #[cfg(feature = "tauri-ui")]
 use std::sync::Mutex;
 
 use serde::Serialize;
 #[cfg(feature = "tauri-ui")]
 use tauri::{AppHandle, Emitter, Manager, State};
+
+/// The files which determined a native launcher's last successful index.
+/// Application edits have their own inotify watcher. Directory stamps also
+/// cover paths that did not exist when the watcher started.
+pub struct Sources {
+    checked: Instant,
+    settings: Vec<Option<SystemTime>>,
+    files: Vec<(PathBuf, Option<SystemTime>)>,
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+impl Sources {
+    fn remember(&mut self, path: &Path) {
+        self.files.push((path.to_owned(), modified(path)));
+    }
+
+    /// The CLI also owns packaged schemes outside the user state directory.
+    /// Recheck those periodically on close, without a timer while idle.
+    pub fn changed(&self) -> bool {
+        self.checked.elapsed() >= Duration::from_secs(60)
+            || self.settings != crate::logo::stamp()
+            || self.files.iter().any(|(path, was)| modified(path) != *was)
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn existing_and_missing_wallpaper_directories_are_tracked() {
+        let mut sources = Sources { checked: Instant::now(), settings: crate::logo::stamp(), files: Vec::new() };
+        let dir = std::env::temp_dir().join(format!("cae-index-{}", std::process::id()));
+        assert!(wallpapers::scan(&dir, &mut |path| sources.remember(path)).is_empty());
+        assert!(!sources.changed());
+        let child = dir.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        assert!(sources.changed());
+        sources.files.clear();
+        wallpapers::scan(&dir, &mut |path| sources.remember(path));
+        assert_eq!(sources.files.len(), 2);
+        assert!(!sources.changed());
+        std::fs::remove_dir(&child).unwrap();
+        assert!(sources.changed());
+        std::fs::remove_dir(dir).unwrap();
+    }
+}
 
 pub struct Launcher {
     apps: Vec<apps::App>,
@@ -51,19 +104,36 @@ impl Launcher {
     /// counts, the schemes, the wallpapers. Hundreds of milliseconds of disk
     /// and of other programs' output, so never on a thread that draws.
     pub fn new() -> Launcher {
+        Self::tracked().0
+    }
+
+    pub fn tracked() -> (Launcher, Sources) {
+        let mut sources = Sources { checked: Instant::now(), settings: crate::logo::stamp(), files: Vec::new() };
+        for dir in apps::application_dirs() {
+            sources.remember(&dir);
+        }
+        let config_path = config::path();
+        if let Some(dir) = config_path.parent().and_then(Path::parent) {
+            sources.remember(&dir.join("dconf/user"));
+        }
         let config = config::Config::load();
+        let current_wallpaper = wallpapers::current().unwrap_or_default();
+        if !current_wallpaper.is_empty() {
+            sources.remember(Path::new(&current_wallpaper));
+        }
         let (current_scheme, current_variant) = schemes::current();
-        Launcher {
+        let index = Launcher {
             apps: apps::load(),
             usage: usage::Usage::load(),
             icons: icons::Icons::new(),
             schemes: schemes::load(),
-            wallpapers: wallpapers::load(&config.wallpaper_dir),
-            current_wallpaper: wallpapers::current().unwrap_or_default(),
+            wallpapers: wallpapers::scan(&config.wallpaper_dir, &mut |dir| sources.remember(dir)),
+            current_wallpaper,
             current_scheme,
             current_variant,
             config,
-        }
+        };
+        (index, sources)
     }
 }
 

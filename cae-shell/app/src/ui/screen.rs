@@ -84,7 +84,7 @@ pub fn keep(cx: &mut App, feeds: &Feeds) -> Entity<Screens> {
     let hypr = feeds.hypr.clone();
     let watched = screens.clone();
     cx.observe(&hypr, move |hypr, cx| {
-        let named = hypr.read(cx).value.outputs.clone();
+        let named = &hypr.read(cx).value.outputs;
         let screens = watched.read(cx);
         let settled = screens.list.iter().map(|(name, _)| name).eq(named.iter());
         if !settled && !screens.looking {
@@ -104,8 +104,9 @@ fn catch_up(screens: Entity<Screens>, hypr: Entity<crate::feeds::Feed<cae_core::
         let mut looks = 0;
         loop {
             let complete = cx.update(|cx| {
-                let named = hypr.read(cx).value.outputs.clone();
-                let list = look(cx, &named);
+                let named = &hypr.read(cx).value.outputs;
+                let list = look(cx, named);
+                let unnamed = named.is_empty();
                 let complete = !list.is_empty() && (named.is_empty() || list.len() == named.len());
                 screens.update(cx, |screens, cx| {
                     if screens.list != list {
@@ -113,7 +114,7 @@ fn catch_up(screens: Entity<Screens>, hypr: Entity<crate::feeds::Feed<cae_core::
                         cx.notify();
                     }
                 });
-                (complete, named.is_empty())
+                (complete, unnamed)
             });
             looks += 1;
             let wait = match complete {

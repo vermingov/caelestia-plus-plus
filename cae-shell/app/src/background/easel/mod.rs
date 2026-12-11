@@ -5,8 +5,7 @@
 //! screen is one it would keep a second copy of in memory for as long as it
 //! was shown. So the background has a Wayland connection and a surface of
 //! its own, under everything, and is drawn there on Vulkan directly. On a
-//! thread of its own. Only a small thumbnail of the picture travels back to
-//! the interface for the glass.
+//! thread of its own. The compositor blurs the desktop behind the shell.
 //!
 //! It costs what it is seen to cost. A frame of the helix is drawn only
 //! when the compositor has shown the last one and asked for another — which
@@ -28,7 +27,6 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use futures::channel::mpsc::Sender;
 use wayland_client::protocol::wl_compositor;
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1;
@@ -85,30 +83,10 @@ pub struct Wishes {
     pub seen: Vec<String>,
 }
 
-pub(super) type Thumbnail = (f32, Vec<u8>);
-
-pub(super) enum Backdrop {
-    Picture(Thumbnail),
-    Clear,
-}
-
 struct Told {
     /// Shared rather than copied: the thread reads them for every frame.
     wishes: Arc<Wishes>,
-    generation: u64,
-    backdrop: Option<Backdrop>,
-    changed: Sender<()>,
     stop: bool,
-}
-
-impl Told {
-    fn publish(&mut self, backdrop: Backdrop) {
-        if !self.stop {
-            // Only the latest result needs to survive until the UI wakes.
-            self.backdrop = Some(backdrop);
-            let _ = self.changed.try_send(());
-        }
-    }
 }
 
 /// The background, for as long as this is kept.
@@ -118,27 +96,17 @@ pub struct Easel {
 }
 
 impl Easel {
-    pub fn start(wishes: Wishes, changed: Sender<()>) -> std::io::Result<Easel> {
+    pub fn start(wishes: Wishes) -> std::io::Result<Easel> {
         let (wake, woken) = UnixStream::pair()?;
         woken.set_nonblocking(true)?;
-        let told = Arc::new(Mutex::new(Told { wishes: Arc::new(wishes), generation: 0, backdrop: None, changed, stop: false }));
+        let told = Arc::new(Mutex::new(Told { wishes: Arc::new(wishes), stop: false }));
         let heard = told.clone();
         std::thread::Builder::new().name("background".to_string()).spawn(move || keep_running(&heard, woken))?;
         Ok(Easel { told, wake })
     }
 
     pub fn wish(&self, wishes: Wishes) {
-        self.tell(|told| {
-            if wishes.showing != told.wishes.showing {
-                told.generation = told.generation.wrapping_add(1);
-                told.backdrop = None;
-            }
-            told.wishes = Arc::new(wishes);
-        });
-    }
-
-    pub(super) fn take_backdrop(&self) -> Option<Backdrop> {
-        self.told.lock().unwrap_or_else(PoisonError::into_inner).backdrop.take()
+        self.tell(|told| told.wishes = Arc::new(wishes));
     }
 
     fn tell(&self, change: impl FnOnce(&mut Told)) {
@@ -202,12 +170,6 @@ fn cut(picture: &image::DynamicImage, (width, height): (u32, u32)) -> image::Rgb
     picture.resize_to_fill(width, height, image::imageops::FilterType::CatmullRom).into_rgba8()
 }
 
-fn thumbnail(picture: &image::DynamicImage) -> Thumbnail {
-    let aspect = picture.width() as f32 / picture.height().max(1) as f32;
-    let rgba = picture.thumbnail_exact(gpui::GLASS_WIDTH, gpui::GLASS_HEIGHT).into_rgba8();
-    (aspect, rgba.into_raw())
-}
-
 /// What the thread keeps between one frame and the next.
 struct Work {
     display: NonNull<c_void>,
@@ -216,8 +178,6 @@ struct Work {
     helix: Helix,
     /// What was shown last time round, to know what is new this time.
     shown: Option<Showing>,
-    backdrop: Option<Backdrop>,
-    needs_thumbnail: bool,
     turning: Turning,
     /// When one picture began taking over from another, until it has.
     changing_since: Option<Instant>,
@@ -387,14 +347,9 @@ impl Work {
             Ok(picture) => picture,
             Err(error) => {
                 eprintln!("cae: the background: {}: {error}", path.display());
-                self.backdrop = Some(Backdrop::Clear);
-                self.needs_thumbnail = true;
                 return false;
             }
         };
-        if std::mem::take(&mut self.needs_thumbnail) {
-            self.backdrop = Some(Backdrop::Picture(thumbnail(&picture)));
-        }
         for canvas in without {
             let pixels = cut(&picture, canvas.size());
             self.painter.hang(canvas, &pixels);
@@ -467,7 +422,6 @@ fn keep_running(told: &Mutex<Told>, mut woken: UnixStream) {
     loop {
         let started = Instant::now();
         let Err(error) = run(told, &mut woken) else { return };
-        told.lock().unwrap_or_else(PoisonError::into_inner).publish(Backdrop::Clear);
         eprintln!("cae: the background has stopped: {error}");
         if started.elapsed() >= LASTED {
             (again, quick_falls) = (AGAIN_FIRST, 0);
@@ -507,42 +461,24 @@ fn run(told: &Mutex<Told>, woken: &mut UnixStream) -> Result<(), String> {
         painter: Painter::new(desk.gpu)?,
         helix: Helix::default(),
         shown: None,
-        backdrop: None,
-        needs_thumbnail: true,
         turning: Turning::default(),
         changing_since: None,
         again: None,
     };
 
-    let mut generation = 0;
     loop {
         events.dispatch_pending(&mut desk).map_err(|error| error.to_string())?;
         if work.painter.refused() {
             return Err("the graphics card refused it".to_string());
         }
-        let (wishes, requested) = {
+        let wishes = {
             let told = told.lock().unwrap_or_else(PoisonError::into_inner);
             if told.stop {
                 return Ok(());
             }
-            (told.wishes.clone(), told.generation)
+            told.wishes.clone()
         };
-        if generation != requested {
-            // Even A → B → A may have discarded A's previous thumbnail
-            // while this thread was still working on the first request.
-            generation = requested;
-            work.needs_thumbnail = true;
-            for canvas in desk.sheets().filter_map(|sheet| sheet.canvas.as_mut()) {
-                canvas.hung_from = None;
-            }
-        }
         work.show(&mut desk, &wishes)?;
-        if let Some(backdrop) = work.backdrop.take() {
-            let mut told = told.lock().unwrap_or_else(PoisonError::into_inner);
-            if told.generation == generation {
-                told.publish(backdrop);
-            }
-        }
         desk::wait(&connection, &events, Some(woken), work.again)?;
     }
 }
@@ -577,14 +513,6 @@ mod tests {
         assert_eq!(next_frame(false, false, true), Frame::Still);
         assert_eq!(next_frame(true, true, true), Frame::Still);
         assert_eq!(next_frame(true, false, true), Frame::Animate);
-    }
-
-    #[test]
-    fn the_glass_uses_the_uncropped_picture_and_its_original_aspect() {
-        let (aspect, bytes) = thumbnail(&image::DynamicImage::new_rgb8(8, 16));
-        assert_eq!(aspect, 0.5);
-        assert_eq!(bytes.len(), (gpui::GLASS_WIDTH * gpui::GLASS_HEIGHT * 4) as usize);
-        assert_eq!(&bytes[..4], &[0, 0, 0, 255]);
     }
 
     #[test]

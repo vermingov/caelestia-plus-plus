@@ -425,7 +425,7 @@ fn parse_active(reply: &str) -> Active {
         .unwrap_or_default()
 }
 
-/// `last`, with what a window's new title can have changed read again: the
+/// Refresh just what a window's new title can have changed: the
 /// title in front, and the keyboard's locks, which Hyprland announces with
 /// no event of their own and were only ever seen in passing.
 ///
@@ -433,8 +433,15 @@ fn parse_active(reply: &str) -> Active {
 /// window there is. A terminal that animates its title, as a running agent
 /// or a progress bar does, retitles its window several times a second, all
 /// day.
-fn read_retitled(last: &State) -> State {
-    State { active: parse_active(&request("j/activewindow").unwrap_or_default()), keyboard: read_keyboard(), ..last.clone() }
+fn refresh_title(last: &mut State) -> bool {
+    let active = parse_active(&request("j/activewindow").unwrap_or_default());
+    let keyboard = read_keyboard();
+    if active == last.active && keyboard == last.keyboard {
+        return false;
+    }
+    last.active = active;
+    last.keyboard = keyboard;
+    true
 }
 
 /// The outputs with nothing lying on their desktop: no window on the
@@ -606,7 +613,6 @@ pub fn watch(mut on_change: impl FnMut(State)) {
     ];
 
     // Replaced by a real reading as soon as the socket is up.
-    let mut last;
     loop {
         let Some(path) = socket_dir().map(|d| d.join(".socket2.sock")) else {
             eprintln!("caelestia-bar: not running under Hyprland");
@@ -621,23 +627,29 @@ pub fn watch(mut on_change: impl FnMut(State)) {
 
         // The first read is unconditional: whatever happened while the socket
         // was down is already in the past.
-        let fresh = read_state();
-        last = fresh.clone();
-        on_change(fresh);
+        let mut last = read_state();
+        on_change(last.clone());
 
         let mut events = BufReader::new(stream);
         while let Some(burst) = next_burst(&mut events, INTERESTING) {
-            let fresh = match burst {
+            match burst {
                 Burst::Nothing => continue,
-                Burst::Retitled => read_retitled(&last),
-                Burst::Moved => read_state(),
-            };
-            // Only a change that the bar would actually draw differently is
-            // worth waking it for.
-            if fresh != last {
-                last = fresh.clone();
-                on_change(fresh);
+                Burst::Retitled => {
+                    // A background window can change its title repeatedly
+                    // without changing a pixel of the bar.
+                    if !refresh_title(&mut last) {
+                        continue;
+                    }
+                }
+                Burst::Moved => {
+                    let fresh = read_state();
+                    if fresh == last {
+                        continue;
+                    }
+                    last = fresh;
+                }
             }
+            on_change(last.clone());
         }
     }
 }
