@@ -5,9 +5,8 @@
 //! thing furthest back that is still read, and it answers for the same piece
 //! Quickshell hands over.
 //!
-//! The surface is the clock's own rectangle and no larger. The QML one was
-//! the whole screen with the clock drawn somewhere in it, which is a whole
-//! screen of pointer events caught by something nobody can press.
+//! The surface holds just the clock and its optional shadow. The shadow's
+//! padding is outside the input region.
 
 use cae_core::config;
 use gpui::{
@@ -98,9 +97,10 @@ impl Spot {
 
     /// Top, right, bottom, left, as the protocol takes them. Only the edges
     /// it is held to matter, and the top one also clears the bar.
-    fn margins(self) -> (Pixels, Pixels, Pixels, Pixels) {
-        let top = if self.0 == Down::Top { px(MARGIN) + under_the_bar() } else { px(MARGIN) };
-        (top, px(MARGIN), px(MARGIN), px(MARGIN))
+    fn margins(self, padding: Pixels) -> (Pixels, Pixels, Pixels, Pixels) {
+        let gap = px(MARGIN) - padding;
+        let top = if self.0 == Down::Top { gap + under_the_bar() } else { gap };
+        (top, gap, gap, gap)
     }
 }
 
@@ -150,6 +150,11 @@ impl Settings {
         let width = if self.twelve_hour { WIDTH + HALF_DAY } else { WIDTH };
         Size::new(px(width * self.scale), px(HEIGHT * self.scale))
     }
+
+    /// Borrow the screen margin for the shadow without moving the plate.
+    fn padding(&self) -> Pixels {
+        if self.plate.is_some() && self.shadow { px(MARGIN) } else { px(0.) }
+    }
 }
 
 /// The face, and the windows it is drawn in — one per output.
@@ -196,7 +201,13 @@ impl Clocks {
         }
         for display in &displays {
             let settings = self.settings.clone();
-            let opened = cx.open_window(surface(*display, &settings), |_, cx| cx.new(|_| Face { settings }));
+            let opened = cx.open_window(surface(*display, &settings), |window, cx| {
+                let pad = settings.padding();
+                if pad > px(0.) {
+                    window.set_input_region(Some(&[Bounds::new(point(pad, pad), settings.size())]));
+                }
+                cx.new(|_| Face { settings })
+            });
             match opened {
                 Ok(window) => self.open.push(window),
                 Err(error) => eprintln!("cae: cannot draw the desktop clock: {error}"),
@@ -212,12 +223,14 @@ impl Clocks {
 }
 
 fn surface(display: DisplayId, settings: &Settings) -> WindowOptions {
+    let pad = settings.padding();
+    let size = settings.size() + Size::new(pad * 2., pad * 2.);
     WindowOptions {
         titlebar: None,
         focus: false,
         show: true,
         display_id: Some(display),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), settings.size()))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size))),
         app_id: Some(NAMESPACE.to_string()),
         window_background: WindowBackgroundAppearance::Transparent,
         kind: WindowKind::LayerShell(LayerShellOptions {
@@ -225,7 +238,7 @@ fn surface(display: DisplayId, settings: &Settings) -> WindowOptions {
             // Over the wallpaper, under everything anybody works in.
             layer: Layer::Bottom,
             anchor: settings.at.anchor(),
-            margin: Some(settings.at.margins()),
+            margin: Some(settings.at.margins(pad)),
             // It reserves nothing: windows tile over it, as over a wallpaper.
             exclusive_zone: Some(px(-1.)),
             keyboard_interactivity: KeyboardInteractivity::None,
@@ -256,11 +269,11 @@ impl Render for Face {
         if let Some(solidity) = self.settings.plate {
             plate = plate.bg(theme::black(solidity));
             if self.settings.shadow {
-                plate = plate.shadow(theme::pane_shadows());
+                plate = plate.shadow(theme::compact_pane_shadows());
             }
         }
 
-        rsx! {
+        let face = rsx! {
             <div base={plate}>
                 <div class="flex items-baseline" text_size={big(96.)} line_height={big(104.)} font_weight={FontWeight::SEMIBOLD} font_features={theme::tabular()}>
                     {hour}
@@ -281,7 +294,8 @@ impl Render for Face {
                     <div text_size={big(15.)} text_color={theme::text_faint()}>{weekday}</div>
                 </div>
             </div>
-        }
+        };
+        rsx! { <div class="size-full" p={self.settings.padding()}>{face}</div> }
     }
 }
 
@@ -319,9 +333,25 @@ mod tests {
 
     #[test]
     fn only_the_top_of_the_screen_has_a_bar_to_clear() {
-        let (top, ..) = Spot::named("top-left").margins();
+        let (top, ..) = Spot::named("top-left").margins(px(0.));
         assert!(top > px(MARGIN));
-        assert_eq!(Spot::named("bottom-left").margins().0, px(MARGIN));
+        assert_eq!(Spot::named("bottom-left").margins(px(0.)).0, px(MARGIN));
+    }
+
+    #[test]
+    fn room_for_the_shadow_preserves_the_clock_position() {
+        let mut settings = Settings::said_by(&json!(null));
+        let pad = settings.padding();
+        assert_eq!(pad, px(MARGIN));
+        for spot in [Spot::named("top-left"), Spot::named("bottom-right")] {
+            let (top, right, bottom, left) = spot.margins(pad);
+            assert_eq!((top + pad, right + pad, bottom + pad, left + pad), spot.margins(px(0.)));
+        }
+        settings.shadow = false;
+        assert_eq!(settings.padding(), px(0.));
+        settings.shadow = true;
+        settings.plate = None;
+        assert_eq!(settings.padding(), px(0.));
     }
 
     #[test]

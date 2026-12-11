@@ -545,7 +545,7 @@ impl Render for Pane {
                         ml={px(TRAVEL * (1. - shown))}
                         rounded={px(15.)}
                         bg={theme::pane()}
-                        shadow={theme::pane_shadows()}
+                        shadow={theme::compact_pane_shadows()}
                         text_color={theme::text()}
                     >
                         {...bars}

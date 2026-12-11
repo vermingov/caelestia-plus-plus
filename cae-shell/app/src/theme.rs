@@ -137,12 +137,9 @@ pub fn face() -> Background {
     linear_gradient(180., linear_color_stop(rgba(0x1a1a1ed9), 0.), linear_color_stop(rgba(0x0d0d0fe0), 1.))
 }
 
-/// The pill's shadow and the hairline inside its edge.
+/// The bar ends at the pill's bottom edge. Only an inset fits there.
 pub fn face_shadows() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow::new(px(0.), px(6.), hsla(0., 0., 0., 0.45)).blur_radius(px(18.)).spread_radius(px(-8.)),
-        BoxShadow::new(px(0.), px(0.), white(0.07)).spread_radius(px(1.)).inset(),
-    ]
+    edge(0.07)
 }
 
 /// A trough that groups related readouts.
@@ -155,12 +152,17 @@ pub fn panel() -> Background {
     linear_gradient(160., linear_color_stop(rgba(0x1a1a1ed9), 0.), linear_color_stop(rgba(0x0d0d0fe0), 0.6))
 }
 
-/// A panel's shadow, the hairline inside its edge, and the brighter one
-/// along the top where the light catches it. Half-opaque at most, for the
-/// reason `pane_shadows` gives.
+/// GPUI draws the Gaussian out to three blur radii beyond the spread.
+/// Even the notification column has room for these 20px beside the panel
+/// and 4px above it. A wider shadow ends at a visible rectangular cut.
+fn panel_shadow() -> BoxShadow {
+    BoxShadow::new(px(0.), px(16.), black(0.5)).blur_radius(px(10.)).spread_radius(px(-10.))
+}
+
+/// A panel's shadow and the hairlines along the inside and top edges.
 pub fn panel_shadows() -> Vec<BoxShadow> {
     vec![
-        BoxShadow::new(px(0.), px(16.), hsla(0., 0., 0., 0.5)).blur_radius(px(36.)).spread_radius(px(-10.)),
+        panel_shadow(),
         BoxShadow::new(px(0.), px(0.), white(0.055)).spread_radius(px(1.)).inset(),
         BoxShadow::new(px(0.), px(1.), white(0.07)).inset(),
     ]
@@ -209,18 +211,14 @@ pub const JOIN: Pixels = px(64.);
 /// A drawer's shadow, and not one pixel of it above the drawer's own top edge.
 ///
 /// This surface is an overlay and the bar is not, so it is drawn over the
-/// bar: a shadow that reaches upward is painted onto the thing the drawer is
-/// supposed to be part of. A pane's reaches eighteen pixels up, which put a
-/// black band along the bottom of the bar wherever the drawer was open — the
-/// join it was meant to hide being the one thing it drew attention to.
+/// bar. A shadow reaching upward would paint a dark band across the join.
 ///
-/// Each is offset further than it spreads, so every one of them falls away
-/// below. No inset hairline either: that is a window's outline, and it was
-/// being drawn along the one edge that is supposed to be no edge at all.
+/// Each is offset by its full reach so it falls entirely below the join.
+/// The dashboard has 48px of room below it.
 pub fn hanging_shadows() -> Vec<BoxShadow> {
     vec![
-        BoxShadow::new(px(0.), px(26.), hsla(0., 0., 0., 0.5)).blur_radius(px(36.)).spread_radius(px(-14.)),
-        BoxShadow::new(px(0.), px(6.), hsla(0., 0., 0., 0.42)).blur_radius(px(12.)).spread_radius(px(-6.)),
+        BoxShadow::new(px(0.), px(22.), black(0.5)).blur_radius(px(12.)).spread_radius(px(-14.)),
+        BoxShadow::new(px(0.), px(6.), black(0.42)).blur_radius(px(4.)).spread_radius(px(-6.)),
     ]
 }
 
@@ -232,15 +230,28 @@ pub fn window() -> Background {
     linear_gradient(160., linear_color_stop(rgba(0x1a1a1eeb), 0.), linear_color_stop(rgba(0x0d0d0ff0), 0.5))
 }
 
-/// Depth under the pane, and the faintest lift along its top edge so that
-/// the surface does not begin abruptly.
-pub fn pane_shadows() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow::new(px(0.), px(20.), hsla(0., 0., 0., 0.5)).blur_radius(px(48.)).spread_radius(px(-10.)),
-        BoxShadow::new(px(0.), px(4.), hsla(0., 0., 0., 0.42)).blur_radius(px(14.)).spread_radius(px(-4.)),
+fn pane_rim() -> [BoxShadow; 2] {
+    [
         BoxShadow::new(px(0.), px(0.), white(0.05)).spread_radius(px(1.)).inset(),
         BoxShadow::new(px(0.), px(1.), white(0.055)).inset(),
     ]
+}
+
+/// The wide shadow has room to fade on a full-screen surface.
+pub fn pane_shadows() -> Vec<BoxShadow> {
+    let [edge, light] = pane_rim();
+    vec![
+        BoxShadow::new(px(0.), px(20.), black(0.5)).blur_radius(px(48.)).spread_radius(px(-10.)),
+        BoxShadow::new(px(0.), px(4.), black(0.42)).blur_radius(px(14.)).spread_radius(px(-4.)),
+        edge,
+        light,
+    ]
+}
+
+/// The OSD, utilities and clock have their own close-fitting surfaces.
+pub fn compact_pane_shadows() -> Vec<BoxShadow> {
+    let [edge, light] = pane_rim();
+    vec![BoxShadow::new(px(0.), px(5.), black(0.5)).blur_radius(px(9.)).spread_radius(px(-4.)), edge, light]
 }
 
 /// One half of the streak of light along the pane's top edge: up to its
@@ -282,7 +293,7 @@ pub fn ring(colour: Hsla, width: Pixels) -> Vec<BoxShadow> {
 /// in the alert colour, which is the one case a notification is given any.
 pub fn critical_shadows() -> Vec<BoxShadow> {
     vec![
-        BoxShadow::new(px(0.), px(16.), hsla(0., 0., 0., 0.5)).blur_radius(px(36.)).spread_radius(px(-10.)),
+        panel_shadow(),
         BoxShadow::new(px(0.), px(0.), rgba(0xff544952).into()).spread_radius(px(1.)).inset(),
         BoxShadow::new(px(0.), px(1.), rgba(0xff8a802e).into()).inset(),
     ]
@@ -291,6 +302,24 @@ pub fn critical_shadows() -> Vec<BoxShadow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadows_fade_before_their_surface_ends() {
+        fn fits(shadows: Vec<BoxShadow>, side: f32, top: f32, bottom: f32) {
+            for shadow in shadows.iter().filter(|s| !s.inset) {
+                let reach = 3. * f32::from(shadow.blur_radius) + f32::from(shadow.spread_radius);
+                assert!(reach + f32::from(shadow.offset.x).abs() <= side);
+                assert!(reach - f32::from(shadow.offset.y) <= top);
+                assert!(reach + f32::from(shadow.offset.y) <= bottom);
+            }
+        }
+
+        assert!(face_shadows().iter().all(|s| s.inset));
+        fits(compact_pane_shadows(), 28., 28., 28.); // clock, OSD (44), utilities (48)
+        fits(hanging_shadows(), 48., 0., 48.); // dashboard
+        fits(panel_shadows(), 28., 6., 52.); // tightest of notification column and popouts
+        fits(critical_shadows(), 28., 6., 52.);
+    }
 
     #[test]
     fn the_accent_is_the_scheme_s_and_not_the_one_it_was_written_with() {

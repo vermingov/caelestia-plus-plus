@@ -140,7 +140,7 @@ impl Render for Pane {
                         mb={FLOAT}
                         rounded={px(20.)}
                         bg={theme::pane()}
-                        shadow={theme::pane_shadows()}
+                        shadow={theme::compact_pane_shadows()}
                         text_color={theme::text()}
                     >
                         {self.keep_awake.clone()}
