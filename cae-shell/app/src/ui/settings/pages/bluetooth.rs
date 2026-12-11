@@ -60,7 +60,7 @@ pub struct Bluetooth {
 
 impl Bluetooth {
     pub fn new(reach: &Reach, cx: &mut Context<Self>) -> Bluetooth {
-        cx.observe(&reach.feeds.services, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &reach.feeds.services);
         let mut page = Bluetooth { reach: reach.clone(), paired: Vec::new(), adapter: Adapter::default(), busy: Vec::new() };
         page.look(Duration::ZERO, cx);
         page

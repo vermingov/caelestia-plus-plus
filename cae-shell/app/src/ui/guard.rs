@@ -173,7 +173,7 @@ pub struct Prompt {
 
 impl Prompt {
     fn new(asking: Waiting, feeds: &Feeds, prompts: gpui::WeakEntity<Prompts>, window: &mut Window, cx: &mut Context<Self>) -> Prompt {
-        cx.observe(&feeds.guards, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &feeds.guards);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Prompt { asking, feeds: feeds.clone(), prompts, focus }

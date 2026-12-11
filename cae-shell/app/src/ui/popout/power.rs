@@ -21,8 +21,8 @@ pub struct Power {
 
 impl Power {
     pub fn new(feeds: &Feeds, cx: &mut Context<Self>) -> Power {
-        cx.observe(&feeds.system, |_, _, cx| cx.notify()).detach();
-        cx.observe(&feeds.services, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &feeds.system);
+        crate::ui::redraw_on(cx, &feeds.services);
         Power { feeds: feeds.clone(), focused: String::new() }
     }
 

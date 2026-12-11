@@ -1,4 +1,4 @@
-//! Pictures read from files, kept decoded for as long as a view shows them.
+//! Pictures kept decoded for as long as a view shows them.
 //!
 //! GPUI's `RetainAllImageCache` keeps everything it has drawn until the cache
 //! itself goes, which for a view that lives as long as the shell is never:
@@ -6,17 +6,18 @@
 //! picture go as soon as the view no longer has it to show.
 
 use std::collections::HashSet;
+use std::hash::Hash;
 use std::path::PathBuf;
 
 use gpui::{App, Entity, Resource, RetainAllImageCache, Window};
 
-pub struct Pictures {
+pub struct Pictures<T = PathBuf> {
     cache: Entity<RetainAllImageCache>,
-    held: HashSet<PathBuf>,
+    held: HashSet<T>,
 }
 
-impl Pictures {
-    pub fn new(cx: &mut App) -> Pictures {
+impl<T: Eq + Hash + Clone + Into<Resource>> Pictures<T> {
+    pub fn new(cx: &mut App) -> Self {
         Pictures { cache: RetainAllImageCache::new(cx), held: HashSet::new() }
     }
 
@@ -27,13 +28,13 @@ impl Pictures {
 
     /// Lets go of every picture that is not among `shown`. Called while
     /// drawing, before the pictures that stay are asked for.
-    pub fn keep_only(&mut self, shown: impl IntoIterator<Item = PathBuf>, window: &mut Window, cx: &mut App) {
-        let shown: HashSet<PathBuf> = shown.into_iter().collect();
-        let gone: Vec<PathBuf> = self.held.difference(&shown).cloned().collect();
-        if !gone.is_empty() {
+    pub fn keep_only(&mut self, shown: impl IntoIterator<Item = T>, window: &mut Window, cx: &mut App) {
+        let shown: HashSet<T> = shown.into_iter().collect();
+        let mut gone = self.held.difference(&shown).peekable();
+        if gone.peek().is_some() {
             self.cache.update(cx, |cache, cx| {
-                for path in gone {
-                    cache.remove(&Resource::Path(path.into()), window, cx);
+                for resource in gone {
+                    cache.remove(&resource.clone().into(), window, cx);
                 }
             });
         }

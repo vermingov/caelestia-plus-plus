@@ -44,8 +44,8 @@ fn said(uptime: Duration) -> String {
 
 impl Home {
     pub fn new(reach: &Reach, cx: &mut Context<Self>) -> Home {
-        cx.observe(&reach.feeds.system, |_, _, cx| cx.notify()).detach();
-        cx.observe(&reach.feeds.media, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &reach.feeds.system);
+        crate::ui::redraw_on(cx, &reach.feeds.media);
         cx.observe(&reach.forecast, |_, _, cx| cx.notify()).detach();
         reach.forecast.update(cx, |forecast, cx| forecast.refresh(cx));
 

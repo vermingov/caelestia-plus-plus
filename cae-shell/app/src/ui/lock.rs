@@ -17,7 +17,7 @@ use std::time::Duration;
 use cae_core::unlocking;
 use gpui::{
     App, AppContext, Bounds, Context, DisplayId, Entity, FocusHandle, Focusable, Global, IntoElement, KeyBinding,
-    ObjectFit, Render, Size, Styled, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
+    ObjectFit, Render, RetainAllImageCache, Size, Styled, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
     WindowOptions, actions, div, img, point, prelude::*, px, session_lock::SessionLockOptions,
 };
 
@@ -81,7 +81,11 @@ fn lock_ours(feeds: &Feeds, cx: &mut App) {
     }
     // Which screen the person is at, so the box is where they are looking.
     let asking_on = screen::focused_display(cx);
-    let wallpaper = cae_core::launcher::wallpapers::current().map(PathBuf::from).filter(|picture| picture.is_file());
+    // Share one decoded wallpaper between all displays and release it on unlock.
+    let wallpaper = cae_core::launcher::wallpapers::current()
+        .map(PathBuf::from)
+        .filter(|picture| picture.is_file())
+        .map(|picture| (picture, RetainAllImageCache::new(cx)));
 
     let mut up = HashMap::new();
     for (name, display) in screen::outputs(cx) {
@@ -119,7 +123,7 @@ pub fn unlock(cx: &mut App) {
 pub struct Face {
     /// Whether this is the screen with the password box on it.
     asking: bool,
-    wallpaper: Option<PathBuf>,
+    wallpaper: Option<(PathBuf, Entity<RetainAllImageCache>)>,
     feeds: Feeds,
     password: Entity<Field>,
     /// Set while PAM is thinking, which is a second or two for a wrong one.
@@ -130,12 +134,18 @@ pub struct Face {
 }
 
 impl Face {
-    fn new(asking: bool, wallpaper: Option<PathBuf>, feeds: &Feeds, window: &mut Window, cx: &mut Context<Self>) -> Face {
+    fn new(
+        asking: bool,
+        wallpaper: Option<(PathBuf, Entity<RetainAllImageCache>)>,
+        feeds: &Feeds,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Face {
         let password = cx.new(|cx| Field::new("Password", cx).secret());
         if asking {
             window.focus(&password.focus_handle(cx), cx);
         }
-        cx.observe(&feeds.media, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &feeds.media);
 
         // The minute turns while it is up.
         let ticking = cx.spawn(async move |face, cx| {
@@ -227,8 +237,8 @@ impl Render for Face {
                 text_color={theme::text()}
                 on_action={cx.listener(|face: &mut Face, _: &Unlock, _, cx| face.try_it(cx))}
             >
-                {...self.wallpaper.clone().map(|picture| rsx! {
-                    <img class="absolute size-full" src={picture} object_fit={ObjectFit::Cover} />
+                {...self.wallpaper.as_ref().map(|(picture, cache)| rsx! {
+                    <img class="absolute size-full" src={picture.clone()} image_cache={cache} object_fit={ObjectFit::Cover} />
                 })}
                 // Over the picture, so the time can be read whatever it is
                 // of, and so that a photograph is not the brightest thing in

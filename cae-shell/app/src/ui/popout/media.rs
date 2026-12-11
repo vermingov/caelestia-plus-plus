@@ -15,7 +15,7 @@ pub struct Media {
 
 impl Media {
     pub fn new(feeds: &Feeds, cx: &mut Context<Self>) -> Media {
-        cx.observe(&feeds.media, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &feeds.media);
         Media { feeds: feeds.clone() }
     }
 }

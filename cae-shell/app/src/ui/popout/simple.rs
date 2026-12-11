@@ -29,9 +29,9 @@ impl Simple {
     pub fn new(says: Says, feeds: &Feeds, cx: &mut Context<Self>) -> Simple {
         // Open for seconds, and saying what the bar is saying in more words,
         // so it keeps up with the same feeds.
-        cx.observe(&feeds.system, |_, _, cx| cx.notify()).detach();
-        cx.observe(&feeds.services, |_, _, cx| cx.notify()).detach();
-        cx.observe(&feeds.hypr, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &feeds.system);
+        crate::ui::redraw_on(cx, &feeds.services);
+        crate::ui::redraw_on(cx, &feeds.hypr);
         Simple { says, feeds: feeds.clone() }
     }
 }

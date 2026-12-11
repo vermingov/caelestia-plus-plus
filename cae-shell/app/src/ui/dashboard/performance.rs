@@ -79,7 +79,7 @@ pub struct Performance {
 
 impl Performance {
     pub fn new(reach: &Reach, cx: &mut Context<Self>) -> Performance {
-        cx.observe(&reach.feeds.system, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &reach.feeds.system);
         let shown = Shown::read();
         let every = shown.every;
 

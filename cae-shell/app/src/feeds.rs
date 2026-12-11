@@ -6,10 +6,11 @@
 //! the value on a channel, and a task on that thread moves it into the entity
 //! the views are watching. Nothing is polled from the drawing side.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cae_core::{guards, hypr, logo, media, notifs, services, spectrum, system, tray, volume};
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::{App, AppContext, Entity, Global};
 
@@ -63,7 +64,7 @@ pub struct Feeds {
     /// rather than on a tick, and a frozen program is waiting.
     pub guards: Entity<Feed<Vec<guards::Detail>>>,
     /// The guards themselves, for saying a word back to one.
-    pub watcher: guards::Watcher,
+    pub watcher: Arc<guards::Watcher>,
     /// Whether any bar that could show the spectrum is in view, which is
     /// whether it is recorded at all. The bars say; see `ui::bar`.
     pub spectrum_wanted: spectrum::Wanted,
@@ -82,11 +83,11 @@ pub struct Feeds {
 /// One sender kept in `Feeds`, so anything holding the feeds can ask for the
 /// answers to be re-read now. A missed nudge costs a tick, never a hang.
 #[derive(Clone)]
-pub struct Sooner(std::sync::mpsc::Sender<()>);
+pub struct Sooner(std::sync::mpsc::SyncSender<()>);
 
 impl Sooner {
     pub fn ask(&self) {
-        let _ = self.0.send(());
+        let _ = self.0.try_send(());
     }
 }
 
@@ -129,27 +130,11 @@ const SLOW_TICK: Duration = Duration::from_secs(5);
 /// day, not on a good minute.
 const UPDATE_CHECK: Duration = Duration::from_secs(3 * 60 * 60);
 
-/// Starts a thread that produces values and lands each one in `entity`.
-///
-/// `newest_only` is for a producer that outruns the screen: whatever piled up
-/// while a frame was being drawn is skipped, and only the last one is shown.
-fn pump<T: Send + 'static>(
-    cx: &mut App,
-    entity: &Entity<Feed<T>>,
-    newest_only: bool,
-    produce: impl FnOnce(UnboundedSender<T>) + Send + 'static,
-) {
-    let (tx, mut rx) = unbounded::<T>();
-    std::thread::spawn(move || produce(tx));
-
+/// Land changes on the UI thread until the feed goes away.
+fn deliver<T: 'static>(cx: &mut App, entity: &Entity<Feed<T>>, mut values: impl Stream<Item = T> + Unpin + 'static) {
     let entity = entity.downgrade();
     cx.spawn(async move |cx| {
-        while let Some(mut value) = rx.next().await {
-            if newest_only {
-                while let Ok(newer) = rx.try_recv() {
-                    value = newer;
-                }
-            }
+        while let Some(value) = values.next().await {
             let landed = entity.update(cx, |feed, cx| {
                 feed.value = value;
                 cx.notify();
@@ -162,6 +147,33 @@ fn pump<T: Send + 'static>(
     .detach();
 }
 
+/// Ordered feeds deliver every change, including intermediate transitions.
+fn pump<T: Send + 'static>(
+    cx: &mut App,
+    entity: &Entity<Feed<T>>,
+    produce: impl FnOnce(UnboundedSender<T>) + Send + 'static,
+) {
+    let (tx, rx) = unbounded();
+    std::thread::spawn(move || produce(tx));
+    deliver(cx, entity, rx);
+}
+
+/// For feeds that already skip intermediate frames, replace the pending
+/// snapshot at the producer. Only the empty-to-full transition queues a
+/// wakeup, so even a stalled UI holds at most one waiting frame.
+fn latest<T: Send>() -> (impl Fn(T) + Clone + Send, impl Stream<Item = T> + Unpin) {
+    let slot = Arc::new(Mutex::new(None));
+    let pending = slot.clone();
+    let (wake, changes) = unbounded::<()>();
+    let send = move |value| {
+        if slot.lock().unwrap().replace(value).is_none() {
+            let _ = wake.unbounded_send(());
+        }
+    };
+    let values = changes.map(move |()| pending.lock().unwrap().take().expect("a wakeup has a pending value"));
+    (send, values)
+}
+
 impl Feeds {
     /// `serving` is whether this process is the desktop's notification
     /// server and tray watcher. A shell run beside the real one, to look at
@@ -169,9 +181,9 @@ impl Feeds {
     /// taking any of them would take it from the shell that is actually in
     /// use.
     pub fn start(cx: &mut App, serving: bool) -> Feeds {
-        let watcher = guards::Watcher::start();
+        let watcher = Arc::new(guards::Watcher::start());
         let server = if serving { notifs::start() } else { notifs::Notifs::new() };
-        let (sooner, asked) = std::sync::mpsc::channel();
+        let (sooner, asked) = std::sync::mpsc::sync_channel(1);
 
         let feeds = Feeds {
             hypr: cx.new(|_| Feed { value: hypr::read_state() }),
@@ -192,46 +204,44 @@ impl Feeds {
             sooner: Sooner(sooner),
         };
 
-        pump(cx, &feeds.hypr, false, |tx| hypr::watch(move |state| drop(tx.unbounded_send(state))));
-        pump(cx, &feeds.tray, false, move |tx| {
+        pump(cx, &feeds.hypr, |tx| hypr::watch(move |state| drop(tx.unbounded_send(state))));
+        pump(cx, &feeds.tray, move |tx| {
             if serving {
                 cae_core::watcher::serve();
             }
             tray::watch(move |items| drop(tx.unbounded_send(items)))
         });
-        pump(cx, &feeds.media, false, |tx| media::watch(move |now| drop(tx.unbounded_send(now))));
+        pump(cx, &feeds.media, |tx| media::watch(move |now| drop(tx.unbounded_send(now))));
         let wanted = feeds.spectrum_wanted.clone();
-        pump(cx, &feeds.spectrum, true, move |tx| {
-            spectrum::watch(&wanted, move |bars, live| drop(tx.unbounded_send(Spectrum { bars, live })))
-        });
-        pump(cx, &feeds.system, false, sample_system);
-        pump(cx, &feeds.guards, true, {
-            let watcher = watcher.clone();
-            move |tx| {
-                let asking = watcher.clone();
-                let told = tx.clone();
-                watcher.on_change(move || drop(told.unbounded_send(asking.detail())));
-                // Whatever the daemons said while this was being set up: they
-                // connect as the shell starts, and a prompt that arrived in
-                // that moment must not wait for the next one.
-                let _ = tx.unbounded_send(watcher.detail());
-                // The callback is the feed: this thread has nothing else to
-                // do, and going would drop what it holds.
-                loop {
-                    std::thread::park();
-                }
+        let (frame, frames) = latest();
+        deliver(cx, &feeds.spectrum, frames);
+        std::thread::spawn(move || spectrum::watch(&wanted, move |bars, live| frame(Spectrum { bars, live })));
+        pump(cx, &feeds.system, sample_system);
+
+        // The daemon threads own the callback. A parked thread and a strong
+        // reference from the callback back to its watcher are unnecessary.
+        let (changed, changes) = latest();
+        deliver(cx, &feeds.guards, changes);
+        let asking = Arc::downgrade(&watcher);
+        let refresh = move || {
+            if let Some(watcher) = asking.upgrade() {
+                changed(watcher.detail());
             }
-        });
-        pump(cx, &feeds.services, false, move |tx| sample_services(tx, watcher, asked));
-        pump(cx, &feeds.settings, false, watch_settings);
+        };
+        watcher.on_change(refresh.clone());
+        // Catch changes between the initial read and registering the callback.
+        refresh();
+
+        pump(cx, &feeds.services, move |tx| sample_services(tx, watcher, asked));
+        pump(cx, &feeds.settings, watch_settings);
         // Nothing draws this: it says so once, the way the shell it replaced
         // did, and the settings show what there is to know.
         if serving {
             std::thread::spawn(watch_for_a_release);
         }
-        pump(cx, &feeds.notifs, false, move |tx| {
-            server.on_change(move |feed| drop(tx.unbounded_send(feed.clone())));
-        });
+        let (tx, notifications) = unbounded();
+        server.on_change(move |feed| drop(tx.unbounded_send(feed.clone())));
+        deliver(cx, &feeds.notifs, notifications);
 
         feeds
     }
@@ -283,7 +293,7 @@ fn sample_system(tx: UnboundedSender<system::Snapshot>) {
 /// The slow feed: power profile, the two guards, feature modes, bluetooth.
 fn sample_services(
     tx: UnboundedSender<services::Snapshot>,
-    watcher: guards::Watcher,
+    watcher: Arc<guards::Watcher>,
     asked: std::sync::mpsc::Receiver<()>,
 ) {
     let mut last = None;
@@ -341,5 +351,25 @@ fn watch_settings(tx: UnboundedSender<Settings>) {
         if tx.unbounded_send(Settings::read()).is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt;
+
+    #[test]
+    fn an_unread_frame_is_replaced_without_queuing_another_wakeup() {
+        let (send, mut values) = latest();
+        for n in 0..10_000 {
+            send(n);
+        }
+        assert_eq!(values.next().now_or_never(), Some(Some(9_999)));
+        assert_eq!(values.next().now_or_never(), None);
+        send(10_000);
+        drop(send);
+        assert_eq!(values.next().now_or_never(), Some(Some(10_000)));
+        assert_eq!(values.next().now_or_never(), Some(None));
     }
 }

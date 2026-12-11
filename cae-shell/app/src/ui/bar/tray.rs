@@ -1,117 +1,97 @@
 //! The tray: whatever applications have put there.
 //!
-//! Icons arrive as a path the backend resolved, or as a `data:` URI it built
-//! from raw pixels an item handed over. GPUI loads a path itself; the pixels
-//! are decoded once and kept, because the strip is redrawn every second and
-//! an application's icon is not something to decode that often.
+//! File icons and PNGs supplied as pixels both use this bar's image cache.
+//! Removing an image from GPUI's global asset cache alone leaves a tile in
+//! the window's atlas for every frame of an animated tray icon.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use cae_core::tray;
-use gpui::{AnyElement, App, Image, ImageFormat, ImageSource, IntoElement, MouseButton, ObjectFit, Styled, img, prelude::*, px};
+use gpui::{
+    AnyElement, App, ImageSource, IntoElement, MouseButton, ObjectFit, Resource, SharedString, Styled, Window,
+    img, prelude::*, px,
+};
 
 use super::pieces::{Tone, section, slot};
+use crate::assets::PNG_PREFIX;
+use crate::feeds::Feeds;
 use crate::ui::glyph::glyph;
+use crate::ui::pictures::Pictures;
 use crate::ui::popout::{Hover, Kind};
 use crate::ui::rsx;
 
-/// Icons that came as pixels, by the URI they came as.
-#[derive(Default)]
+struct Icon {
+    key: SharedString,
+    lit: bool,
+    image: Option<Resource>,
+}
+
+impl From<&tray::Item> for Icon {
+    fn from(item: &tray::Item) -> Self {
+        let image = match item.icon.as_str() {
+            uri if uri.starts_with(PNG_PREFIX) => Some(Resource::Embedded(uri.into())),
+            path if path.is_empty() || path.starts_with("data:") => None,
+            path => Some(PathBuf::from(path).into()),
+        };
+        Icon { key: item.key.as_str().into(), lit: item.status == "NeedsAttention", image }
+    }
+}
+
 pub struct Icons {
-    decoded: HashMap<String, Arc<Image>>,
+    items: Vec<Icon>,
+    pictures: Pictures<Resource>,
+    dirty: bool,
 }
 
 impl Icons {
-    /// Forgets icons no item is using any more, here and in GPUI, which keeps
-    /// what it has decoded until told. An application that animates its tray
-    /// icon sends a new one every frame of it.
-    pub fn keep_only(&mut self, items: &[tray::Item], cx: &mut App) {
-        let (kept, gone) = std::mem::take(&mut self.decoded)
-            .into_iter()
-            .partition(|(uri, _)| items.iter().any(|item| &item.icon == uri));
-        self.decoded = kept;
-        for (_, image) in gone {
-            ImageSource::from(image).remove_asset(cx);
-        }
+    pub fn new(cx: &mut App) -> Self {
+        Self { items: Vec::new(), pictures: Pictures::new(cx), dirty: true }
     }
 
-    fn pixels(&mut self, uri: &str) -> Option<Arc<Image>> {
-        if let Some(image) = self.decoded.get(uri) {
-            return Some(image.clone());
+    pub fn changed(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Build the row's shared strings and paths only when the tray changes.
+    /// A hidden tray also gives up its images.
+    pub fn refresh(&mut self, feeds: &Feeds, window: &mut Window, cx: &mut App) {
+        if !std::mem::take(&mut self.dirty) {
+            return;
         }
-        let bytes = base64(uri.strip_prefix("data:image/png;base64,")?)?;
-        let image = Arc::new(Image::from_bytes(ImageFormat::Png, bytes));
-        self.decoded.insert(uri.to_string(), image.clone());
-        Some(image)
+        self.items.clear();
+        if feeds.settings.read(cx).value.layout.entries.iter().any(|entry| entry == "tray") {
+            self.items.extend(feeds.tray.read(cx).value.iter().map(Icon::from));
+        }
+        self.pictures.keep_only(self.items.iter().filter_map(|item| item.image.clone()), window, cx);
+    }
+
+    pub fn row(&self, hover: &Hover) -> Option<impl IntoElement + use<>> {
+        if self.items.is_empty() {
+            return None;
+        }
+        Some(rsx! {
+            <div base={section()} class="gap-[1px]" image_cache={self.pictures.cache()}>
+                {for (index, item) in self.items.iter().enumerate() {
+                    {button(index, item, hover)}
+                }}
+            </div>
+        })
     }
 }
 
-/// The reverse of the thirty lines in the backend that built the URI.
-fn base64(text: &str) -> Option<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
-    let (mut buffer, mut bits) = (0_u32, 0_u32);
-    for character in text.bytes() {
-        let value = match character {
-            b'A'..=b'Z' => character - b'A',
-            b'a'..=b'z' => character - b'a' + 26,
-            b'0'..=b'9' => character - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            _ => return None,
-        };
-        buffer = buffer << 6 | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            bytes.push((buffer >> bits) as u8);
-        }
-    }
-    Some(bytes)
-}
-
-pub fn row(items: &[tray::Item], icons: &mut Icons, hover: &Hover, cx: &mut App) -> Option<impl IntoElement + use<>> {
-    icons.keep_only(items, cx);
-    if items.is_empty() {
-        return None;
-    }
-
-    Some(rsx! {
-        <div base={section()} class="gap-[1px]">
-            {for (index, item) in items.iter().enumerate() {
-                {button(index, item, icons, hover)}
-            }}
-        </div>
-    })
-}
-
-/// An item's picture: the file the backend found for it, the pixels it handed
-/// over, or a placeholder. A blank box says nothing; the placeholder at least
-/// says there is an item here.
-fn picture(item: &tray::Item, icons: &mut Icons) -> AnyElement {
-    // Sized on the image itself: an image left to its own size is as big as
-    // its file says it is, which for a tray icon is often 256px.
-    let sized = |source: gpui::ImageSource| {
-        rsx! { <img src={source} class="size-[16px]" object_fit={ObjectFit::Contain} /> }.into_any_element()
+fn picture(item: &Icon) -> AnyElement {
+    let Some(resource) = &item.image else {
+        return glyph("web_asset", px(17.)).into_any_element();
     };
-
-    if item.icon.starts_with("data:") {
-        if let Some(pixels) = icons.pixels(&item.icon) {
-            return sized(pixels.into());
-        }
-    } else if !item.icon.is_empty() {
-        return sized(PathBuf::from(&item.icon).into());
-    }
-    glyph("web_asset", px(17.)).into_any_element()
+    let source = ImageSource::Resource(resource.clone());
+    rsx! { <img src={source} class="size-[16px]" object_fit={ObjectFit::Contain} /> }.into_any_element()
 }
 
-fn button(index: usize, item: &tray::Item, icons: &mut Icons, hover: &Hover) -> impl IntoElement + use<> {
+fn button(index: usize, item: &Icon, hover: &Hover) -> impl IntoElement + use<> {
     let (activate, secondary, used) = (item.key.clone(), item.key.clone(), hover.clone());
     let button = rsx! {
         <div
-            base={slot(if item.status == "NeedsAttention" { Tone::Lit } else { Tone::Plain })}
+            base={slot(if item.lit { Tone::Lit } else { Tone::Plain })}
             id={("tray", index)}
             // Left click is whatever the application decided it is. The
             // coordinates are the pointer's, because an application may put a
@@ -131,24 +111,26 @@ fn button(index: usize, item: &tray::Item, icons: &mut Icons, hover: &Hover) -> 
                 .detach();
             })}
         >
-            {picture(item, icons)}
+            {picture(item)}
         </div>
     };
     // Hovering opens the item's menu, and so does a right click: a tray icon
     // whose menu is the whole point of it should not need to be right-clicked
     // to admit that.
-    hover.menu(Kind::Tray(item.key.clone().into()), button)
+    hover.menu(Kind::Tray(item.key.clone()), button)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::base64;
+    use super::*;
 
     #[test]
-    fn base64_comes_back_as_what_went_in() {
-        assert_eq!(base64("aGVsbG8=").as_deref(), Some(&b"hello"[..]));
-        assert_eq!(base64("aGk=").as_deref(), Some(&b"hi"[..]));
-        assert_eq!(base64("").as_deref(), Some(&b""[..]));
-        assert_eq!(base64("not base64!"), None);
+    fn pixels_and_files_both_use_scoped_resources() {
+        let source = |icon: &str| Icon::from(&tray::Item { icon: icon.into(), ..Default::default() }).image;
+        let uri = "data:image/png;base64,iVBORw0KGgo=";
+        assert_eq!(source(uri), Some(Resource::Embedded(uri.into())));
+        assert_eq!(source("/tmp/icon.png"), Some(PathBuf::from("/tmp/icon.png").into()));
+        assert_eq!(source(""), None);
+        assert_eq!(source("data:text/plain;base64,aGk="), None);
     }
 }

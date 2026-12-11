@@ -114,7 +114,7 @@ impl Surfaces {
                 cx.new(|cx| {
                     // Whether the centre is already open here is part of what
                     // it draws, so it hears when that changes.
-                    cx.observe(&feeds.notifs, |_, _, cx| cx.notify()).detach();
+                    crate::ui::redraw_on(cx, &feeds.notifs);
                     Corner { output, feeds }
                 })
             };

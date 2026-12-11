@@ -341,7 +341,7 @@ impl Pane {
     }
 
     fn new(settings: Settings, by_hover: bool, feeds: &Feeds, osds: WeakEntity<Osds>, window: &mut Window, cx: &mut Context<Self>) -> Pane {
-        cx.observe(&feeds.system, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &feeds.system);
         let mut shown = Tween::still(0.);
         shown.go(1., ENTER, Curve::Arrive);
         let mut pane =

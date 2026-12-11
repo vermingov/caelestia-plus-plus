@@ -29,7 +29,7 @@ pub struct Audio {
 
 impl Audio {
     pub fn new(end: End, feeds: &Feeds, cx: &mut Context<Self>) -> Audio {
-        cx.observe(&feeds.system, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &feeds.system);
         let mut audio = Audio { end, feeds: feeds.clone(), nodes: Vec::new(), slide: Slide::default() };
         audio.look(Duration::ZERO, cx);
         audio

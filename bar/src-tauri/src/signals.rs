@@ -5,7 +5,7 @@
 //! whether or not anything had — a browser every second, each tray
 //! application every four — for the whole of a session.
 
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
 use zbus::blocking::Connection;
@@ -13,13 +13,15 @@ use zbus::blocking::Connection;
 /// A channel that has something in it whenever a signal matching one of
 /// `rules` arrives on `connection`, from a thread that listens for good; and
 /// a sender into it, for waking the same waiter by hand.
-pub fn listen(connection: &Connection, rules: &[&str], name: &str) -> Option<(Sender<()>, Receiver<()>)> {
+pub fn listen(connection: &Connection, rules: &[&str], name: &str) -> Option<(SyncSender<()>, Receiver<()>)> {
     let bus = zbus::blocking::fdo::DBusProxy::new(connection).ok()?;
     for rule in rules {
         bus.add_match_rule(zbus::MatchRule::try_from(*rule).ok()?).ok()?;
     }
     let messages = zbus::blocking::MessageIterator::from(connection.clone());
-    let (told, heard) = std::sync::mpsc::channel();
+    // One wakeup covers every change since the last read. Never block the
+    // bus reader while a slow application is answering a property query.
+    let (told, heard) = std::sync::mpsc::sync_channel(1);
     let telling = told.clone();
     std::thread::Builder::new()
         .name(name.to_string())
@@ -28,7 +30,7 @@ pub fn listen(connection: &Connection, rules: &[&str], name: &str) -> Option<(Se
             // only what is said unasked means anything changed.
             let said = messages.filter_map(Result::ok).filter(|message| message.message_type() == zbus::message::Type::Signal);
             for _ in said {
-                if telling.send(()).is_err() {
+                if let Err(TrySendError::Disconnected(())) = telling.try_send(()) {
                     return;
                 }
             }

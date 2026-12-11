@@ -32,6 +32,14 @@ pub mod slider;
 pub mod surface;
 pub mod utilities;
 
+/// Short-lived views watch feeds that can stay quiet for the rest of the
+/// session. Unsubscribe when the view goes away instead of leaving a weak
+/// callback in the feed until its next change.
+fn redraw_on<T: 'static, U: 'static>(cx: &mut gpui::Context<T>, feed: &gpui::Entity<U>) {
+    let subscription = cx.observe(feed, |_, _, cx| cx.notify());
+    cx.on_release(move |_, _| drop(subscription)).detach();
+}
+
 /// What a key, or somebody at the door, asks of a panel that opens and
 /// shuts. The launcher has one of its own: what it opens with is a query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

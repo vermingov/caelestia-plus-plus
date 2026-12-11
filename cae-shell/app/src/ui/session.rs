@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use cae_core::{config, services, session};
 use gpui::{
-    App, AppContext, Bounds, Context, FocusHandle, Focusable, Global, IntoElement, KeyBinding, MouseButton, ObjectFit, Pixels, Render, Size,
-    Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, actions, div, img, layer_shell::*,
-    point, prelude::*, px,
+    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, Global, IntoElement, KeyBinding, MouseButton, ObjectFit,
+    Pixels, Render, RetainAllImageCache, Size, Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, actions, div, img, layer_shell::*, point, prelude::*, px,
 };
 
 use crate::ease::{Curve, Tween};
@@ -156,7 +156,7 @@ fn open(cx: &mut App) {
 
 pub struct Menu {
     ways: Vec<Way>,
-    picture: Option<PathBuf>,
+    picture: Option<(PathBuf, Entity<RetainAllImageCache>)>,
     chosen: usize,
     marker: Tween,
     shown: Tween,
@@ -168,6 +168,8 @@ impl Menu {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let (ways, picture) = ways();
+        // The GIF's decoded frames are needed only while this menu is open.
+        let picture = picture.map(|path| (path, RetainAllImageCache::new(cx)));
         let mut shown = Tween::still(0.);
         shown.go(1., ENTER, Curve::Arrive);
         Menu { ways, picture, chosen: 0, marker: Tween::still(0.), shown, focus }
@@ -249,9 +251,9 @@ impl Render for Menu {
                         {way.label}
                     </div>
                 }}
-                {...self.picture.clone().map(|picture| rsx! {
+                {...self.picture.as_ref().map(|(picture, cache)| rsx! {
                     <div class="flex flex-none items-center justify-center pt-[6px] pb-[2px]">
-                        <img src={picture} class="flex-none w-[150px] h-[110px]" object_fit={ObjectFit::Contain} />
+                        <img src={picture.clone()} image_cache={cache} class="flex-none w-[150px] h-[110px]" object_fit={ObjectFit::Contain} />
                     </div>
                 })}
             </div>

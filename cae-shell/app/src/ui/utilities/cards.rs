@@ -278,9 +278,9 @@ pub struct Toggles {
 
 impl Toggles {
     pub fn new(feeds: &Feeds, cx: &mut Context<Self>) -> Toggles {
-        cx.observe(&feeds.system, |_, _, cx| cx.notify()).detach();
-        cx.observe(&feeds.services, |_, _, cx| cx.notify()).detach();
-        cx.observe(&feeds.notifs, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &feeds.system);
+        crate::ui::redraw_on(cx, &feeds.services);
+        crate::ui::redraw_on(cx, &feeds.notifs);
         let toggles = Toggles { feeds: feeds.clone(), wifi: false, playing: false };
         toggles.look(cx);
         toggles

@@ -7,8 +7,7 @@
 //! The icon theme spec describes a full inheritance-and-size-matching walk.
 //! This does the pragmatic version every launcher does: look through the
 //! configured theme, then hicolor, then the flat legacy directories, at the
-//! sizes that actually exist, and cache what it finds — an icon name resolves
-//! once per session, not once per keystroke.
+//! sizes that actually exist, and cache recent results.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,6 +16,11 @@ use std::sync::Mutex;
 /// Big enough that the webview never upscales a blurry one, small enough that
 /// it is not decoding a 512px PNG for a 22px slot.
 const PREFERRED_SIZES: [&str; 8] = ["64x64", "48x48", "96x96", "128x128", "32x32", "256x256", "scalable", "symbolic"];
+
+// Tray and notification senders can supply a different name every time,
+// including misses. Keep common theme names without saving arbitrary URIs.
+const MAX_NAMES: usize = 2048;
+const MAX_NAME_BYTES: usize = 255;
 
 pub struct Icons {
     roots: Vec<PathBuf>,
@@ -75,11 +79,20 @@ impl Icons {
         if name.starts_with('/') {
             return Path::new(name).is_file().then(|| name.to_string());
         }
+        if name.len() > MAX_NAME_BYTES {
+            return self.look_up(name);
+        }
         if let Some(hit) = self.cache.lock().ok()?.get(name) {
             return hit.clone();
         }
         let found = self.look_up(name);
         if let Ok(mut cache) = self.cache.lock() {
+            if cache.len() >= MAX_NAMES {
+                cache.retain(|_, hit| hit.is_some());
+                if cache.len() >= MAX_NAMES {
+                    cache.clear();
+                }
+            }
             cache.insert(name.to_string(), found.clone());
         }
         found
@@ -161,6 +174,20 @@ fn deep_search(theme_dir: &Path, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_icon_names_cannot_fill_the_cache_forever() {
+        let icons = Icons { roots: vec![], themes: vec![], cache: Mutex::default() };
+        for i in 0..=MAX_NAMES {
+            icons.resolve(&format!("cae-unknown-{i}"));
+        }
+        let long = "x".repeat(MAX_NAME_BYTES + 1);
+        icons.resolve(&long);
+        let cache = icons.cache.lock().unwrap();
+        assert!(cache.len() <= MAX_NAMES);
+        assert!(!cache.contains_key(&long));
+        assert!(cache.contains_key(&format!("cae-unknown-{MAX_NAMES}")));
+    }
 
     /// The bar has no app list to test against — that is the launcher's half
     /// of this file — so it tests the lookup against icons every desktop has.

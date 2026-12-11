@@ -51,9 +51,9 @@ impl Strip {
         .detach();
         cx.observe(&feeds.system, |strip: &mut Strip, _, cx| strip.changed(cx)).detach();
         cx.observe(&feeds.services, |strip: &mut Strip, _, cx| strip.changed(cx)).detach();
-        cx.observe(&feeds.tray, |strip: &mut Strip, _, cx| strip.changed(cx)).detach();
+        cx.observe(&feeds.tray, |strip: &mut Strip, _, cx| strip.tray_changed(cx)).detach();
         cx.observe(&feeds.media, |strip: &mut Strip, _, cx| strip.changed(cx)).detach();
-        cx.observe(&feeds.settings, |strip: &mut Strip, _, cx| strip.changed(cx)).detach();
+        cx.observe(&feeds.settings, |strip: &mut Strip, _, cx| strip.tray_changed(cx)).detach();
         cx.observe(&feeds.notifs, |strip: &mut Strip, _, cx| strip.changed(cx)).detach();
 
         // Aligned to the minute rather than ticking every second: the clock
@@ -80,7 +80,7 @@ impl Strip {
             output,
             feeds: feeds.clone(),
             marker: Marker::default(),
-            icons: tray::Icons::default(),
+            icons: tray::Icons::new(cx),
             hover,
             date,
             time,
@@ -95,7 +95,12 @@ impl Strip {
         }
     }
 
-    fn entry(&mut self, name: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn tray_changed(&mut self, cx: &mut Context<Self>) {
+        self.icons.changed();
+        self.changed(cx);
+    }
+
+    fn entry(&mut self, name: &str, cx: &App) -> Option<AnyElement> {
         let hypr = &self.feeds.hypr.read(cx).value;
         let settings = &self.feeds.settings.read(cx).value;
         let system = &self.feeds.system.read(cx).value;
@@ -136,10 +141,7 @@ impl Strip {
                 <div base={section()} class="gap-[0px]">{readouts::wrench(&services.features, &self.hover)}</div>
             }
             .into_any_element(),
-            "tray" => {
-                let items = self.feeds.tray.read(cx).value.clone();
-                tray::row(&items, &mut self.icons, &self.hover, cx)?.into_any_element()
-            }
+            "tray" => self.icons.row(&self.hover)?.into_any_element(),
             "statusIcons" => rsx! {
                 <div class="flex flex-none items-center" gap={theme::GAP}>
                     {...readouts::locks(&hypr.keyboard, &settings.layout.status)}
@@ -163,8 +165,9 @@ impl Strip {
 }
 
 impl Render for Strip {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let entries = self.feeds.settings.read(cx).value.layout.entries.clone();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.icons.refresh(&self.feeds, window, cx);
+        let entries = &self.feeds.settings.read(cx).value.layout.entries;
         let row: Vec<AnyElement> = entries.iter().filter_map(|name| self.entry(name, cx)).collect();
 
         rsx! {

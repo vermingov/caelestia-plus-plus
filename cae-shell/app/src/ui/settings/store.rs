@@ -11,7 +11,7 @@ use std::time::Duration;
 use cae_core::{config, hyprmod, logo};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui::{AppContext, Context, SharedString};
+use gpui::{AppContext, Context, SharedString, Task};
 use serde_json::Value;
 
 use crate::feeds::{self, Feeds};
@@ -66,6 +66,8 @@ pub struct Store {
     pub failure: Option<SharedString>,
     jobs: mpsc::Sender<Job>,
     waiting: usize,
+    // Cancel polling when Settings closes, even if the files never change.
+    _watch: Task<()>,
 }
 
 impl Store {
@@ -110,7 +112,7 @@ impl Store {
         })
         .detach();
 
-        cx.spawn(async move |store, cx| {
+        let watch = cx.spawn(async move |store, cx| {
             let mut seen = logo::stamp();
             loop {
                 cx.background_executor().timer(LOOK).await;
@@ -132,10 +134,17 @@ impl Store {
                     break;
                 }
             }
-        })
-        .detach();
+        });
 
-        Store { files: config::Snapshot::read(), knobs: Value::Null, knobs_asked: false, failure: None, jobs, waiting: 0 }
+        Store {
+            files: config::Snapshot::read(),
+            knobs: Value::Null,
+            knobs_asked: false,
+            failure: None,
+            jobs,
+            waiting: 0,
+            _watch: watch,
+        }
     }
 
     /// Whether the compositor's knobs can be shown: the helper has answered

@@ -242,11 +242,11 @@ pub fn watch(mut on_change: impl FnMut(Option<NowPlaying>)) {
 
 /// Wakes `watch` when this process has just told a player to do something:
 /// what it did is shown at once, whether or not the player says so itself.
-static NUDGE: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+static NUDGE: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> = std::sync::OnceLock::new();
 
 fn nudge() {
     if let Some(nudge) = NUDGE.get() {
-        let _ = nudge.send(());
+        let _ = nudge.try_send(());
     }
 }
 

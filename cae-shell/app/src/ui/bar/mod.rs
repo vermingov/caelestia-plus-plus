@@ -44,7 +44,7 @@ impl Bar {
     fn new(output: String, feeds: &Feeds, cx: &mut Context<Self>) -> Bar {
         // The entry list decides whether the spectrum is drawn at all, and
         // that can change while the bar is up.
-        cx.observe(&feeds.settings, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &feeds.settings);
         Bar {
             visualiser: cx.new(|cx| Visualiser::new(output.clone(), feeds, cx)),
             strip: cx.new(|cx| Strip::new(output, feeds, cx)),

@@ -26,7 +26,7 @@ impl EventEmitter<Finished> for Network {}
 
 impl Network {
     pub fn new(feeds: &Feeds, place: Place, cx: &mut Context<Self>) -> Network {
-        cx.observe(&feeds.system, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &feeds.system);
         let mut network =
             Network { feeds: feeds.clone(), place, networks: Vec::new(), wired: Vec::new(), scanning: false, failure: String::new() };
         network.glance(cx);

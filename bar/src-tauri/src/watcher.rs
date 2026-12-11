@@ -131,10 +131,11 @@ fn forget_the_departed(connection: &zbus::blocking::Connection, items: &Items) {
         }
         let gone: Vec<String> = {
             let mut items = items.lock().unwrap_or_else(PoisonError::into_inner);
-            let (gone, kept) = items.drain(..).partition(|entry| owner_of(entry) == name);
-            *items = kept;
-            gone
+            items.extract_if(.., |entry| owner_of(entry) == name).collect()
         };
+        if gone.is_empty() {
+            continue;
+        }
         let Ok(watcher) = connection.object_server().interface::<_, Watcher>(PATH) else { continue };
         for entry in gone {
             let _ = zbus::block_on(Watcher::status_notifier_item_unregistered(watcher.signal_emitter(), &entry));

@@ -16,7 +16,7 @@ pub struct Bluetooth {
 
 impl Bluetooth {
     pub fn new(feeds: &Feeds, cx: &mut Context<Self>) -> Bluetooth {
-        cx.observe(&feeds.services, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &feeds.services);
         let mut bluetooth = Bluetooth { feeds: feeds.clone(), devices: Vec::new() };
         bluetooth.look(Duration::ZERO, cx);
         bluetooth
