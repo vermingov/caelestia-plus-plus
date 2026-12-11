@@ -21,7 +21,7 @@ texture and placement arrive in gpui-wallpaper.patch. Linux WGPU only.
      } else if (tag == 1u) {
          // The hsla_to_rgba is returns a linear sRGB color
          result.color0 = hsla_to_rgba(colors[0].color);
-@@ -561,6 +565,68 @@
+@@ -561,6 +565,71 @@
      return out;
  }
 
@@ -56,18 +56,19 @@ texture and placement arrive in gpui-wallpaper.patch. Linux WGPU only.
 +    let diagonal = dot(uv, vec2<f32>(0.52, 0.48));
 +    let key = max(direction, 0.0) * (1.0 - diagonal);
 +    let fill = max(-direction, 0.0) * diagonal;
-+    let exposure = saturate(1.48 * (key + 0.95 * fill));
-+    let edge = saturate(1.84 - depth);
-+    let caustic = saturate(1.0 - abs(depth - 2.85) * 0.66);
-+    // Opposed highlights and the narrow band of internal reflection just
-+    // inside the lip are also visible with a solid-colour background.
-+    let specular = strength * (edge * (0.18 + 0.67 * exposure * exposure)
-+        + bend * (0.03 + 0.11 * exposure) + caustic * caustic * 0.12 * fill);
-+    let shade = (1.0 - edge) * bend * (0.26 - 0.14 * exposure) * strength;
++    // Let the highlights die away along straight edges. The previous
++    // exposure clamp lit most of the perimeter like a white stroke.
++    let light = key + 0.75 * fill;
++    let glint = light * light;
++    let lip = saturate(1.45 - depth);
++    let specular = strength * (lip * (0.036 + 0.19 * glint)
++        + bend * (0.012 + 0.046 * glint));
++    let shade = (1.0 - lip) * bend * (0.083 - 0.041 * light) * strength;
 +
 +    let opacity = saturate(face.a / fade);
 +    var rgb = face.rgb * opacity;
 +    var alpha = opacity;
++    var reflection = vec3<f32>(0.87, 0.91, 0.98);
 +    let map = globals.glass_uv;
 +    if (map.z > 0.0 && opacity < 0.995) {
 +        // The curved rim bends the incoming ray inward. Slightly different
@@ -78,19 +79,21 @@ texture and placement arrive in gpui-wallpaper.patch. Linux WGPU only.
 +        let g = textureSampleLevel(t_sprite, s_sprite, sample_uv, 0.0).g;
 +        let b = textureSampleLevel(t_sprite, s_sprite, sample_uv - ray * 0.062, 0.0).b;
 +        let refracted = vec3<f32>(r, g, b);
-+        let amount = strength * 0.88 * bend * (1.0 - opacity * opacity);
++        // Keep the bevel transparent. A bright wallpaper should colour
++        // the reflection without turning it into an opaque strip.
++        reflection = mix(reflection, refracted, 0.38);
++        let amount = strength * 0.52 * bend * (1.0 - opacity * opacity);
 +        rgb = mix(rgb, refracted, amount);
 +        alpha = mix(alpha, 1.0, amount);
 +    }
-+    rgb = mix(rgb * (1.0 - shade), vec3<f32>(0.945, 0.98, 1.0), specular);
++    rgb = mix(rgb * (1.0 - shade), reflection, specular);
 +    alpha = mix(mix(alpha, 1.0, shade), 1.0, specular);
 +    return blend_color(vec4<f32>(rgb / max(alpha, 0.0001), alpha * fade), coverage);
 +}
-+
  @fragment
  fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
      // Alpha clip first, since we don't have `clip_distance`.
-@@ -569,6 +635,10 @@
+@@ -569,6 +638,10 @@
      }
 
      let quad = load_quad(input.quad_id);
