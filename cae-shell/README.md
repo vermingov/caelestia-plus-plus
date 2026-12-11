@@ -76,33 +76,27 @@ terminal or over ssh, `loginctl unlock-session`.
 
 ## The background
 
-Not GPUI's. The helix is a lit, focused scene of a few hundred shapes sixty
-times a second, and a picture the size of a screen is one GPUI would keep a
-second copy of in memory. So the background has a thread, a Wayland
-connection and a layer-shell surface of its own under everything
-(`app/src/background/easel`), and draws there on Vulkan directly — through
-wgpu, the per-frame bookkeeping cost more than the drawing. It shares nothing
-with the interface but what it is told to show: the wallpaper `caelestia
-wallpaper` last set, where `background.wallpaperEnabled` says so and the
-file is there, and otherwise the helix (`dnaEnabled`, in the scheme's primary
-colour or `dnaCustomColor`).
+The background runs on its own thread and Wayland connection. It draws
+directly to a Vulkan layer-shell surface for each display
+(`app/src/background/easel`). When `background.wallpaperEnabled` is on,
+the shell displays the picture last selected with `caelestia wallpaper`.
+Without a picture, `dnaEnabled` turns on a double helix in the theme accent
+or `dnaCustomColor`.
 
-The helix is a model of the molecule rather than a picture of one: B-DNA's
-proportions, ten and a half base pairs a turn and a wide and a narrow groove,
-seen through a lens that keeps its middle sharp and lets its ends go soft,
-the far one into the dark. Its shapes are worked out on the processor and
-sorted from far to near; the card shades each where it lies, and nothing is
-worked out for a pixel no shape covers.
+The model has ten and a half base pairs per turn and two continuous strands
+that form a wide and a narrow groove. The CPU projects the visible geometry
+through a perspective lens and sorts it by depth. A single instanced draw
+shades both strands, their links and the drifting particles over a gradient.
+The highlights and depth of field are calculated within each shape.
 
-It turns only on a screen whose desktop can be seen, which is one with
-nothing tiled or fullscreen on the workspace it shows, and only when the
-compositor asks for a frame: at the screen's rate up to sixty a second, and
-not at all while the screen is off or the session is locked. Its commands
-are recorded once per image; a frame writes the shapes and hands the image
-to the compositor as a dma-buf, or through a swapchain where the compositor
-or the card cannot take that (`CAE_BACKGROUND_SWAPCHAIN=1` asks for the
-swapchain regardless). About one percent of a core while it turns, nothing
-while it does not. A picture is cut to each screen's own pixels as it is
+Each visible desktop follows its own compositor frame callbacks, including
+on mixed-refresh displays. A tiled or fullscreen window pauses animation on
+that workspace. It also pauses when the display sleeps or the session locks.
+Commands are recorded once per image. The compositor gets a dma-buf where
+supported and a swapchain otherwise (`CAE_BACKGROUND_SWAPCHAIN=1` forces
+the swapchain).
+
+A picture is cut to each screen's own pixels as it is
 hung, drawn while it takes over from the last one, and not again.
 
 What any of this needs is shared: the card, its frames, the swapchain and
@@ -155,14 +149,23 @@ and **Enter** to open it. Matching rows scroll into view.
 
 In **Appearance**, select **Clear**, **Balanced** (the default) or **Dense**
 under **Glass tint**. Switching off **Transparency** keeps the tint for next
-time. The shell draws highlights and rounded edges in the surface shader.
-Hyprland supplies the backdrop blur when enabled. The always-visible bar
-uses a stronger tint to avoid continuous blur.
+time. The shell bends light at panel edges using a shared 512 × 288 copy
+of the wallpaper. Hyprland supplies live blur behind translucent surfaces
+when enabled. No window contents are captured. With the helix, the shader
+keeps the highlights and tint and skips the wallpaper effect.
 
-On a stock Hyprland setup, `cae` offers to update the rules for Settings and
-notifications. Run `cae migrate` to apply the change later. From this
-directory, `python3 glass_rules.py --undo` restores the saved rules if they
-have not been edited since the migration.
+On a stock Hyprland setup, `cae` offers to update the shell blur rules.
+Run `cae migrate` to apply the change later. From this directory,
+`python3 glass_rules.py --undo` restores the saved rules if they have
+not been edited since the migration.
+
+Choose **GPU to monitor** under **Services**, **Panels → Bar** or
+**Panels → Dashboard**. The bar and dashboard share the choice.
+**Auto** prefers an awake GPU with a usage counter. Select a model to
+keep monitoring a specific PCI slot, even across reboots. The picker
+shows the slot so you can distinguish identical cards. **Off** disables
+monitoring. A dash means a reading is unavailable. The shell stops
+polling sensors when both GPU readouts are hidden.
 
 Nearly every setting is a key in one of two files, `shell.json` and
 `prefs.json`, and the QML shell watches both: a switch here is written to the

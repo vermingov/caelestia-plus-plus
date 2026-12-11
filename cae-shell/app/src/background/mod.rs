@@ -10,6 +10,8 @@ use std::path::PathBuf;
 
 use cae_core::launcher::wallpapers;
 use cae_core::{config, scheme};
+use futures::StreamExt;
+use futures::channel::mpsc::{self, Sender};
 use gpui::{App, AppContext, Context};
 
 use crate::feeds::Feeds;
@@ -104,11 +106,47 @@ struct Background {
     asked_for: Option<easel::Showing>,
     easel: Option<easel::Easel>,
     wished: Option<easel::Wishes>,
+    changed: Sender<()>,
+    glass_visible: bool,
+    /// Suspend reflections while locked or using opaque surfaces.
+    hidden: Option<easel::Thumbnail>,
     /// The clock on top of it, which is off unless asked for.
     clocks: gpui::Entity<clock::Clocks>,
 }
 
 impl Background {
+    fn remove_glass(&mut self, cx: &mut App) -> Option<easel::Thumbnail> {
+        if std::mem::take(&mut self.glass_visible) {
+            let previous = gpui::set_glass_backdrop(None);
+            cx.refresh_windows();
+            previous
+        } else {
+            self.hidden.take()
+        }
+    }
+
+    fn show_glass(&mut self, image: easel::Thumbnail, cx: &mut App) {
+        let _ = gpui::set_glass_backdrop(Some(image));
+        self.glass_visible = true;
+        cx.refresh_windows();
+    }
+
+    fn reflections_enabled(&self, cx: &App) -> bool {
+        !lock::is_locked(cx) && self.feeds.settings.read(cx).value.layout.glass != cae_core::logo::Glass::Opaque
+    }
+
+    fn backdrop_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(update) = self.easel.as_ref().and_then(easel::Easel::take_backdrop) else { return };
+        match update {
+            easel::Backdrop::Clear => drop(self.remove_glass(cx)),
+            easel::Backdrop::Picture(image) if !self.reflections_enabled(cx) => {
+                drop(self.remove_glass(cx));
+                self.hidden = Some(image);
+            }
+            easel::Backdrop::Picture(image) => self.show_glass(image, cx),
+        }
+    }
+
     /// Starts, stops or re-tells the easel, so that it shows what the
     /// settings and the desktop ask for now.
     fn follow(&mut self, cx: &mut Context<Self>) {
@@ -116,17 +154,32 @@ impl Background {
         self.clocks.update(cx, |clocks, cx| clocks.follow(ours, cx));
         let Some(showing) = self.asked_for.clone().filter(|_| ours) else {
             (self.easel, self.wished) = (None, None);
+            drop(self.remove_glass(cx));
             return;
         };
         // Locked, nothing of the desktop is seen, whatever lies on it.
-        let seen = if lock::is_locked(cx) { Vec::new() } else { self.feeds.hypr.read(cx).value.desktops.clone() };
+        let locked = lock::is_locked(cx);
+        let reflect = self.reflections_enabled(cx);
+        let changed = self.wished.as_ref().is_none_or(|old| old.showing != showing);
+        if matches!(showing, easel::Showing::Helix(_)) || (changed && (!reflect || self.hidden.is_some())) {
+            drop(self.remove_glass(cx));
+        } else if !reflect && self.glass_visible {
+            self.hidden = self.remove_glass(cx);
+        } else if reflect && let Some(image) = self.hidden.take() {
+            self.show_glass(image, cx);
+        }
+        let seen = if locked { Vec::new() } else { self.feeds.hypr.read(cx).value.desktops.clone() };
         let wishes = easel::Wishes { showing, seen };
         if self.wished.as_ref() == Some(&wishes) {
             return;
         }
         match &self.easel {
             Some(easel) => easel.wish(wishes.clone()),
-            None => self.easel = easel::Easel::start(wishes.clone()).map_err(|error| eprintln!("cae: cannot start the background: {error}")).ok(),
+            None => {
+                self.easel = easel::Easel::start(wishes.clone(), self.changed.clone())
+                    .map_err(|error| eprintln!("cae: cannot start the background: {error}"))
+                    .ok();
+            }
         }
         self.wished = Some(wishes);
     }
@@ -141,7 +194,25 @@ pub fn keep(cx: &mut App, feeds: &Feeds) {
             background.follow(cx);
         })
         .detach();
-        Background { feeds: feeds.clone(), asked_for: asked_for(), easel: None, wished: None, clocks: clock::keep(cx, feeds) }
+        let (changed, mut receive) = mpsc::channel(0);
+        cx.spawn(async move |background, cx| {
+            while receive.next().await.is_some() {
+                if background.update(cx, Background::backdrop_changed).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Background {
+            feeds: feeds.clone(),
+            asked_for: asked_for(),
+            easel: None,
+            wished: None,
+            changed,
+            glass_visible: false,
+            hidden: None,
+            clocks: clock::keep(cx, feeds),
+        }
     });
 
     background.update(cx, |background, cx| background.follow(cx));

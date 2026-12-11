@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use cae_core::{config, gpus, machine};
+use cae_core::{config, machine};
 use gpui::{
     AnyElement, AppContext, Bounds, Context, FontWeight, Hsla, IntoElement, PathBuilder, Pixels, Render, SharedString, Styled, Window,
     canvas, div, point, prelude::*, px, relative,
@@ -18,6 +18,7 @@ use super::pane::Reach;
 use crate::theme;
 use crate::ui::dial::{Dial, dial};
 use crate::ui::glyph::glyph;
+use crate::ui::gpu;
 use crate::ui::rsx;
 
 /// How many readings of the network are kept: a minute of them, at the rate
@@ -60,7 +61,6 @@ impl Shown {
 /// What is read on every tick.
 struct Reading {
     cpu_celsius: Option<f64>,
-    gpu: machine::Gpu,
     traffic: machine::Traffic,
 }
 
@@ -68,7 +68,6 @@ pub struct Performance {
     reach: Reach,
     shown: Shown,
     cpu_name: String,
-    gpu_name: String,
     reading: Option<Reading>,
     disks: Vec<machine::Disk>,
     /// Which disk the storage part is about, by where it is mounted.
@@ -84,9 +83,9 @@ impl Performance {
         let every = shown.every;
 
         cx.spawn(async move |page, cx| {
-            let names = cx.background_spawn(async { (machine::cpu_name(), gpus::list().into_iter().next().map(|gpu| gpu.name)) }).await;
+            let name = cx.background_spawn(async { machine::cpu_name() }).await;
             let _ = page.update(cx, |page: &mut Performance, cx| {
-                (page.cpu_name, page.gpu_name) = (names.0, names.1.unwrap_or_default());
+                page.cpu_name = name;
                 cx.notify();
             });
         })
@@ -101,7 +100,7 @@ impl Performance {
                 let mut held = meter.take().unwrap_or_default();
                 let (reading, held) = cx
                     .background_spawn(async move {
-                        let reading = Reading { cpu_celsius: machine::cpu_celsius(), gpu: machine::gpu(), traffic: held.read() };
+                        let reading = Reading { cpu_celsius: machine::cpu_celsius(), traffic: held.read() };
                         (reading, held)
                     })
                     .await;
@@ -145,7 +144,6 @@ impl Performance {
             reach: reach.clone(),
             shown,
             cpu_name: String::new(),
-            gpu_name: String::new(),
             reading: None,
             disks: Vec::new(),
             disk: String::new(),
@@ -163,7 +161,10 @@ impl Performance {
     }
 
     /// The processor, or the graphics card: what it is, how busy, how hot.
-    fn worker(&self, symbol: &'static str, what: &'static str, name: &str, busy: Option<f64>, celsius: Option<f64>) -> gpui::Div {
+    fn worker(
+        &self, symbol: &'static str, what: &'static str, name: String, busy: Option<f64>,
+        celsius: Option<f64>, vram: Option<(u64, u64)>,
+    ) -> gpui::Div {
         // Hot is where a laptop starts to slow itself down to cool off.
         let hot = celsius.is_some_and(|celsius| celsius >= 90.);
         let warmth = (celsius.unwrap_or(0.) / 100.).clamp(0., 1.) as f32;
@@ -173,7 +174,7 @@ impl Performance {
                     <div class="absolute">{dial(busy.unwrap_or(0.), Dial::gauge(px(92.), px(6.)))}</div>
                     <div class="flex flex-col items-center">
                         <div text_size={px(20.)} font_weight={FontWeight::MEDIUM} font_features={theme::tabular()}>
-                            {busy.map_or("--".to_string(), |busy| format!("{}%", busy.round() as i64))}
+                            {busy.map_or_else(|| "—".to_string(), |busy| format!("{}%", busy.round() as i64))}
                         </div>
                     </div>
                 </div>
@@ -182,10 +183,13 @@ impl Performance {
                         <div text_color={theme::text_dim()}>{glyph(symbol, px(18.))}</div>
                         {what}
                     </div>
-                    <div class="truncate" text_size={px(12.)} text_color={theme::text_dim()}>{SharedString::from(name.to_string())}</div>
+                    <div class="truncate" text_size={px(12.)} text_color={theme::text_dim()}>{SharedString::from(name)}</div>
                     <div class="flex items-center gap-[8px] pt-[6px]" text_size={px(12.)} text_color={if hot { theme::alert() } else { theme::text_dim() }}>
                         {glyph(if hot { "thermometer_alert" } else { "thermometer" }, px(16.))}
                         <div font_features={theme::tabular()}>{self.degrees(celsius)}</div>
+                        {...vram.map(|memory| rsx! {
+                            <div class="flex-1 text-right" font_features={theme::tabular()} text_color={theme::text_dim()}>{gpu::vram(memory)}</div>
+                        })}
                     </div>
                     <div class="flex-none h-[5px] rounded-full overflow-hidden" bg={theme::white(0.07)}>
                         <div class="h-full rounded-full" w={relative(warmth)} bg={if hot { theme::alert() } else { theme::white(0.45) }} />
@@ -380,15 +384,16 @@ impl Render for Performance {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let system = &self.reach.feeds.system.read(cx).value;
         let reading = self.reading.as_ref();
-        let has_gpu = self.shown.gpu && (system.gpu.is_some() || !self.gpu_name.is_empty());
+        let has_gpu = self.shown.gpu && gpu::visible(system);
         let down_rule = || rsx! { <div class="flex-none w-[1px] h-full" bg={theme::white(0.06)} /> };
 
         let workers: Vec<AnyElement> = [
-            self.shown.cpu.then(|| self.worker("memory", "Processor", &self.cpu_name, Some(system.cpu), reading.and_then(|reading| reading.cpu_celsius))),
-            has_gpu.then(|| {
-                let gpu = reading.map(|reading| reading.gpu.clone()).unwrap_or_default();
-                self.worker("desktop_windows", "Graphics", &self.gpu_name, gpu.busy.or(system.gpu), gpu.celsius)
-            }),
+            self.shown.cpu.then(|| self.worker(
+                "memory", "Processor", self.cpu_name.clone(), Some(system.cpu), reading.and_then(|reading| reading.cpu_celsius), None,
+            )),
+            has_gpu.then(|| self.worker(
+                "desktop_windows", "Graphics", gpu::monitored(system), system.gpu, system.gpu_celsius, system.gpu_vram,
+            )),
         ]
         .into_iter()
         .flatten()

@@ -1,4 +1,4 @@
-//! The helix as a model: two backbones of beads, the base pairs between
+//! The helix as a model: two continuous strands, the base pairs between
 //! them, and dust in the air around it, seen through a lens.
 //!
 //! Worked out here, on the processor, a frame at a time: a few hundred
@@ -33,9 +33,10 @@ pub struct Shape {
     pub from: [f32; 4],
     /// The other end, the same.
     pub to: [f32; 4],
-    /// The colour at `from`, and what kind of shape this is.
+    /// The colour at `from`, or a ribbon's projected normal and depth light.
+    /// The fourth component always identifies the primitive.
     pub first: [f32; 4],
-    /// The colour at `to`, and how strongly the shape is drawn.
+    /// The same for `to`, with intensity or the strand index in w.
     pub second: [f32; 4],
 }
 
@@ -45,7 +46,7 @@ pub mod kind {
     pub const BALL: f32 = 0.;
     /// A lit rod in two colours, one from each end, parted in the middle.
     pub const PAIR: f32 = 1.;
-    /// A lit rod in one colour.
+    /// One span of a continuous ribbon.
     pub const LINK: f32 = 2.;
     /// A soft disc of light, unlit.
     pub const MOTE: f32 = 3.;
@@ -53,7 +54,7 @@ pub mod kind {
 
 /// As many shapes as there can ever be in a frame: what is sent to the card
 /// is room for this many, whatever a frame has.
-pub const MOST: usize = 1024;
+pub const MOST: usize = ((2 * REACH + 1) * 3 + 2 * REACH * STEPS * 2) as usize + MOTES as usize;
 
 // The molecule, in units of its own radius.
 const RISE: f32 = 0.34;
@@ -61,9 +62,12 @@ const TWIST: f32 = TAU / 10.5;
 /// How far round the second backbone is from the first across a pair: less
 /// than half a turn, so the grooves either side are a narrow and a wide one.
 const GROOVE: f32 = 0.42 * TAU;
-const BALL: f32 = 0.155;
-const LINK: f32 = 0.1;
-const PAIR: f32 = 0.07;
+const BALL: f32 = 0.098;
+const LINK: f32 = 0.068;
+const PAIR: f32 = 0.039;
+/// Adjacent spans share endpoints and projected normals. Five samples
+/// per rung keep the silhouette smooth while remaining one instanced draw.
+const STEPS: i32 = 5;
 /// Enough pairs either side of the middle to run off both ends of any
 /// screen at any angle; what does not reach the screen is dropped.
 const REACH: i32 = 64;
@@ -71,36 +75,36 @@ const REACH: i32 = 64;
 const TURN_SECONDS: f64 = 30.;
 
 // The lens.
-const FIELD_OF_VIEW: f32 = 0.52;
+const FIELD_OF_VIEW: f32 = 0.348;
 /// How far the middle of the helix is from the eye, in radii.
-const DISTANCE: f32 = 15.;
+const DISTANCE: f32 = 18.5;
 /// Nothing nearer than this is drawn.
 const NEAREST: f32 = 1.5;
 /// How blurred a shape is for each radius it lies in front of the middle,
 /// and behind it, in pixels, and the most it can be. More behind than in
 /// front: the far end is what a camera's eye would lose first, and it is
 /// where the helix, seen at a slant, is thickest with parts.
-const BLUR_IN_FRONT: f32 = 9.;
-const BLUR_BEHIND: f32 = 16.;
-const MOST_BLUR: f32 = 64.;
+const BLUR_IN_FRONT: f32 = 8.0;
+const BLUR_BEHIND: f32 = 9.0;
+const MOST_BLUR: f32 = 24.;
 
 // Where it lies: the axis leans up to the right, and its right-hand end is
 // turned away into the distance.
-const LEAN: f32 = -0.33;
-const YAW: f32 = -0.38;
+const LEAN: f32 = -0.39;
+const YAW: f32 = -0.155;
 /// Where the middle of the helix is, as a share of the screen from its
 /// centre: a little right of it and a little high.
 const SHIFT: (f32, f32) = (0.04, -0.03);
 
 // The air.
-const MOTES: u32 = 34;
+const MOTES: u32 = 98;
 const MOTE_NEAR: f32 = 4.;
 const MOTE_FAR: f32 = 30.;
 
 /// Colour lost to the dark with distance: from here, up to this much.
-const FOG_FROM: f32 = 15.5;
-const FOG_TO: f32 = 21.;
-const FOG_MOST: f32 = 0.9;
+const FOG_FROM: f32 = DISTANCE - 1.;
+const FOG_TO: f32 = DISTANCE + 3.7;
+const FOG_MOST: f32 = 0.81;
 
 /// What the background is told about the helix: where its axis crosses the
 /// screen, so that the light it throws lies along it.
@@ -116,6 +120,8 @@ pub struct Axis {
 pub struct Helix {
     shapes: Vec<Shape>,
     order: Vec<(f32, u32)>,
+    last: Option<((u32, u32), f64, Colours)>,
+    axis: Axis,
 }
 
 impl Helix {
@@ -123,23 +129,28 @@ impl Helix {
     /// `size` pixels: its shapes from the farthest to the nearest, and its
     /// axis.
     pub fn frame(&mut self, size: (u32, u32), time: f64, colours: &Colours) -> (impl ExactSizeIterator<Item = &Shape>, Axis) {
-        let lens = Lens::new(size);
-        let spin = ((time / TURN_SECONDS).fract() * f64::from(TAU)) as f32;
-        let palette = Palette::new(colours);
+        // Outputs of the same size presented on the same tick share the
+        // projected geometry. Only one pose is retained.
+        let key = (size, time, *colours);
+        if self.last != Some(key) {
+            let lens = Lens::new(size);
+            let spin = ((time / TURN_SECONDS).fract() * f64::from(TAU)) as f32;
+            let palette = Palette::new(colours);
+            self.shapes.clear();
+            self.order.clear();
+            self.molecule(&lens, spin, &palette);
+            self.dust(&lens, time, &palette);
 
-        self.shapes.clear();
-        self.order.clear();
-        self.molecule(&lens, spin, &palette);
-        self.dust(&lens, time, &palette);
-
-        // Farthest first: each shape is laid over whatever is behind it.
-        // They were made in nearly that order already, which a stable sort
-        // finds and keeps rather than sorting again; depths are all
-        // positive, and a positive float's bits sort as the float does.
-        self.order.sort_by_key(|(depth, _)| std::cmp::Reverse(depth.to_bits()));
-        self.order.truncate(MOST);
+            // Sort small keys in place. The index breaks equal-depth ties
+            // deterministically without a scratch allocation per frame.
+            self.order.sort_unstable_by_key(|&(depth, index)| (std::cmp::Reverse(depth.to_bits()), index));
+            debug_assert!(self.order.len() <= MOST);
+            self.order.truncate(MOST);
+            self.axis = lens.axis();
+            self.last = Some(key);
+        }
         let shapes = &self.shapes;
-        (self.order.iter().map(move |(_, at)| &shapes[*at as usize]), lens.axis())
+        (self.order.iter().map(move |(_, at)| &shapes[*at as usize]), self.axis)
     }
 
     fn keep(&mut self, depth: f32, shape: Shape, lens: &Lens) {
@@ -151,35 +162,38 @@ impl Helix {
 
     fn molecule(&mut self, lens: &Lens, spin: f32, palette: &Palette) {
         let Some((nearest, farthest)) = lens.pairs_in_view() else { return };
-        // Round the axis by one pair's twist at a time, rather than a sine
-        // and a cosine for every bead: the same angles, a few multiplies
-        // apiece. From the far end to the near one, which is nearly the
-        // order they are drawn in, so the sort after has little to do.
-        let (twist_cos, twist_sin) = (TWIST.cos(), -TWIST.sin());
-        let (groove_cos, groove_sin) = (GROOVE.cos(), GROOVE.sin());
+        let (step_sin, step_cos) = (-TWIST / STEPS as f32).sin_cos();
+        let (groove_sin, groove_cos) = GROOVE.sin_cos();
         let (mut sin, mut cos) = (farthest as f32 * TWIST + spin).sin_cos();
-        let mut before: Option<([f32; 3], [f32; 3])> = None;
-        for pair in (nearest..=farthest).rev() {
-            let along = pair as f32 * RISE;
-            let a = lens.place([along, cos, sin]);
-            let b = lens.place([along, cos * groove_cos - sin * groove_sin, sin * groove_cos + cos * groove_sin]);
-            (cos, sin) = (cos * twist_cos - sin * twist_sin, sin * twist_cos + cos * twist_sin);
+        let mut previous = [None, None];
 
-            // The backbones, bead to bead, and the beads themselves.
-            if let Some((was_a, was_b)) = before {
-                for ends in [(was_a, a), (was_b, b)] {
-                    self.rod(lens, palette, trimmed(ends, BALL), LINK, (palette.link, palette.link), kind::LINK);
+        for sample in (nearest * STEPS..=farthest * STEPS).rev() {
+            let along = sample as f32 * (RISE / STEPS as f32);
+            let radial = [(cos, sin), (cos * groove_cos - sin * groove_sin, sin * groove_cos + cos * groove_sin)];
+            let mut ends = [[0.; 3]; 2];
+            for (i, (y, z)) in radial.into_iter().enumerate() {
+                let at = lens.place([along, y, z]);
+                ends[i] = at;
+                let here = lens.ribbon(at, y, z);
+                if let (Some((from, head, depth)), Some((to, tail, current))) = (previous[i], here) {
+                    let span = Shape { from, to, first: with(head, kind::LINK), second: with(tail, i as f32) };
+                    self.keep((depth + current) * 0.5, span, lens);
+                }
+                previous[i] = here;
+            }
+            if sample % STEPS == 0 {
+                let [a, b] = ends;
+                self.rod(lens, palette, trimmed((a, b), BALL * 0.72), PAIR, palette.bases(sample / STEPS), kind::PAIR);
+                for at in ends {
+                    let glass = mix(palette.backbone, palette.hot, 0.44);
+                    let pearl = palette.fog(glass, at[2]);
+                    if let Some(ball) = lens.ball(at, BALL, pearl, kind::BALL, 1.) {
+                        // Keep the joint above its own foreshortened ribbon at a bend.
+                        self.keep(at[2] - BALL - 2. * TWIST / STEPS as f32, ball, lens);
+                    }
                 }
             }
-            before = Some((a, b));
-            for at in [a, b] {
-                let Some(ball) = lens.ball(at, BALL, palette.fog(palette.backbone, at[2]), kind::BALL, 1.) else { continue };
-                self.keep(at[2], ball, lens);
-            }
-
-            // The pair between them, in the two colours of its bases, the
-            // way round each of them happens to be on its strand.
-            self.rod(lens, palette, trimmed((a, b), BALL), PAIR, palette.bases(pair), kind::PAIR);
+            (cos, sin) = (cos * step_cos - sin * step_sin, sin * step_cos + cos * step_sin);
         }
     }
 
@@ -209,11 +223,13 @@ impl Helix {
             let drift = (time * f64::from(speed)) as f32;
             let x = wrap(roll(2) * span.0 + drift * span.0 * 0.6, span.0) - span.0 / 2.;
             let y = wrap(roll(3) * span.1 - drift * span.1 * 0.25, span.1) - span.1 / 2.;
-            let radius = 0.04 + 0.08 * roll(5);
-            let strength = 0.12 + 0.3 * roll(6);
+            let radius = 0.004 + 0.021 * roll(5);
+            let strength = 0.13 + 0.63 * roll(6);
             let colour = if roll(8) < 0.3 { palette.hot } else { palette.backbone };
             let at = [x, y, depth];
-            let Some(shape) = lens.ball(at, radius, colour, kind::MOTE, strength) else { continue };
+            let Some(mut shape) = lens.ball(at, radius, colour, kind::MOTE, strength) else { continue };
+            shape.from[3] *= if mote % 5 == 0 { 0.82 } else { 0.11 };
+            shape.to = shape.from;
             self.keep(depth, shape, lens);
         }
     }
@@ -222,7 +238,6 @@ impl Helix {
 /// The colours of the parts, each out of the three it is given.
 struct Palette {
     backbone: [f32; 3],
-    link: [f32; 3],
     hot: [f32; 3],
     /// The two kinds of pair, each two bases.
     pairs: [([f32; 3], [f32; 3]); 2],
@@ -235,7 +250,6 @@ impl Palette {
         let Colours { deep, primary, hot } = *colours;
         Palette {
             backbone: primary,
-            link: mix(primary, deep, 0.35),
             hot,
             pairs: [(hot, mix(deep, primary, 0.4)), (mix(primary, hot, 0.55), mix(primary, deep, 0.15))],
             dark: dark_of(colours),
@@ -276,7 +290,7 @@ struct Lens {
 impl Lens {
     fn new((width, height): (u32, u32)) -> Lens {
         let size = (width.max(1) as f32, height.max(1) as f32);
-        let focal = size.1 / (2. * (FIELD_OF_VIEW / 2.).tan());
+        let focal = size.0.min(size.1) / (2. * (FIELD_OF_VIEW / 2.).tan());
         let (sin_yaw, cos_yaw) = YAW.sin_cos();
         // On a screen taller than it is wide the helix stands up, or it would
         // cross the narrow way and leave most of the screen empty.
@@ -305,6 +319,20 @@ impl Lens {
         ]
     }
 
+    /// Project the analytical tangent through the same perspective lens
+    /// as the centreline. The two adjoining quads meet at an identical edge.
+    fn ribbon(&self, at: [f32; 3], y: f32, z: f32) -> Option<([f32; 4], [f32; 3], f32)> {
+        let point = self.point(at, LINK)?;
+        let [a, b, c] = self.turn;
+        let tangent = |i: usize| (RISE / TWIST) * a[i] - z * b[i] + y * c[i];
+        let dz = tangent(2) / at[2];
+        let dx = tangent(0) - at[0] * dz;
+        let dy = tangent(1) - at[1] * dz;
+        let inverse = 1. / (dx * dx + dy * dy).max(0.00001).sqrt();
+        let depth = ((at[2] - FOG_FROM) / (FOG_TO - FOG_FROM)).clamp(0., 1.);
+        Some((point, [-dy * inverse, dx * inverse, 1. - depth * FOG_MOST], at[2]))
+    }
+
     /// Where a point of the eye's space lands, how big `radius` is there,
     /// and how blurred: one end of a shape.
     fn point(&self, [x, y, z]: [f32; 3], radius: f32) -> Option<[f32; 4]> {
@@ -313,7 +341,8 @@ impl Lens {
         }
         let scale = self.focal / z;
         let behind = z - DISTANCE;
-        let blur = (if behind > 0. { behind * BLUR_BEHIND } else { -behind * BLUR_IN_FRONT }).min(MOST_BLUR);
+        let unfocused = (behind.abs() - 0.45).max(0.);
+        let blur = (unfocused * if behind > 0. { BLUR_BEHIND } else { BLUR_IN_FRONT }).min(MOST_BLUR);
         Some([self.size.0 / 2. + x * scale, self.size.1 / 2. + y * scale, radius * scale, blur])
     }
 
@@ -325,7 +354,7 @@ impl Lens {
     /// Whether any of `shape`, its blur and its glow included, reaches the
     /// screen.
     fn shows(&self, shape: &Shape) -> bool {
-        let reach = |end: [f32; 4]| 2.2 * end[2] + end[3];
+        let reach = |end: [f32; 4]| 2.2 * end[2] + end[3] + 1.5;
         let margin = reach(shape.from).max(reach(shape.to));
         let low = (shape.from[0].min(shape.to[0]) - margin, shape.from[1].min(shape.to[1]) - margin);
         let high = (shape.from[0].max(shape.to[0]) + margin, shape.from[1].max(shape.to[1]) + margin);
@@ -454,6 +483,30 @@ mod tests {
         for shape in frame(&mut helix, (1920, 1200), 7.) {
             assert!(lens.shows(&shape), "{shape:?} is off the screen");
             assert!(shape.from.iter().chain(&shape.to).all(|number| number.is_finite()));
+        }
+    }
+
+    #[test]
+    fn both_strands_join_without_gaps_in_projection() {
+        let mut helix = Helix::default();
+        for size in [(1920, 1200), (1080, 1920), (5120, 1440)] {
+            for time in [0., 2.5, 6., 11., 18., 25.] {
+                let shapes = frame(&mut helix, size, time);
+                for strand in [0., 1.] {
+                    let spans = shapes.iter().filter(|s| s.first[3] == kind::LINK && s.second[3] == strand);
+                    let mut matched = 0;
+                    for span in spans {
+                        let [x, y, ..] = span.to;
+                        if x < 1. || y < 1. || x >= size.0 as f32 - 1. || y >= size.1 as f32 - 1. {
+                            continue;
+                        }
+                        let next = shapes.iter().find(|s| s.first[3] == kind::LINK && s.second[3] == strand && s.from == span.to).unwrap();
+                        assert_eq!(span.second[..3], next.first[..3]);
+                        matched += 1;
+                    }
+                    assert!(matched > 10 * STEPS);
+                }
+            }
         }
     }
 

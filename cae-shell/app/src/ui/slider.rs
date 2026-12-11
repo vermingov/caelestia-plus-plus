@@ -7,15 +7,17 @@ use std::time::Duration;
 
 use gpui::{
     App, Bounds, DispatchPhase, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Styled, Window, canvas, div, prelude::*, px, relative,
+    Styled, Window, canvas, div, glass_background, point, prelude::*, px, relative,
 };
 
 use crate::theme;
 use crate::ui::controls::thumb;
 use crate::ui::rsx;
 
-/// The thumb, and so how far in from each end of the track its middle stops.
-const THUMB: Pixels = px(12.);
+/// The thumb overhangs its track at the ends. Preserve the pointer travel
+/// and vertical hit area independently of the width of the lens.
+const INSET: Pixels = px(6.);
+const THUMB: Pixels = px(22.);
 
 /// What a slider has to remember from one frame to the next. Lives in the
 /// panel that owns the slider, because the slider itself is rebuilt every
@@ -66,13 +68,15 @@ pub fn slider(
             }
         };
 
+        // Include the ends of the lens without reaching into adjacent rows.
+        let target = Bounds::from_corners(
+            point(travel.left() - THUMB / 2., travel.top() - INSET),
+            point(travel.right() + THUMB / 2., travel.bottom() + INSET),
+        );
         window.on_mouse_event({
             let (slide, put) = (slide.clone(), put.clone());
             move |event: &MouseDownEvent, phase, window, cx| {
-                // Anywhere on the row counts, not only on the five pixels of
-                // track: the row is the target, the track is the picture.
-                let on_row = travel.dilate(THUMB / 2.).contains(&event.position);
-                if phase == DispatchPhase::Bubble && event.button == MouseButton::Left && on_row {
+                if phase == DispatchPhase::Bubble && event.button == MouseButton::Left && target.contains(&event.position) {
                     slide.dragging.set(true);
                     put(event.position.x, window, cx);
                 }
@@ -110,22 +114,18 @@ pub fn slider(
 
     rsx! {
         <div class="relative flex flex-none items-center h-[16px] cursor-pointer">
-            <div class="flex-1 h-[5px] rounded-full" bg={theme::glass_well()} shadow={theme::edge(0.1)}>
-                <div class="h-full rounded-full" w={relative(along)} bg={theme::accent()} />
+            <div class="flex-1 h-[7px] rounded-full" bg={theme::glass_well()}>
+                <div class="h-full rounded-full" w={relative(along)} bg={glass_background(theme::accent(), theme::accent_tint(0.77), 0.65)} />
             </div>
-            // The thumb's middle travels between the two points where its
-            // edge meets an end of the track, so the box it moves in is the
-            // track less half a thumb at each end.
-            <div class="absolute h-full" left={THUMB / 2.} right={THUMB / 2.}>
+            <div class="absolute h-full" left={INSET} right={INSET}>
                 <canvas
                     class="absolute size-full"
                     prepaint={|_, _, _| ()}
                     paint={move |travel, _, window, _| listen(travel, window)}
                 />
                 <div
-                    class="absolute rounded-full"
-                    size={THUMB}
-                    top={px(2.)}
+                    class="absolute h-full rounded-full"
+                    w={THUMB}
                     left={relative(along)}
                     ml={-THUMB / 2.}
                     bg={thumb()}

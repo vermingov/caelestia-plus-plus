@@ -1,6 +1,7 @@
 //! What the machine is made of and how hard it is working, for the page of
-//! the dashboard that says so: the processor and the graphics card by name
-//! and by temperature, the disks, and the traffic on the network.
+//! the dashboard that says so: the processor by name and by temperature,
+//! the disks, and the traffic on the network. The selected graphics card
+//! and all of its measurements come from the shared system snapshot.
 //!
 //! All of it is the kernel's, read from files. The bar's own readouts
 //! (`system`) are what it needs every second for as long as the desktop is
@@ -50,41 +51,6 @@ pub fn cpu_celsius() -> Option<f64> {
         let sensor = sensors.iter().find(|sensor| read(sensor.join("name")).as_deref() == Some(*wanted))?;
         number(sensor.join("temp1_input")).map(|millidegrees| millidegrees / 1000.)
     })
-}
-
-/// The graphics card the kernel lists first with a render node, which on a
-/// machine with two is the one the desktop is drawn on.
-fn first_card() -> Option<PathBuf> {
-    entries("/sys/class/drm").into_iter().find(|card| {
-        let name = card.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-        name.starts_with("card") && !name.contains('-') && card.join("device/gpu_busy_percent").exists()
-    })
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Gpu {
-    /// 0 to 100, where the driver says.
-    pub busy: Option<f64>,
-    pub celsius: Option<f64>,
-}
-
-/// Mesa's drivers say in sysfs. NVIDIA's own says only to its own tool,
-/// which is asked where there is no card that does.
-pub fn gpu() -> Gpu {
-    if let Some(card) = first_card() {
-        let sensor = entries(&card.join("device/hwmon").to_string_lossy()).into_iter().next();
-        return Gpu {
-            busy: number(card.join("device/gpu_busy_percent")),
-            celsius: sensor.and_then(|sensor| number(sensor.join("temp1_input"))).map(|millidegrees| millidegrees / 1000.),
-        };
-    }
-    let asked = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"])
-        .output();
-    let Ok(said) = asked else { return Gpu::default() };
-    let said = String::from_utf8_lossy(&said.stdout);
-    let mut fields = said.lines().next().unwrap_or_default().split(',').map(|field| field.trim().parse::<f64>().ok());
-    Gpu { busy: fields.next().flatten(), celsius: fields.next().flatten() }
 }
 
 #[derive(Clone, Debug, PartialEq)]

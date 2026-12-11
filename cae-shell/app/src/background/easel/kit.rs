@@ -180,3 +180,19 @@ impl Drop for Kit {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helix_shader_validates_and_matches_the_scene_buffer() {
+        let module = naga::front::wgsl::parse_str(SCENE).unwrap_or_else(|e| panic!("{}", e.emit_to_string(SCENE)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::IMMEDIATES)
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(SCENE)));
+        let scene = module.types.iter().find(|(_, ty)| ty.name.as_deref() == Some("Scene")).unwrap().1;
+        let naga::TypeInner::Struct { span, .. } = &scene.inner else { panic!("Scene must be a struct") };
+        assert_eq!(*span as usize, size_of::<Scene>());
+    }
+}

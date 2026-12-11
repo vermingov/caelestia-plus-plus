@@ -11,13 +11,13 @@ use super::pieces::{Tone, badge, pill, section, slot};
 use crate::ui::glyph::glyph;
 use crate::ui::dial::{Dial, dial};
 use crate::ui::popout::{Hover, Kind};
-use crate::ui::rsx;
+use crate::ui::{gpu, rsx};
 use crate::{actions, theme};
 
-fn stat(name: &'static str, percent: f64, kind: Kind, hover: &Hover) -> impl IntoElement + use<> {
+fn stat(name: &'static str, percent: Option<f64>, kind: Kind, hover: &Hover) -> impl IntoElement + use<> {
     let dial = rsx! {
         <div base={slot(Tone::Plain)} id={name} class="gap-[7px]">
-            {dial(percent, Dial::ring(px(18.), px(2.)))}
+            {dial(percent.unwrap_or_default(), Dial::ring(px(18.), px(2.)))}
             <div class="font-medium" text_size={px(11.)}>{name}</div>
             // Wide enough for "100%" and never narrower: a reading that grows
             // a digit must not push everything to its right along the bar.
@@ -27,7 +27,7 @@ fn stat(name: &'static str, percent: f64, kind: Kind, hover: &Hover) -> impl Int
                 font_features={theme::tabular()}
                 text_color={theme::text()}
             >
-                {format!("{}%", percent.round() as i64)}
+                {percent.map_or_else(|| "—".to_string(), |busy| format!("{}%", busy.round() as i64))}
             </div>
         </div>
     };
@@ -36,18 +36,16 @@ fn stat(name: &'static str, percent: f64, kind: Kind, hover: &Hover) -> impl Int
 
 /// The two separators sit in the gaps beside the dials, outside the buttons.
 pub fn stats(snapshot: &system::Snapshot, metrics: &logo::Stats, hover: &Hover) -> impl IntoElement {
-    let gpu = snapshot.gpu.filter(|_| metrics.gpu);
-    let visible = metrics.cpu || metrics.ram || gpu.is_some();
+    let show_gpu = metrics.gpu && gpu::visible(snapshot);
+    let visible = metrics.cpu || metrics.ram || show_gpu;
     rsx! {
         <div base={section()} class="relative">
             {...visible.then(|| rsx! {
                 <div class="absolute w-[1px] h-[14px]" left={-theme::GAP / 2.} top={px(6.)} bg={theme::white(0.14)} />
             })}
-            {...metrics.cpu.then(|| stat("CPU", snapshot.cpu, Kind::Cpu, hover))}
-            {...metrics.ram.then(|| stat("RAM", snapshot.memory, Kind::Memory, hover))}
-            // Only where the driver reports it: a dial stuck at zero is worse
-            // than no dial.
-            {...gpu.map(|gpu| stat("GPU", gpu, Kind::Gpu, hover))}
+            {...metrics.cpu.then(|| stat("CPU", Some(snapshot.cpu), Kind::Cpu, hover))}
+            {...metrics.ram.then(|| stat("RAM", Some(snapshot.memory), Kind::Memory, hover))}
+            {...show_gpu.then(|| stat("GPU", snapshot.gpu, Kind::Gpu, hover))}
             {...visible.then(|| rsx! {
                 <div class="absolute w-[1px] h-[14px]" right={-theme::GAP / 2.} top={px(6.)} bg={theme::white(0.14)} />
             })}

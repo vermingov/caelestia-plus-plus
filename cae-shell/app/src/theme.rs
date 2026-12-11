@@ -49,11 +49,11 @@ pub fn text() -> Hsla {
 }
 
 pub fn text_dim() -> Hsla {
-    white(0.72)
+    white(0.83)
 }
 
 pub fn text_faint() -> Hsla {
-    white(0.55)
+    white(0.68)
 }
 
 /// GPUI paints on the UI thread. Keep converted colours there and check
@@ -130,40 +130,38 @@ pub fn set_glass(value: Glass) -> bool {
     MATERIAL.replace(value) != value
 }
 
-/// Leave enough contrast for text without a blur, and keep the entire
-/// body above Hyprland's 0.6 layer blur threshold, even in Clear.
+/// Body opacity stays above the compositor's layer blur cutoff (0.18).
+/// The shader adds the curved rim and preserves the parent animation's fade.
 fn glass(top: u32, bottom: u32, reflection: f32) -> Background {
     let material = MATERIAL.get();
     let tint = |colour: u32| {
         let mut colour: Hsla = rgba(colour).into();
         colour.a = match material {
             Glass::Opaque => 1.,
-            Glass::Clear => (colour.a - 0.095).max(0.62),
+            Glass::Clear => (colour.a - 0.14).max(0.23),
             Glass::Balanced => colour.a,
-            Glass::Dense => (colour.a + 0.115).min(0.98),
+            Glass::Dense => (colour.a + 0.26).min(0.92),
         };
         colour
     };
     glass_background(tint(top), tint(bottom), reflection)
 }
 
-/// The always-visible bar uses a stronger tint so it needs no live blur.
 pub fn face() -> Background {
-    glass(0x292c37d5, 0x12141bdc, 1.)
+    glass(0x252d437e, 0x0b10248f, 0.98)
 }
 
 pub fn panel() -> Background {
-    glass(0x272b38c5, 0x11151dd1, 0.94)
+    glass(0x25314c70, 0x1013268b, 1.)
 }
 
-/// A clear raised surface inside a tinted pane. Light falls towards the
-/// lower right, leaving the wallpaper and accent visible through the tint.
+/// Raised lenses share the backdrop already blurred by the compositor.
 pub fn glass_tile() -> Background {
-    glass_background(rgba(0xedf2ff19).into(), rgba(0xe4eaff09).into(), 0.64)
+    glass_background(rgba(0xe4f0ff28).into(), rgba(0xa6c8ff0b).into(), 0.54)
 }
 
 pub fn glass_well() -> Background {
-    linear_gradient(180., linear_color_stop(black(0.30), 0.), linear_color_stop(black(0.14), 1.))
+    linear_gradient(180., linear_color_stop(black(0.24), 0.), linear_color_stop(black(0.10), 1.))
 }
 
 pub fn glass_rim() -> Vec<BoxShadow> {
@@ -198,7 +196,7 @@ pub fn thumb_shadow() -> Vec<BoxShadow> {
 }
 
 pub fn pane() -> Background {
-    glass(0x262b38b7, 0x10121cc9, 1.)
+    glass(0x28354d62, 0x0d15247a, 1.)
 }
 
 /// The short blend at the top of a drawer, over the glass and under the
@@ -239,12 +237,12 @@ pub fn hanging_shadows() -> Vec<BoxShadow> {
 /// to be behind it, and with no promise of a blur: the compositor turns that
 /// off on battery.
 pub fn window() -> Background {
-    glass(0x202431c0, 0x0f121dd2, 0.92)
+    glass(0x1d2c486d, 0x0a102582, 1.)
 }
 
 /// The inset navigation shares the window tint, with a lighter leading edge.
 pub fn sidebar() -> Background {
-    glass_background(rgba(0xe8edff1b).into(), rgba(0xc9d2fa0c).into(), 0.9)
+    glass_background(rgba(0xdaedff30).into(), rgba(0x9db7ed14).into(), 0.81)
 }
 
 /// The wide shadow has room to fade on a full-screen surface.
@@ -259,7 +257,7 @@ pub fn compact_pane_shadows() -> Vec<BoxShadow> {
 
 /// A selection moves inside the clipped list.
 pub fn highlight() -> Background {
-    glass_background(accent_tint(0.24), accent_tint(0.12), 0.70)
+    glass_background(accent_tint(0.37), white(0.13), 0.86)
 }
 
 /// Keep the selection inside the thumbnail even at the ends of the strip.

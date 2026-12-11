@@ -26,8 +26,8 @@ pub struct Logo {
 /// trade for something that changes when a person opens Settings.
 pub fn stamp() -> Vec<Option<std::time::SystemTime>> {
     let files = [
-        state_dir().map(|dir| dir.join("prefs.json")),
-        config_dir().map(|dir| dir.join("shell.json")),
+        prefs_file(),
+        shell_file(),
         state_dir().map(|dir| dir.join("wallpaper/path.txt")),
         state_dir().map(|dir| dir.join("scheme.json")),
     ];
@@ -43,10 +43,18 @@ fn config_dir() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(config).join("caelestia"))
 }
 
+pub(crate) fn shell_file() -> Option<std::path::PathBuf> {
+    config_dir().map(|dir| dir.join("shell.json"))
+}
+
 fn state_dir() -> Option<std::path::PathBuf> {
     let home = std::env::var("HOME").ok()?;
     let state = std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{home}/.local/state"));
     Some(std::path::PathBuf::from(state).join("caelestia"))
+}
+
+pub(crate) fn prefs_file() -> Option<std::path::PathBuf> {
+    state_dir().map(|dir| dir.join("prefs.json"))
 }
 
 fn json(path: std::path::PathBuf) -> serde_json::Value {
@@ -250,7 +258,7 @@ pub fn entries_with(bar_entries: Option<&serde_json::Value>, id: &str, enabled: 
 }
 
 pub fn layout() -> Layout {
-    let config = config_dir().map(|dir| json(dir.join("shell.json"))).unwrap_or(serde_json::Value::Null);
+    let config = shell_file().map(json).unwrap_or(serde_json::Value::Null);
     let bar = config.get("bar");
 
     let mut entries: Vec<String> = entries_of(bar.and_then(|bar| bar.get("entries")))
@@ -258,7 +266,7 @@ pub fn layout() -> Layout {
         .filter_map(|(id, enabled)| enabled.then_some(id))
         .collect();
 
-    let prefs = state_dir().map(|dir| json(dir.join("prefs.json"))).unwrap_or(serde_json::Value::Null);
+    let prefs = prefs_file().map(json).unwrap_or(serde_json::Value::Null);
     let pref = |key: &str, default: bool| -> bool {
         prefs.get(key).and_then(serde_json::Value::as_bool).unwrap_or(default)
     };
@@ -459,7 +467,7 @@ pub fn notifs_config() -> NotifsConfig {
 }
 
 pub fn read() -> Logo {
-    let prefs = state_dir().map(|dir| json(dir.join("prefs.json"))).unwrap_or(serde_json::Value::Null);
+    let prefs = prefs_file().map(json).unwrap_or(serde_json::Value::Null);
     let config = config_dir().map(|dir| json(dir.join("shell.json"))).unwrap_or(serde_json::Value::Null);
 
     let string = |value: &serde_json::Value, key: &str| -> String {

@@ -15,6 +15,7 @@ pub mod eggs;
 pub mod features;
 pub mod field;
 pub mod glyph;
+mod gpu;
 pub mod guard;
 pub mod launcher;
 pub mod lock;

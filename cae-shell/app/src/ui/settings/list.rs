@@ -4,13 +4,13 @@ use gpui::{AnyElement, Context, Entity, Focusable, IntoElement, Render, Window, 
 use serde_json::Value;
 
 use super::frame::{Commit, Reach};
-use super::rows::{figure, figure_text, group, leads, page, pressable, row, rule, section_title, step, typed};
+use super::rows::{chosen_mark, figure, figure_text, group, leads, page, pick, press, pressable, row, rule, section_title, step, typed};
 use super::schema::{CLOCK_POSITION, Control, Item, Row, Section};
 use super::store::Source;
 use crate::theme;
 use crate::ui::controls::{segment, switch, warning};
 use crate::ui::field::Field;
-use crate::ui::rsx;
+use crate::ui::{gpu, rsx};
 
 pub struct ListPage {
     reach: Reach,
@@ -21,6 +21,8 @@ pub struct ListPage {
     /// The box for each row that is typed into, by where the row keeps its
     /// value. Made once: a field is somewhere a caret lives.
     fields: Vec<(Source, Entity<Field>)>,
+    gpu_open: bool,
+    reveal_gpu: bool,
 }
 
 impl ListPage {
@@ -50,7 +52,25 @@ impl ListPage {
             .iter()
             .flat_map(|section| section.items)
             .any(|item| matches!(item, Item::Row(Row { at: Source::Knob(_), .. })));
-        let mut page = ListPage { reach: reach.clone(), sections, compositor, fields };
+        if sections.iter().flat_map(|section| section.items).any(|item| matches!(item, Item::Row(Row { control: Control::Gpu, .. }))) {
+            // A new reading doesn't change the list. Only redraw when cards
+            // or the sampler's choice change.
+            let system = &reach.feeds.system.read(cx).value;
+            let mut cards = system.gpus.clone();
+            let mut selected = system.gpu_index;
+            let mut preference = system.gpu_type.clone();
+            let watch = cx.observe(&reach.feeds.system, move |_, feed, cx| {
+                let system = &feed.read(cx).value;
+                if cards != system.gpus || selected != system.gpu_index || preference != system.gpu_type {
+                    cards = system.gpus.clone();
+                    selected = system.gpu_index;
+                    preference.clone_from(&system.gpu_type);
+                    cx.notify();
+                }
+            });
+            cx.on_release(move |_, _| drop(watch)).detach();
+        }
+        let mut page = ListPage { reach: reach.clone(), sections, compositor, fields, gpu_open: false, reveal_gpu: false };
         page.follow(cx);
         page
     }
@@ -101,9 +121,20 @@ impl ListPage {
                         .id("matched-setting")
                         .flex_none()
                         .w_full()
-                        .anchor_scroll(Some(self.reach.anchor.clone()))
-                        .bg(theme::accent_tint(0.10))
-                        .rounded(px(9.))
+                        // The picker borrows the page anchor for its opening
+                        // frame. Keep the search marker on the matched row.
+                        .anchor_scroll((!self.reveal_gpu).then(|| self.reach.anchor.clone()))
+                        .relative()
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(-11.))
+                                .top(px(14.))
+                                .bottom(px(14.))
+                                .w(px(3.))
+                                .rounded(px(1.5))
+                                .bg(theme::accent()),
+                        )
                         .child(line)
                         .into_any_element()
                 } else {
@@ -187,6 +218,59 @@ impl ListPage {
                 }
                 .into_any_element()
             }
+            Control::Gpu => {
+                let system = &self.reach.feeds.system.read(cx).value;
+                let preference = store.get(at).and_then(Value::as_str).unwrap_or(gpu::AUTO).trim();
+                let current = system.gpu_card().filter(|_| system.gpu_type == preference);
+                let (selected, label) = gpu::selection(preference, &system.gpus, current);
+                let option = |index: usize, value: &str, icon: &'static str, name: String| {
+                    let chosen = value == selected;
+                    let slot = if matches!(value, gpu::AUTO | gpu::OFF) { String::new() } else { value.to_owned() };
+                    let value = value.to_string();
+                    rsx! {
+                        <div
+                            base={pick(icon, name, slot, chosen)}
+                            id={("gpu-option", index)}
+                            onClick={cx.listener(move |page, _, _, cx| {
+                                page.gpu_open = false;
+                                page.set(at, value.clone().into(), cx);
+                                cx.notify();
+                            })}
+                        >
+                            {...chosen.then(chosen_mark)}
+                        </div>
+                    }
+                };
+                rsx! {
+                    <div class="flex flex-col flex-none">
+                        <div
+                            base={pressable(line)}
+                            id="gpu-to-monitor"
+                            anchor_scroll={self.reveal_gpu.then(|| self.reach.anchor.clone())}
+                            onClick={cx.listener(|page, _, _, cx| {
+                                page.gpu_open = !page.gpu_open;
+                                page.reveal_gpu = page.gpu_open;
+                                cx.notify();
+                            })}
+                        >
+                            <div class="flex items-center min-w-[0px] gap-[8px]" max_w={gpui::relative(0.60)} text_size={px(13.)} text_color={theme::text()}>
+                                <div class="min-w-[0px] truncate">{label}</div>
+                                {press(if self.gpu_open { "expand_less" } else { "expand_more" }, self.gpu_open)}
+                            </div>
+                        </div>
+                        {...self.gpu_open.then(|| rsx! {
+                            <div class="flex flex-col flex-none gap-[2px] pb-[8px]">
+                                {option(0, gpu::AUTO, "auto_mode", "Auto".into())}
+                                {for (i, card) in system.gpus.iter().enumerate() {
+                                    {option(i + 1, &card.slot, "memory", gpu::model(&system.gpus, card))}
+                                }}
+                                {option(system.gpus.len() + 1, gpu::OFF, "visibility_off", "Off".into())}
+                            </div>
+                        })}
+                    </div>
+                }
+                .into_any_element()
+            }
             Control::Text { .. } => {
                 let field = self.fields.iter().find(|(source, _)| *source == at).map(|(_, field)| field);
                 let Some(field) = field else { return line.into_any_element() };
@@ -198,7 +282,7 @@ impl ListPage {
 }
 
 impl Render for ListPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.compositor && self.reach.store.read(cx).knows_compositor() == Some(false) {
             return rsx! {
                 <div base={page()}>
@@ -224,6 +308,16 @@ impl Render for ListPage {
                 index += 1;
             }
             body.push(rows.into_any_element());
+        }
+
+        // The extra rows change the scroll limit. Queue the scroll from the
+        // expanded layout and repaint once the anchor has resolved.
+        if std::mem::take(&mut self.reveal_gpu) {
+            self.reach.anchor.scroll_to(window, cx);
+            let page = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = page.update(cx, |_, cx| cx.notify());
+            });
         }
 
         rsx! {

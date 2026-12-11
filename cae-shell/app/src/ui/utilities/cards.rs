@@ -358,10 +358,10 @@ fn switch(
         <div
             id={id}
             class="flex flex-1 items-center justify-center h-[44px] cursor-pointer"
-            rounded={px(12.)}
-            bg={if on { theme::accent().into() } else { theme::glass_well() }}
-            text_color={if on { theme::on_accent() } else { theme::text_dim() }}
-            hover={move |style| if on { style.bg(theme::accent_tint(0.87)) } else { style.bg(theme::white(0.13)).text_color(theme::text()) }}
+            rounded={px(22.)}
+            bg={if on { gpui::glass_background(theme::accent(), theme::accent_tint(0.78), 0.96) } else { theme::glass_tile() }}
+            text_color={if on { theme::on_accent() } else { theme::text() }}
+            hover={move |style| if on { style.bg(theme::accent()) } else { style.bg(theme::highlight()) }}
             onClick={pressed}
         >
             {glyph(symbol, px(20.))}

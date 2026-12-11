@@ -1,17 +1,20 @@
 //! The slow half of the bar: numbers that change on their own schedule
 //! rather than in response to anything.
 //!
-//! Everything here is read straight from the kernel's own files. A bar that
-//! shells out to `free`, `nmcli` and `upower` once a second is three process
-//! spawns a second for the life of the session, which is most of what makes
-//! a desktop feel like it is idling badly.
+//! Use kernel files when available. NVIDIA's proprietary driver has its own
+//! reporting tool, kept running only while that card is being monitored.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Serialize;
 
+use crate::gpus::Gpu;
 use crate::volume::{Levels, Volume};
+
+#[path = "gpu_monitor.rs"]
+mod gpu_monitor;
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -30,7 +33,26 @@ pub struct Snapshot {
     pub brightness: Option<i64>,
     /// 0-100, or None where the driver does not report it.
     pub gpu: Option<f64>,
+    /// The native surfaces share the same selection and readings as the bar.
+    /// Keep the legacy webview payload unchanged.
+    #[serde(skip)]
+    pub gpus: Arc<[Gpu]>,
+    #[serde(skip)]
+    pub gpu_type: String,
+    #[serde(skip)]
+    pub gpu_index: Option<usize>,
+    #[serde(skip)]
+    pub gpu_celsius: Option<f64>,
+    /// Used and total VRAM in bytes, where both are known.
+    #[serde(skip)]
+    pub gpu_vram: Option<(u64, u64)>,
     pub network: Network,
+}
+
+impl Snapshot {
+    pub fn gpu_card(&self) -> Option<&Gpu> {
+        self.gpus.get(self.gpu_index?)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -118,7 +140,7 @@ fn read_memory() -> (f64, f64, f64) {
 #[derive(Default)]
 pub struct Found {
     looked: Option<std::time::Instant>,
-    gpu_busy: Option<PathBuf>,
+    graphics: gpu_monitor::Monitor,
     battery: Option<PathBuf>,
     backlight: Option<PathBuf>,
     /// Everything that can say it is supplying power: the mains, and any USB
@@ -135,21 +157,11 @@ impl Found {
             return;
         }
         self.looked = Some(std::time::Instant::now());
-        self.gpu_busy = find_gpu_busy();
+        self.graphics.discover();
         self.battery = first_battery();
         self.backlight = backlight();
         self.supplies = power_supplies();
     }
-}
-
-/// The first card whose driver will say how busy it is. amdgpu and i915 both
-/// do; nvidia does not, and gets nothing rather than a wrong number.
-fn find_gpu_busy() -> Option<PathBuf> {
-    fs::read_dir("/sys/class/drm")
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|card| card.path().join("device/gpu_busy_percent"))
-        .find(|path| path.is_file())
 }
 
 /// Everything that can be plugged in, which is not the battery itself.
@@ -193,12 +205,6 @@ pub fn nudge_brightness(delta: i64) {
     let _ = std::process::Command::new("brightnessctl")
         .args(["set", &format!("{}%{sign}", delta.abs())])
         .status();
-}
-
-/// How busy the GPU is, from the file found earlier.
-fn read_gpu(found: &Found) -> Option<f64> {
-    let busy = fs::read_to_string(found.gpu_busy.as_ref()?).ok()?;
-    Some(busy.trim().parse::<f64>().ok()?.clamp(0.0, 100.0))
 }
 
 fn first_battery() -> Option<PathBuf> {
@@ -318,7 +324,7 @@ impl Sampler {
         self.previous = now;
 
         let (memory, used, total_gb) = read_memory();
-        Snapshot {
+        let mut snapshot = Snapshot {
             cpu: if total > 0.0 { (busy / total * 100.0).clamp(0.0, 100.0) } else { 0.0 },
             memory,
             memory_used_gb: used,
@@ -327,9 +333,11 @@ impl Sampler {
             volume: levels.volume.clone(),
             microphone: levels.microphone.clone(),
             brightness: read_brightness(&self.found),
-            gpu: read_gpu(&self.found),
             network: read_network(),
-        }
+            ..Snapshot::default()
+        };
+        self.found.graphics.read(&mut snapshot);
+        snapshot
     }
 }
 
@@ -386,7 +394,9 @@ mod tests {
 
     #[test]
     fn gpu_busy_is_a_percentage_or_nothing() {
-        if let Some(busy) = read_gpu(&found()) {
+        let mut snapshot = Snapshot::default();
+        found().graphics.read(&mut snapshot);
+        if let Some(busy) = snapshot.gpu {
             assert!((0.0..=100.0).contains(&busy), "gpu was {busy}");
         }
     }

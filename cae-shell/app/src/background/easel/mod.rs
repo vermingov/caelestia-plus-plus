@@ -1,12 +1,12 @@
 //! What draws the desktop's background: a helix that turns, or a picture.
 //!
 //! GPUI draws rectangles, text and paths. The helix is a scene of a few
-//! hundred lit shapes sixty times a second, and a picture the size of a
+//! hundred lit shapes at the display's refresh rate, and a picture the size of a
 //! screen is one it would keep a second copy of in memory for as long as it
 //! was shown. So the background has a Wayland connection and a surface of
 //! its own, under everything, and is drawn there on Vulkan directly. On a
-//! thread of its own: it shares nothing with the interface but what it is
-//! told to show.
+//! thread of its own. Only a small thumbnail of the picture travels back to
+//! the interface for the glass.
 //!
 //! It costs what it is seen to cost. A frame of the helix is drawn only
 //! when the compositor has shown the last one and asked for another — which
@@ -28,6 +28,7 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use futures::channel::mpsc::Sender;
 use wayland_client::protocol::wl_compositor;
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1;
@@ -69,11 +70,6 @@ const QUICK_FALLS: u32 = 5;
 /// rather than the last one again.
 const LASTED: Duration = Duration::from_secs(30);
 
-/// The least time between two frames on one screen. A screen faster than
-/// sixty frames a second is drawn on every other time it asks, or every
-/// third: the helix is slow, and each frame past sixty is work nobody sees.
-const QUICKEST: Duration = Duration::from_millis(12);
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Showing {
     Helix(Colours),
@@ -89,10 +85,30 @@ pub struct Wishes {
     pub seen: Vec<String>,
 }
 
+pub(super) type Thumbnail = (f32, Vec<u8>);
+
+pub(super) enum Backdrop {
+    Picture(Thumbnail),
+    Clear,
+}
+
 struct Told {
     /// Shared rather than copied: the thread reads them for every frame.
     wishes: Arc<Wishes>,
+    generation: u64,
+    backdrop: Option<Backdrop>,
+    changed: Sender<()>,
     stop: bool,
+}
+
+impl Told {
+    fn publish(&mut self, backdrop: Backdrop) {
+        if !self.stop {
+            // Only the latest result needs to survive until the UI wakes.
+            self.backdrop = Some(backdrop);
+            let _ = self.changed.try_send(());
+        }
+    }
 }
 
 /// The background, for as long as this is kept.
@@ -102,17 +118,27 @@ pub struct Easel {
 }
 
 impl Easel {
-    pub fn start(wishes: Wishes) -> std::io::Result<Easel> {
+    pub fn start(wishes: Wishes, changed: Sender<()>) -> std::io::Result<Easel> {
         let (wake, woken) = UnixStream::pair()?;
         woken.set_nonblocking(true)?;
-        let told = Arc::new(Mutex::new(Told { wishes: Arc::new(wishes), stop: false }));
+        let told = Arc::new(Mutex::new(Told { wishes: Arc::new(wishes), generation: 0, backdrop: None, changed, stop: false }));
         let heard = told.clone();
         std::thread::Builder::new().name("background".to_string()).spawn(move || keep_running(&heard, woken))?;
         Ok(Easel { told, wake })
     }
 
     pub fn wish(&self, wishes: Wishes) {
-        self.tell(|told| told.wishes = Arc::new(wishes));
+        self.tell(|told| {
+            if wishes.showing != told.wishes.showing {
+                told.generation = told.generation.wrapping_add(1);
+                told.backdrop = None;
+            }
+            told.wishes = Arc::new(wishes);
+        });
+    }
+
+    pub(super) fn take_backdrop(&self) -> Option<Backdrop> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner).backdrop.take()
     }
 
     fn tell(&self, change: impl FnOnce(&mut Told)) {
@@ -151,10 +177,35 @@ impl Turning {
     }
 }
 
+/// Each output has its own frame callback. A resize or recolour may require
+/// a still while the previous callback is pending or the desktop is hidden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Frame {
+    Wait,
+    Still,
+    Animate,
+}
+
+fn next_frame(visible: bool, pending: bool, changed: bool) -> Frame {
+    if visible && !pending {
+        Frame::Animate
+    } else if changed {
+        Frame::Still
+    } else {
+        Frame::Wait
+    }
+}
+
 /// `picture` cut to fill `size` exactly: scaled until it covers, and what
 /// hangs over the edges taken off evenly.
 fn cut(picture: &image::DynamicImage, (width, height): (u32, u32)) -> image::RgbaImage {
     picture.resize_to_fill(width, height, image::imageops::FilterType::CatmullRom).into_rgba8()
+}
+
+fn thumbnail(picture: &image::DynamicImage) -> Thumbnail {
+    let aspect = picture.width() as f32 / picture.height().max(1) as f32;
+    let rgba = picture.thumbnail_exact(gpui::GLASS_WIDTH, gpui::GLASS_HEIGHT).into_rgba8();
+    (aspect, rgba.into_raw())
 }
 
 /// What the thread keeps between one frame and the next.
@@ -165,6 +216,8 @@ struct Work {
     helix: Helix,
     /// What was shown last time round, to know what is new this time.
     shown: Option<Showing>,
+    backdrop: Option<Backdrop>,
+    needs_thumbnail: bool,
     turning: Turning,
     /// When one picture began taking over from another, until it has.
     changing_since: Option<Instant>,
@@ -178,6 +231,7 @@ impl Work {
         let new = self.shown.as_ref() != Some(&wishes.showing);
         let another_kind = self.shown.as_ref().map(std::mem::discriminant) != Some(std::mem::discriminant(&wishes.showing));
         if another_kind {
+            self.turning.rest();
             // A picture was cut for the screen, and is not the helix's.
             desk.screens.iter_mut().filter_map(|screen| screen.sheet.as_mut()).for_each(|sheet| sheet.resized = true);
         }
@@ -195,35 +249,30 @@ impl Work {
     /// compositor is ready for one, and a still wherever there is something
     /// new to show: a new size, or new colours.
     fn show_helix(&mut self, desk: &mut Desk, wishes: &Wishes, colours: &Colours, recoloured: bool) -> Result<(), String> {
-        let now = Instant::now();
-        let moving = desk.screens.iter().any(|screen| screen.sheet.is_some() && wishes.seen.contains(&screen.name));
-        let time = if moving { self.turning.on(now) } else { self.turning.elapsed };
-        if !moving {
-            self.turning.rest();
-        }
-
+        // Share a single pose across outputs ready together. A buffer
+        // release or unrelated event alone never advances the animation.
+        let mut time = None;
+        let mut moving = false;
         for screen in &mut desk.screens {
             let Some(sheet) = screen.sheet.as_mut().filter(|sheet| sheet.size != (0, 0)) else { continue };
+            let visible = wishes.seen.contains(&screen.name);
+            moving |= visible;
             let resized = std::mem::take(&mut sheet.resized);
+            let frame = next_frame(visible, sheet.asked, resized || recoloured);
+            if frame == Frame::Wait {
+                continue;
+            }
             if resized {
                 // Every pixel the screen has: the middle of the helix is in
                 // focus, and sharp is what makes the rest read as blurred.
                 let pixels = sheet.pixels(screen.scale);
                 self.fit(sheet, pixels, &desk.compositor, desk.dmabuf.as_ref().filter(|_| desk.takes_plain))?;
             }
-            let turning = moving && wishes.seen.contains(&screen.name);
-            let wanted = resized || recoloured || (turning && !sheet.asked);
-            if !wanted {
-                continue;
-            }
-            if !resized && !recoloured && sheet.drawn.is_some_and(|drawn| now.duration_since(drawn) < QUICKEST) {
-                // A screen faster than the helix needs: skip this refresh,
-                // and ask to be told of the next.
-                sheet.ask(&self.queue, screen.global);
-                sheet.surface.commit();
-                continue;
-            }
-            self.paint_helix(sheet, screen.global, time, colours, turning);
+            let pose = if frame == Frame::Animate { *time.get_or_insert_with(|| self.turning.on(Instant::now())) } else { self.turning.elapsed };
+            self.paint_helix(sheet, screen.global, pose, colours, frame == Frame::Animate);
+        }
+        if !moving {
+            self.turning.rest();
         }
         Ok(())
     }
@@ -252,6 +301,12 @@ impl Work {
                 asked.set(true);
             }
         });
+        // If a mapped surface has no free buffer yet, let the compositor
+        // pace the retry. A first frame still needs the timer to get mapped.
+        if turning && painted == Painted::NotNow && !asked.get() && sheet.drawn.is_some() {
+            sheet.ask(&self.queue, global);
+            asked.set(true);
+        }
         self.again = sooner(self.again, keep_track(sheet, painted, asked.get()));
     }
 
@@ -305,7 +360,7 @@ impl Work {
             let (surface, queue, global) = (&sheet.surface, &self.queue, screen.global);
             let asked = std::cell::Cell::new(false);
             let painted = self.painter.paint_picture(canvas, eased, || {
-                if changing {
+                if changing && !sheet.asked {
                     surface.frame(queue, global);
                     asked.set(true);
                 }
@@ -332,9 +387,14 @@ impl Work {
             Ok(picture) => picture,
             Err(error) => {
                 eprintln!("cae: the background: {}: {error}", path.display());
+                self.backdrop = Some(Backdrop::Clear);
+                self.needs_thumbnail = true;
                 return false;
             }
         };
+        if std::mem::take(&mut self.needs_thumbnail) {
+            self.backdrop = Some(Backdrop::Picture(thumbnail(&picture)));
+        }
         for canvas in without {
             let pixels = cut(&picture, canvas.size());
             self.painter.hang(canvas, &pixels);
@@ -360,10 +420,8 @@ impl Work {
             sheet.canvas = Some(unsafe { self.painter.canvas(self.display, surface) }?);
         }
         sheet.fill(compositor, &self.queue, false);
-        // A frame asked for before is answered all the same; until then the
-        // new one is drawn on as soon as it can be. A picture hung on it was
-        // cut for the size it had, and goes with the size.
-        sheet.asked = false;
+        // A callback already requested on this surface survives a resize.
+        // Keep it pending so the new size doesn't start a second sequence.
         // Check the driver's swapchain override only when fitting a canvas.
         let dmabuf = dmabuf.filter(|_| std::env::var_os("CAE_BACKGROUND_SWAPCHAIN").is_none());
         let wayland = dmabuf.map(|dmabuf| card::Wayland { dmabuf, queue: &self.queue, surface: &sheet.surface });
@@ -409,6 +467,7 @@ fn keep_running(told: &Mutex<Told>, mut woken: UnixStream) {
     loop {
         let started = Instant::now();
         let Err(error) = run(told, &mut woken) else { return };
+        told.lock().unwrap_or_else(PoisonError::into_inner).publish(Backdrop::Clear);
         eprintln!("cae: the background has stopped: {error}");
         if started.elapsed() >= LASTED {
             (again, quick_falls) = (AGAIN_FIRST, 0);
@@ -448,24 +507,42 @@ fn run(told: &Mutex<Told>, woken: &mut UnixStream) -> Result<(), String> {
         painter: Painter::new(desk.gpu)?,
         helix: Helix::default(),
         shown: None,
+        backdrop: None,
+        needs_thumbnail: true,
         turning: Turning::default(),
         changing_since: None,
         again: None,
     };
 
+    let mut generation = 0;
     loop {
         events.dispatch_pending(&mut desk).map_err(|error| error.to_string())?;
         if work.painter.refused() {
             return Err("the graphics card refused it".to_string());
         }
-        let wishes = {
+        let (wishes, requested) = {
             let told = told.lock().unwrap_or_else(PoisonError::into_inner);
             if told.stop {
                 return Ok(());
             }
-            told.wishes.clone()
+            (told.wishes.clone(), told.generation)
         };
+        if generation != requested {
+            // Even A → B → A may have discarded A's previous thumbnail
+            // while this thread was still working on the first request.
+            generation = requested;
+            work.needs_thumbnail = true;
+            for canvas in desk.sheets().filter_map(|sheet| sheet.canvas.as_mut()) {
+                canvas.hung_from = None;
+            }
+        }
         work.show(&mut desk, &wishes)?;
+        if let Some(backdrop) = work.backdrop.take() {
+            let mut told = told.lock().unwrap_or_else(PoisonError::into_inner);
+            if told.generation == generation {
+                told.publish(backdrop);
+            }
+        }
         desk::wait(&connection, &events, Some(woken), work.again)?;
     }
 }
@@ -473,6 +550,42 @@ fn run(told: &Mutex<Told>, woken: &mut UnixStream) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_display_does_not_limit_a_faster_one_or_redraw_on_its_callbacks() {
+        let start = Instant::now();
+        let mut turning = Turning::default();
+        for tick in 0..=240 {
+            let now = start + Duration::from_secs_f64(tick as f64 / 240.);
+            assert_eq!(next_frame(true, false, false), Frame::Animate);
+            let slow = next_frame(true, tick % 4 != 0, false);
+            assert_eq!(slow, if tick % 4 == 0 { Frame::Animate } else { Frame::Wait });
+            let elapsed = turning.on(now);
+            assert!((elapsed - tick as f64 / 240.).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn a_hidden_desktop_rests_and_resumes_without_a_jump() {
+        let start = Instant::now();
+        let mut turning = Turning::default();
+        turning.on(start);
+        let before = turning.on(start + Duration::from_millis(8));
+        turning.rest();
+        assert_eq!(turning.on(start + Duration::from_secs(60)), before);
+        assert_eq!(next_frame(false, false, false), Frame::Wait);
+        assert_eq!(next_frame(false, false, true), Frame::Still);
+        assert_eq!(next_frame(true, true, true), Frame::Still);
+        assert_eq!(next_frame(true, false, true), Frame::Animate);
+    }
+
+    #[test]
+    fn the_glass_uses_the_uncropped_picture_and_its_original_aspect() {
+        let (aspect, bytes) = thumbnail(&image::DynamicImage::new_rgb8(8, 16));
+        assert_eq!(aspect, 0.5);
+        assert_eq!(bytes.len(), (gpui::GLASS_WIDTH * gpui::GLASS_HEIGHT * 4) as usize);
+        assert_eq!(&bytes[..4], &[0, 0, 0, 255]);
+    }
 
     #[test]
     fn the_sooner_of_two_is_kept_and_nothing_is_no_time() {

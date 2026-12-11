@@ -588,6 +588,9 @@ pub fn watch(mut on_change: impl FnMut(State)) {
         "openwindow",
         "closewindow",
         "movewindow",
+        // Moving a workspace between outputs can change which desktops
+        // are exposed without changing the focused workspace.
+        "moveworkspace",
         // Either takes a window off the desktop or lays it on.
         "changefloatingmode",
         "fullscreen",

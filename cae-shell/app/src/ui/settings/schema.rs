@@ -46,6 +46,8 @@ pub enum Control {
     Stepper { otherwise: f64, from: f64, to: f64, step: f64, shown_times: f64, unit: &'static str },
     /// One of a few named values, all of them in view.
     Choice { otherwise: usize, options: &'static [(&'static str, Pick)] },
+    /// Choices supplied by the system monitor, identified by PCI slot.
+    Gpu,
     Text { placeholder: &'static str },
 }
 
@@ -179,6 +181,14 @@ const PANELS: &[Section] = &[Section {
     ],
 }];
 
+const GPU_MONITOR: Item = Item::Row(Row {
+    label: "GPU to monitor",
+    note: "The bar and dashboard use the same graphics card",
+    at: shell("services.gpuType"),
+    control: Control::Gpu,
+    needs: None,
+});
+
 const DASHBOARD: &[Section] = &[
     Section {
         title: "",
@@ -203,6 +213,7 @@ const DASHBOARD: &[Section] = &[
         items: &[
             switch("Battery", shell("dashboard.performance.showBattery"), true),
             switch("GPU", shell("dashboard.performance.showGpu"), true),
+            GPU_MONITOR,
             switch("CPU", shell("dashboard.performance.showCpu"), true),
             switch("Memory", shell("dashboard.performance.showMemory"), true),
             switch("Storage", shell("dashboard.performance.showStorage"), true),
@@ -284,6 +295,7 @@ pub const BAR: &[Section] = &[
             switch("CPU", prefs("barShowCpu"), true),
             switch("Memory", prefs("barShowRam"), true),
             switch("GPU", prefs("barShowGpu"), true),
+            GPU_MONITOR,
         ],
     },
     Section {
@@ -401,12 +413,7 @@ const SERVICES: &[Section] = &[
             stepper("Visualiser bars", shell("services.visualiserBars"), 60., (10., 120., 2.), ""),
             switch("Scheme from the wallpaper", shell("services.smartScheme"), true)
                 .noted("Match light or dark mode and palette style to the wallpaper"),
-            choice(
-                "GPU to monitor",
-                shell("services.gpuType"),
-                0,
-                &[("Auto", Pick::Word("")), ("NVIDIA", Pick::Word("NVIDIA")), ("Generic", Pick::Word("GENERIC")), ("None", Pick::Word("None"))],
-            ),
+            GPU_MONITOR,
         ],
     },
 ];
@@ -763,6 +770,21 @@ mod tests {
     #[test]
     fn transparency_is_on_by_default() {
         assert!(switch_default("appearance.transparency.enabled"));
+    }
+
+    #[test]
+    fn both_gpu_visibility_switches_share_the_services_device_choice() {
+        for (page, visibility) in [
+            (Page::Bar, prefs("barShowGpu")),
+            (Page::Dashboard, shell("dashboard.performance.showGpu")),
+        ] {
+            let mut rows = every_row().filter(|listed| listed.page == page);
+            assert!(rows.any(|listed| listed.row.at == visibility));
+            let choice = rows.next().unwrap().row;
+            assert_eq!(choice.at, shell("services.gpuType"));
+            assert!(matches!(choice.control, Control::Gpu));
+        }
+        assert!(every_row().any(|listed| listed.page == Page::Services && matches!(listed.row.control, Control::Gpu)));
     }
 
     #[test]

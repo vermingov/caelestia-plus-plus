@@ -1,7 +1,106 @@
-Render a glass fill with the WGPU quad pipeline. The existing background
-layout carries two colours and reflection strength. The compositor still
-owns the backdrop. This shell targets native Linux WGPU only.
+Render a glass fill with the WGPU quad pipeline. The backdrop
+texture and placement arrive in gpui-wallpaper.patch. Linux WGPU only.
 
+--- a/crates/gpui_wgpu/src/shaders.wgsl
++++ b/crates/gpui_wgpu/src/shaders.wgsl
+@@ -81,6 +81,7 @@
+     viewport_size: vec2<f32>,
+     premultiplied_alpha: u32,
+     pad: u32,
++    glass_uv: vec4<f32>,
+ }
+
+ struct GammaParams {
+@@ -407,6 +408,9 @@
+
+     if (tag == 0u || tag == 2u || tag == 3u) {
+         result.solid = hsla_to_rgba(solid);
++    } else if (tag == 4u) {
++        result.color0 = hsla_to_rgba(colors[0].color);
++        result.color1 = hsla_to_rgba(colors[1].color);
+     } else if (tag == 1u) {
+         // The hsla_to_rgba is returns a linear sRGB color
+         result.color0 = hsla_to_rgba(colors[0].color);
+@@ -561,6 +565,68 @@
+     return out;
+ }
+
++// Environment-mapped rounded glass. Only the rim samples a wallpaper.
++// Keep the interior transmissive so the actual compositor backdrop shows.
++fn glass_color(quad: Quad, position: vec2<f32>, top: vec4<f32>, bottom: vec4<f32>) -> vec4<f32> {
++    let size = quad.bounds.size;
++    let local = position - quad.bounds.origin;
++    let uv = local / size;
++    let center = local - 0.5 * size;
++    let radius = pick_corner_radius(center, quad.corner_radii);
++    let arc = abs(center) - 0.5 * size + radius;
++    let depth = -quad_sdf_impl(arc, radius);
++    let coverage = saturate(depth + 0.5);
++    let fade = quad.background.solid.a;
++    let wash = saturate(dot(uv, vec2<f32>(0.31, 0.86)) - 0.085);
++    let face = mix(top, bottom, wash);
++    let bevel = clamp(radius * 0.64, 3.0, 20.0);
++    if (depth >= bevel || coverage == 0.0 || fade == 0.0) {
++        return blend_color(face, coverage);
++    }
++
++    var normal = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), arc.x > arc.y);
++    if (min(arc.x, arc.y) > 0.0) {
++        normal = normalize(arc);
++    }
++    normal *= sign(center);
++    let grazing = 1.0 - saturate(depth / bevel);
++    let bend = grazing * grazing;
++    let strength = quad.background.gradient_angle_or_pattern_height;
++    let direction = dot(normal, vec2<f32>(-0.64, -0.768));
++    let diagonal = dot(uv, vec2<f32>(0.52, 0.48));
++    let key = max(direction, 0.0) * (1.0 - diagonal);
++    let fill = max(-direction, 0.0) * diagonal;
++    let exposure = saturate(1.48 * (key + 0.95 * fill));
++    let edge = saturate(1.84 - depth);
++    let caustic = saturate(1.0 - abs(depth - 2.85) * 0.66);
++    // Opposed highlights and the narrow band of internal reflection just
++    // inside the lip are also visible with a solid-colour background.
++    let specular = strength * (edge * (0.18 + 0.67 * exposure * exposure)
++        + bend * (0.03 + 0.11 * exposure) + caustic * caustic * 0.12 * fill);
++    let shade = (1.0 - edge) * bend * (0.26 - 0.14 * exposure) * strength;
++
++    let opacity = saturate(face.a / fade);
++    var rgb = face.rgb * opacity;
++    var alpha = opacity;
++    let map = globals.glass_uv;
++    if (map.z > 0.0 && opacity < 0.995) {
++        // The curved rim bends the incoming ray inward. Slightly different
++        // travel distances for the three wavelengths produce dispersion.
++        let ray = normal * map.zw * (bevel * 2.8 * bend);
++        let sample_uv = map.xy + position * map.zw - ray;
++        let r = textureSampleLevel(t_sprite, s_sprite, sample_uv + ray * 0.062, 0.0).r;
++        let g = textureSampleLevel(t_sprite, s_sprite, sample_uv, 0.0).g;
++        let b = textureSampleLevel(t_sprite, s_sprite, sample_uv - ray * 0.062, 0.0).b;
++        let refracted = vec3<f32>(r, g, b);
++        let amount = strength * 0.88 * bend * (1.0 - opacity * opacity);
++        rgb = mix(rgb, refracted, amount);
++        alpha = mix(alpha, 1.0, amount);
++    }
++    rgb = mix(rgb * (1.0 - shade), vec3<f32>(0.945, 0.98, 1.0), specular);
++    alpha = mix(mix(alpha, 1.0, shade), 1.0, specular);
++    return blend_color(vec4<f32>(rgb / max(alpha, 0.0001), alpha * fade), coverage);
++}
++
+ @fragment
+ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
+     // Alpha clip first, since we don't have `clip_distance`.
+@@ -569,6 +635,10 @@
+     }
+
+     let quad = load_quad(input.quad_id);
++
++    if (quad.background.tag == 4u) {
++        return glass_color(quad, input.position.xy, input.background_color0, input.background_color1);
++    }
+
+     let background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
+         input.background_solid, input.background_color0, input.background_color1);
 --- a/crates/gpui/src/color.rs
 +++ b/crates/gpui/src/color.rs
 @@ -747,6 +747,7 @@
@@ -20,7 +119,7 @@ owns the backdrop. This shell targets native Linux WGPU only.
              BackgroundTag::LinearGradient => write!(
                  f,
                  "LinearGradient({}, {:?}, {:?})",
-@@ -875,6 +877,17 @@
+@@ -875,6 +877,19 @@
      }
  }
 
@@ -29,6 +128,8 @@ owns the backdrop. This shell targets native Linux WGPU only.
 +pub fn glass_background(top: Hsla, bottom: Hsla, reflection: f32) -> Background {
 +    Background {
 +        tag: BackgroundTag::Glass,
++        // A unit opacity tracks the parent fade independently of the tint.
++        solid: hsla(0., 0., 0., 1.),
 +        gradient_angle_or_pattern_height: reflection.clamp(0., 1.),
 +        colors: [linear_color_stop(top, 0.), linear_color_stop(bottom, 1.)],
 +        ..Default::default()
@@ -38,7 +139,7 @@ owns the backdrop. This shell targets native Linux WGPU only.
  /// A color stop in a linear gradient.
  ///
  /// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient#linear-color-stop>
-@@ -940,7 +953,7 @@
+@@ -940,7 +955,7 @@
      pub fn is_transparent(&self) -> bool {
          match self.tag {
              BackgroundTag::Solid => self.solid.is_transparent(),
@@ -58,76 +159,3 @@ owns the backdrop. This shell targets native Linux WGPU only.
                          .colors
                          .first()
                          .map(|stop| stop.color)
---- a/crates/gpui_wgpu/src/shaders.wgsl
-+++ b/crates/gpui_wgpu/src/shaders.wgsl
-@@ -407,6 +407,9 @@
-
-     if (tag == 0u || tag == 2u || tag == 3u) {
-         result.solid = hsla_to_rgba(solid);
-+    } else if (tag == 4u) {
-+        result.color0 = hsla_to_rgba(colors[0].color);
-+        result.color1 = hsla_to_rgba(colors[1].color);
-     } else if (tag == 1u) {
-         // The hsla_to_rgba is returns a linear sRGB color
-         result.color0 = hsla_to_rgba(colors[0].color);
-@@ -561,6 +564,49 @@
-     return out;
- }
-
-+// The glass face and its bevel share the quad's coverage. The compositor
-+// supplies the backdrop. No framebuffer copy, blur pass or time uniform.
-+fn glass_color(quad: Quad, position: vec2<f32>, top: vec4<f32>, bottom: vec4<f32>) -> vec4<f32> {
-+    let size = quad.bounds.size;
-+    let local = position - quad.bounds.origin;
-+    let uv = local / size;
-+    let center = local - 0.5 * size;
-+    let radius = pick_corner_radius(center, quad.corner_radii);
-+    let arc = abs(center) - 0.5 * size + radius;
-+    let depth = -quad_sdf_impl(arc, radius);
-+    let coverage = saturate(depth + 0.5);
-+    let wash = saturate(0.82 * uv.y + 0.34 * uv.x - 0.08);
-+    let face = mix(top, bottom, wash);
-+
-+    // Skip the reflection calculation across the flat part of the face.
-+    let bevel = clamp(radius * 0.48, 4.0, 14.0);
-+    if (depth >= bevel || coverage == 0.0) {
-+        return blend_color(face, coverage);
-+    }
-+
-+    // The projected normal rotates continuously around rounded corners.
-+    var normal = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), arc.x > arc.y);
-+    if (min(arc.x, arc.y) > 0.0) {
-+        normal = normalize(arc);
-+    }
-+    normal *= sign(center);
-+    let incidence = dot(normal, vec2<f32>(-0.60, -0.80));
-+    let key = max(incidence, 0.0);
-+    let fill = max(-incidence, 0.0);
-+    let diagonal = dot(uv, vec2<f32>(0.58, 0.42));
-+    let exposure = key * (1.0 - diagonal) + fill * diagonal * 0.78;
-+    let grazing = 1.0 - saturate(depth / bevel);
-+    let glint = saturate(1.52 - depth) * (0.06 + 0.50 * exposure * exposure);
-+    let fringe = grazing * grazing * (0.010 + 0.076 * exposure);
-+    let strength = quad.background.gradient_angle_or_pattern_height;
-+    let reflectance = strength * (glint + fringe);
-+    let lit = mix(face.rgb, vec3<f32>(0.88, 0.94, 1.0), reflectance);
-+    // A grazing ray reflects more light and transmits less of the
-+    // backdrop. Scale that response to zero as the whole pane fades.
-+    let alpha = face.a + (1.0 - face.a) * reflectance * saturate(7.0 * face.a);
-+    return blend_color(vec4<f32>(lit, alpha), coverage);
-+}
-+
- @fragment
- fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
-     // Alpha clip first, since we don't have `clip_distance`.
-@@ -569,6 +615,10 @@
-     }
-
-     let quad = load_quad(input.quad_id);
-+
-+    if (quad.background.tag == 4u) {
-+        return glass_color(quad, input.position.xy, input.background_color0, input.background_color1);
-+    }
-
-     let background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
-         input.background_solid, input.background_color0, input.background_color1);

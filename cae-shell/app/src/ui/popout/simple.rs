@@ -6,7 +6,7 @@ use gpui::{Context, IntoElement, Render, Window, prelude::*};
 use super::pieces::{column, detail, entry, headline, list, meter, trailing};
 use crate::clock;
 use crate::feeds::Feeds;
-use crate::ui::rsx;
+use crate::ui::{gpu, rsx};
 
 /// Which of them.
 #[derive(Clone, Copy)]
@@ -67,10 +67,14 @@ impl Render for Simple {
 
         match self.says {
             Says::Cpu => load("Processor", system.cpu, format!("{}% in use", system.cpu.round() as i64)),
-            Says::Gpu => {
-                let busy = system.gpu.unwrap_or_default();
-                load("Graphics", busy, format!("{}% in use", busy.round() as i64))
-            }
+            Says::Gpu => rsx! {
+                <div base={column()}>
+                    {headline(gpu::monitored(system))}
+                    {...system.gpu.map(meter)}
+                    {detail(system.gpu.map_or_else(|| "Usage unavailable".to_string(), |busy| format!("{}% in use", busy.round() as i64)))}
+                    {...system.gpu_vram.map(|memory| detail(gpu::vram(memory)))}
+                </div>
+            },
             Says::Memory => load(
                 "Memory",
                 system.memory,

@@ -6,7 +6,7 @@
 //! ones, and a switch that looked different in the two would be two switches.
 
 use gpui::{
-    Background, Div, FontWeight, Hsla, IntoElement, SharedString, Styled, div, linear_color_stop, linear_gradient,
+    Background, Div, FontWeight, Hsla, IntoElement, SharedString, Styled, div, glass_background,
     prelude::*, px, relative, rgba,
 };
 
@@ -14,9 +14,27 @@ use crate::theme;
 use crate::ui::glyph::glyph;
 use crate::ui::rsx;
 
-/// The light comes from above, on both switch and slider thumbs.
+/// Shared by switch and slider thumbs. The tint of the track shows through
+/// the lower edge of the lens.
 pub(super) fn thumb() -> Background {
-    linear_gradient(165., linear_color_stop(theme::white(1.), 0.), linear_color_stop(rgba(0xd7dce9ff), 1.))
+    glass_background(theme::white(0.72), rgba(0xe4f0ff52).into(), 1.)
+}
+
+/// Leave the centre of a selection clear enough to see the surface below.
+/// The glass shader supplies its rim, including on hover.
+fn selection(hovered: bool) -> Background {
+    let light = if hovered { 0.41 } else { 0.32 };
+    glass_background(theme::accent_tint(light), theme::white(light * 0.34), 1.)
+}
+
+fn button_face(lit: bool, hovered: bool) -> Background {
+    if lit {
+        selection(hovered)
+    } else if hovered {
+        glass_background(theme::white(0.20), theme::white(0.09), 0.86)
+    } else {
+        theme::glass_tile()
+    }
 }
 
 /// One shape for every quantity a popout shows: signal, charge, load, memory.
@@ -40,10 +58,9 @@ pub fn chip(label: impl Into<SharedString>, lit: bool) -> Div {
         <div
             class="flex flex-none items-center h-[24px] px-[10px] rounded-full font-medium cursor-pointer"
             text_size={px(11.5)}
-            bg={if lit { theme::accent_tint(0.18).into() } else { theme::glass_tile() }}
-            shadow={theme::glass_rim()}
-            text_color={if lit { theme::accent() } else { theme::text_dim() }}
-            hover={move |style| if lit { style.bg(theme::accent_tint(0.24)) } else { style.bg(theme::white(0.12)).text_color(theme::text()) }}
+            bg={button_face(lit, false)}
+            text_color={if lit { theme::text() } else { theme::text_dim() }}
+            hover={move |style| style.bg(button_face(lit, true)).text_color(theme::text())}
         >
             {label.into()}
         </div>
@@ -54,13 +71,13 @@ pub fn chip(label: impl Into<SharedString>, lit: bool) -> Div {
 pub(super) fn segment(label: impl Into<SharedString>, selected: bool, live: bool) -> Div {
     rsx! {
         <div
-            class="flex flex-none items-center justify-center h-[28px] px-[11px] font-medium"
+            class="flex flex-none items-center justify-center h-[28px] px-[11px] rounded-full font-medium"
             when={(live, |cell| cell.cursor_pointer())}
-            rounded={px(9.)}
             text_size={px(12.)}
-            text_color={if selected { theme::accent() } else { theme::text_dim() }}
-            when={(selected, |cell| cell.bg(theme::accent_tint(0.19)).shadow(theme::glass_rim()))}
-            when={(live && !selected, |cell| cell.hover(|style| style.bg(theme::white(0.07)).text_color(theme::text())))}
+            text_color={if selected { theme::text() } else { theme::text_dim() }}
+            when={(selected, |cell| cell.bg(selection(false)).shadow(theme::thumb_shadow()))}
+            when={(live && selected, |cell| cell.hover(|style| style.bg(selection(true))))}
+            when={(live && !selected, |cell| cell.hover(|style| style.bg(theme::white(0.08)).text_color(theme::text())))}
         >
             {label.into()}
         </div>
@@ -83,7 +100,7 @@ pub fn entry(symbol: &'static str, label: impl Into<SharedString>, current: bool
             rounded={px(10.)}
             text_size={px(13.)}
             text_color={if current { theme::text() } else { theme::text_dim() }}
-            when={(current, |entry| entry.bg(theme::accent_tint(0.14)))}
+            when={(current, |entry| entry.bg(theme::highlight()))}
             when={(!current, |entry| entry.hover(|style| style.bg(theme::white(0.055)).text_color(theme::text())))}
         >
             {glyph(symbol, px(16.)).when(current, |icon| icon.text_color(theme::accent()))}
@@ -101,12 +118,11 @@ pub fn trailing(text: impl Into<SharedString>) -> Div {
 pub fn wide(symbol: &'static str, label: impl Into<SharedString>) -> Div {
     rsx! {
         <div
-            class="flex flex-none items-center justify-center gap-[8px] h-[30px] cursor-pointer"
-            rounded={px(11.)}
+            class="flex flex-none items-center justify-center gap-[8px] h-[30px] rounded-full cursor-pointer"
             text_size={px(12.5)}
             bg={theme::glass_tile()}
             text_color={theme::text_dim()}
-            hover={|style| style.bg(theme::white(0.12)).text_color(theme::text())}
+            hover={|style| style.bg(button_face(false, true)).text_color(theme::text())}
         >
             {glyph(symbol, px(16.))}
             {label.into()}
@@ -133,10 +149,9 @@ pub fn round(symbol: &'static str, lit: bool) -> Div {
     rsx! {
         <div
             class="flex flex-none items-center justify-center size-[28px] rounded-full cursor-pointer"
-            bg={if lit { theme::accent_tint(0.18).into() } else { theme::glass_tile() }}
-            shadow={theme::glass_rim()}
-            text_color={if lit { theme::accent() } else { theme::text_dim() }}
-            hover={move |style| if lit { style.bg(theme::accent_tint(0.24)) } else { style.bg(theme::white(0.13)).text_color(theme::text()) }}
+            bg={button_face(lit, false)}
+            text_color={if lit { theme::text() } else { theme::text_dim() }}
+            hover={move |style| style.bg(button_face(lit, true)).text_color(theme::text())}
         >
             {glyph(symbol, px(16.))}
         </div>
@@ -162,30 +177,25 @@ pub fn warning(text: impl Into<SharedString>) -> impl IntoElement {
     }
 }
 
-/// A real switch, because a mode that changes how the machine behaves should
-/// look like something you flip rather than something you read.
+/// A short glass lens slides to the active end of the coloured track.
+/// Keep the check and cross so the state is readable without colour.
 pub fn switch(on: bool) -> impl IntoElement {
     let track = if on {
-        let accent = theme::accent();
-        linear_gradient(165., linear_color_stop(accent, 0.), linear_color_stop(accent.opacity(0.72), 1.))
+        glass_background(theme::accent_tint(0.87), theme::accent_tint(0.57), 0.88)
     } else {
-        theme::glass_well()
+        glass_background(theme::white(0.13), theme::white(0.04), 0.66)
     };
     rsx! {
-        <div
-            class="relative flex-none w-[44px] h-[26px] rounded-full"
-            bg={track}
-            shadow={theme::glass_rim()}
-        >
+        <div class="relative flex-none w-[52px] h-[28px] rounded-full" bg={track}>
             <div
-                class="absolute flex items-center justify-center size-[20px] rounded-full"
-                top={px(3.)}
-                left={px(if on { 21. } else { 3. })}
+                class="absolute flex items-center justify-center w-[30px] h-[24px] rounded-full"
+                top={px(2.)}
+                left={px(if on { 20. } else { 2. })}
                 bg={thumb()}
                 shadow={theme::thumb_shadow()}
-                text_color={if on { theme::black(0.76) } else { theme::black(0.51) }}
+                text_color={theme::black(if on { 0.84 } else { 0.70 })}
             >
-                {glyph(if on { "check" } else { "close" }, px(13.))}
+                {glyph(if on { "check" } else { "close" }, px(14.))}
             </div>
         </div>
     }

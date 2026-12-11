@@ -25,7 +25,7 @@ pub fn page() -> Div {
 pub fn group() -> Div {
     rsx! {
         <div
-            class="flex flex-col flex-none px-[18px] py-[4px]"
+            class="flex flex-col flex-none px-[18px] py-[6px]"
             rounded={theme::RADIUS}
             bg={theme::glass_tile()}
         />
@@ -80,7 +80,7 @@ pub fn row(label: impl Into<SharedString>, note: impl Into<SharedString>, live: 
 /// that leads somewhere. It answers to the pointer along its whole length,
 /// a little past the text at each end.
 pub fn pressable(row: Div) -> Div {
-    row.mx(px(-12.)).px(px(12.)).rounded(px(12.)).cursor_pointer().hover(|style| style.bg(theme::white(0.055)))
+    row.mx(px(-12.)).px(px(12.)).rounded(px(14.)).cursor_pointer().hover(|style| style.bg(theme::white(0.08)))
 }
 
 /// A row that leads to another page: a glyph, where it goes, what is there.

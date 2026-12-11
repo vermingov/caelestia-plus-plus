@@ -50,8 +50,8 @@
         },
         {
             "name": "glass-rules",
-            "label": "update Hyprland rules for Settings and notifications",
-            "says": "Match the blur to the rounded Settings window and blur the desktop behind notifications. Only stock rules in hypr/hyprland/rules.lua are targeted. The bar rule stays unchanged. A copy is saved as rules.lua.before-cae-glass. Run `python3 cae-shell/glass_rules.py --undo` from the checkout to restore it.",
+            "label": "update Hyprland blur for the shell",
+            "says": "Adjust the stock rules for the bar, panels, dashboard, launcher and notifications to match their transparency. Settings keeps its rounded corners. Global blur settings stay unchanged. The original rules are kept in rules.lua.before-cae-glass. Run `python3 cae-shell/glass_rules.py --undo` from the checkout to restore them.",
             "done": "python3 \"$SHELL_DIR/cae-shell/glass_rules.py\" --check",
             "run": "python3 \"$SHELL_DIR/cae-shell/glass_rules.py\" --apply",
             "after": "Hyprland will use the new rules on reload or next login"
