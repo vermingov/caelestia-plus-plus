@@ -11,6 +11,7 @@ use gpui::{
 };
 
 use crate::theme;
+use crate::ui::controls::thumb;
 use crate::ui::rsx;
 
 /// The thumb, and so how far in from each end of the track its middle stops.
@@ -109,7 +110,7 @@ pub fn slider(
 
     rsx! {
         <div class="relative flex flex-none items-center h-[16px] cursor-pointer">
-            <div class="flex-1 h-[5px] rounded-full" bg={theme::white(0.13)}>
+            <div class="flex-1 h-[5px] rounded-full" bg={theme::glass_well()} shadow={theme::edge(0.1)}>
                 <div class="h-full rounded-full" w={relative(along)} bg={theme::accent()} />
             </div>
             // The thumb's middle travels between the two points where its
@@ -127,7 +128,7 @@ pub fn slider(
                     top={px(2.)}
                     left={relative(along)}
                     ml={-THUMB / 2.}
-                    bg={theme::text()}
+                    bg={thumb()}
                     shadow={theme::thumb_shadow()}
                 />
             </div>

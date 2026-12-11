@@ -243,7 +243,7 @@ impl Performance {
                         class="flex flex-none items-center h-[26px] px-[9px] cursor-pointer max-w-[110px]"
                         rounded={px(7.)}
                         text_size={px(12.)}
-                        bg={if is_chosen { theme::accent_tint(0.12) } else { theme::white(0.04) }}
+                        bg={if is_chosen { theme::highlight() } else { theme::glass_tile() }}
                         text_color={if is_chosen { theme::accent() } else { theme::text_dim() }}
                         when={(!is_chosen, |button| button.hover(|style| style.bg(theme::white(0.08)).text_color(theme::text())))}
                         onClick={cx.listener(move |page, _, _, cx| {
@@ -421,7 +421,7 @@ impl Render for Performance {
         }
         rsx! {
             <div class="flex flex-col size-full">
-                {...(!workers.is_empty()).then(|| rsx! { <div class="flex flex-none" bg={theme::accent_tint(0.055)}>{...workers}</div> })}
+                {...(!workers.is_empty()).then(|| rsx! { <div class="flex flex-none" bg={theme::glass_well()}>{...workers}</div> })}
                 {...(!lower.is_empty()).then(|| rsx! { <div class="flex flex-1 min-h-[0px]">{...lower}</div> })}
             </div>
         }

@@ -42,7 +42,7 @@ fn row(symbol: &'static str, name: impl Into<SharedString>, said: impl Into<Shar
         <div
             class="flex flex-none items-center gap-[12px] p-[12px]"
             rounded={px(12.)}
-            bg={theme::white(0.04)}
+            bg={theme::glass_tile()}
         >
             <div
                 class="flex flex-none items-center justify-center size-[34px] rounded-full"
@@ -88,7 +88,7 @@ pub fn overview(reach: &Reach, cx: &mut Context<Pane>) -> AnyElement {
             <div
                 class="flex flex-none items-center gap-[16px] p-[18px]"
                 rounded={px(16.)}
-                bg={theme::white(0.05)}
+                bg={theme::glass_tile()}
             >
                 <div
                     class="flex flex-none items-center justify-center size-[52px] rounded-full"

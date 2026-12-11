@@ -1,8 +1,8 @@
 //! What a page of settings is made of.
 //!
 //! A page is sections, a section is rows, and a row is what something is
-//! called on the left and the thing that changes it on the right. No boxes:
-//! rows are told apart by a hairline and sections by the space above them.
+//! called on the left and the thing that changes it on the right. Each group
+//! shares a single surface, with a hairline between its rows.
 
 use gpui::{Div, Entity, FontWeight, IntoElement, SharedString, Styled, div, prelude::*, px};
 
@@ -20,14 +20,26 @@ pub fn page() -> Div {
     rsx! { <div class="flex flex-col w-full pb-[28px]" max_w={COLUMN} /> }
 }
 
+/// One surface per section. The inset leaves room for the hover background
+/// of a pressable row without moving its label out of alignment.
+pub fn group() -> Div {
+    rsx! {
+        <div
+            class="flex flex-col flex-none px-[18px] py-[4px]"
+            rounded={theme::RADIUS}
+            bg={theme::glass_tile()}
+        />
+    }
+}
+
 /// What a group of rows is about. Sits closer to the rows under it than to
 /// the ones above, which is what makes it theirs.
 pub fn section_title(text: impl Into<SharedString>, first: bool) -> Div {
     rsx! {
         <div
-            class="flex-none pb-[6px]"
-            pt={px(if first { 4. } else { 28. })}
-            text_size={px(15.)}
+            class="flex-none pl-[4px] pb-[10px]"
+            pt={px(if first { 4. } else { 24. })}
+            text_size={px(15.5)}
             font_weight={FontWeight::MEDIUM}
             text_color={theme::text()}
         >
@@ -38,7 +50,7 @@ pub fn section_title(text: impl Into<SharedString>, first: bool) -> Div {
 
 /// The line between two rows.
 pub fn rule() -> Div {
-    rsx! { <div class="flex-none h-[1px]" bg={theme::white(0.075)} /> }
+    rsx! { <div class="flex-none h-[1px]" bg={theme::white(0.07)} /> }
 }
 
 /// A row, with what it is called already in it. Whatever changes it is the
@@ -51,13 +63,13 @@ pub fn row(label: impl Into<SharedString>, note: impl Into<SharedString>, live: 
     let note: SharedString = note.into();
     rsx! {
         <div
-            class="flex flex-none items-center justify-between gap-[20px] min-h-[50px] py-[10px]"
+            class="flex flex-none items-center justify-between gap-[16px] min-h-[54px] py-[11px]"
             when={(!live, |row| row.opacity(0.55))}
         >
             <div class="flex flex-col flex-1 gap-[3px]" min_w={px(112.)}>
-                <div text_size={px(14.)} text_color={theme::text()}>{label.into()}</div>
+                <div text_size={px(14.)} font_weight={FontWeight::MEDIUM} text_color={theme::text()}>{label.into()}</div>
                 {...(!note.is_empty()).then(|| rsx! {
-                    <div text_size={px(12.5)} line_height={px(17.)} text_color={theme::text_dim()}>{note}</div>
+                    <div text_size={px(12.5)} line_height={px(18.)} text_color={theme::text_dim()}>{note}</div>
                 })}
             </div>
         </div>
@@ -68,17 +80,19 @@ pub fn row(label: impl Into<SharedString>, note: impl Into<SharedString>, live: 
 /// that leads somewhere. It answers to the pointer along its whole length,
 /// a little past the text at each end.
 pub fn pressable(row: Div) -> Div {
-    row.mx(px(-10.)).px(px(10.)).rounded(px(8.)).cursor_pointer().hover(|style| style.bg(theme::white(0.05)))
+    row.mx(px(-12.)).px(px(12.)).rounded(px(12.)).cursor_pointer().hover(|style| style.bg(theme::white(0.055)))
 }
 
 /// A row that leads to another page: a glyph, where it goes, what is there.
 pub fn leads(symbol: &'static str, label: impl Into<SharedString>, says: impl Into<SharedString>) -> Div {
     let says: SharedString = says.into();
     rsx! {
-        <div class="flex flex-none items-center gap-[14px] min-h-[58px] py-[11px]" base={pressable(div())}>
-            {glyph(symbol, px(21.)).text_color(theme::accent())}
+        <div class="flex flex-none items-center gap-[14px] min-h-[64px] py-[12px]" base={pressable(div())}>
+            <div class="flex flex-none items-center justify-center size-[36px]" rounded={px(11.)} bg={theme::accent_tint(0.12)}>
+                {glyph(symbol, px(20.)).text_color(theme::accent())}
+            </div>
             <div class="flex flex-col flex-1 gap-[3px] min-w-[0px]">
-                <div text_size={px(14.)} text_color={theme::text()}>{label.into()}</div>
+                <div text_size={px(14.)} font_weight={FontWeight::MEDIUM} text_color={theme::text()}>{label.into()}</div>
                 {...(!says.is_empty()).then(|| rsx! {
                     <div class="truncate" text_size={px(12.5)} text_color={theme::text_dim()}>{says}</div>
                 })}
@@ -94,13 +108,17 @@ pub fn leads(symbol: &'static str, label: impl Into<SharedString>, says: impl In
 pub fn pick(symbol: &'static str, label: impl Into<SharedString>, note: impl Into<SharedString>, chosen: bool) -> Div {
     let note: SharedString = note.into();
     rsx! {
-        <div class="flex flex-none items-center gap-[12px] min-h-[46px] py-[9px]" base={pressable(div())}>
+        <div
+            class="flex flex-none items-center gap-[12px] min-h-[50px] py-[10px]"
+            base={pressable(div())}
+            when={(chosen, |row| row.bg(theme::accent_tint(0.075)))}
+        >
             <div class="flex-none" text_color={if chosen { theme::accent() } else { theme::text_dim() }}>{glyph(symbol, px(19.))}</div>
             <div class="flex flex-col flex-1 gap-[2px] min-w-[0px]">
                 <div
                     class="truncate"
                     text_size={px(14.)}
-                    text_color={if chosen { theme::text() } else { theme::text_dim() }}
+                    text_color={theme::text()}
                     when={(chosen, |label| label.font_weight(FontWeight::MEDIUM))}
                 >
                     {label.into()}
@@ -123,8 +141,8 @@ pub fn level(symbol: impl IntoElement, label: impl Into<SharedString>, says: imp
     rsx! {
         <div class="flex flex-none items-center gap-[12px] pt-[10px] pb-[4px]">
             {symbol}
-            <div class="flex-1 min-w-[0px] truncate" text_size={px(14.)} text_color={theme::text()}>{label.into()}</div>
-            <div class="flex-none" text_size={px(14.)} text_color={theme::text_dim()} font_features={theme::tabular()}>
+            <div class="flex-1 min-w-[0px] truncate" text_size={px(14.)} font_weight={FontWeight::MEDIUM} text_color={theme::text()}>{label.into()}</div>
+            <div class="flex-none" text_size={px(13.5)} font_weight={FontWeight::MEDIUM} text_color={theme::accent()} font_features={theme::tabular()}>
                 {says.into()}
             </div>
         </div>
@@ -140,8 +158,8 @@ pub fn press_twice(symbol: &'static str, armed: bool, says: &'static str) -> Div
     rsx! {
         <div
             class="flex flex-none items-center gap-[6px] h-[32px] pl-[10px] pr-[12px] cursor-pointer"
-            rounded={px(8.)}
-            text_size={px(12.)}
+            rounded={px(11.)}
+            text_size={px(12.5)}
             bg={gpui::rgba(0xff8a8030)}
             text_color={theme::alert()}
             hover={|style| style.bg(gpui::rgba(0xff8a8048))}
@@ -157,10 +175,11 @@ pub fn press(symbol: &'static str, lit: bool) -> Div {
     rsx! {
         <div
             class="flex flex-none items-center justify-center size-[32px] cursor-pointer"
-            rounded={px(8.)}
-            bg={if lit { theme::accent_tint(0.16) } else { theme::white(0.055) }}
+            rounded={px(11.)}
+            bg={if lit { theme::accent_tint(0.17).into() } else { theme::glass_tile() }}
+            shadow={theme::glass_rim()}
             text_color={if lit { theme::accent() } else { theme::text_dim() }}
-            hover={|style| style.bg(theme::white(0.12)).text_color(theme::text())}
+            hover={|style| if lit { style.bg(theme::accent_tint(0.24)) } else { style.bg(theme::white(0.13)).text_color(theme::text()) }}
         >
             {glyph(symbol, px(17.))}
         </div>
@@ -171,14 +190,13 @@ pub fn press(symbol: &'static str, lit: bool) -> Div {
 pub fn step(symbol: &'static str, live: bool) -> Div {
     rsx! {
         <div
-            class="flex flex-none items-center justify-center size-[28px]"
-            rounded={px(6.)}
-            bg={theme::white(0.055)}
-            text_color={if live { theme::text_dim() } else { theme::text_faint() }}
+            class="flex flex-none items-center justify-center size-[28px] rounded-full"
+            bg={theme::glass_tile()}
+            text_color={if live { theme::text() } else { theme::text_faint() }}
             when={(live, |step| step.cursor_pointer().hover(|style| style.bg(theme::white(0.12)).text_color(theme::text())))}
             when={(!live, |step| step.opacity(0.45))}
         >
-            {glyph(symbol, px(15.))}
+            {glyph(symbol, px(16.))}
         </div>
     }
 }
@@ -189,8 +207,9 @@ pub fn step(symbol: &'static str, live: bool) -> Div {
 pub fn figure(text: impl Into<SharedString>) -> Div {
     rsx! {
         <div
-            class="flex flex-none justify-center min-w-[62px]"
-            text_size={px(14.)}
+            class="flex flex-none justify-center min-w-[64px]"
+            text_size={px(13.5)}
+            font_weight={FontWeight::MEDIUM}
             text_color={theme::text()}
             font_features={theme::tabular()}
         >
@@ -214,11 +233,11 @@ pub fn figure_text(shown: f64, step: f64, unit: &str) -> String {
 pub fn typed(field: &Entity<Field>, focused: bool) -> Div {
     rsx! {
         <div
-            class="flex flex-none items-center w-[230px] h-[34px] px-[10px]"
-            rounded={px(8.)}
-            bg={theme::white(if focused { 0.075 } else { 0.05 })}
-            shadow={if focused { theme::edge_in(theme::accent()) } else { theme::edge(0.15) }}
-            text_size={px(12.5)}
+            class="flex flex-none items-center w-[230px] h-[36px] px-[12px]"
+            rounded={px(11.)}
+            bg={theme::glass_well()}
+            shadow={if focused { theme::edge_in(theme::accent()) } else { theme::edge(0.12) }}
+            text_size={px(13.)}
             text_color={theme::text()}
         >
             {field.clone()}
@@ -230,14 +249,14 @@ pub fn typed(field: &Entity<Field>, focused: bool) -> Div {
 pub fn searched(field: &Entity<Field>, focused: bool) -> Div {
     rsx! {
         <div
-            class="flex flex-none items-center gap-[9px] h-[36px] px-[11px] mb-[10px]"
-            rounded={px(9.)}
-            bg={theme::white(if focused { 0.075 } else { 0.05 })}
-            shadow={if focused { theme::edge_in(theme::accent()) } else { theme::edge(0.15) }}
+            class="flex flex-none items-center gap-[10px] h-[40px] px-[13px] mb-[14px]"
+            rounded={px(13.)}
+            bg={theme::glass_well()}
+            shadow={if focused { theme::edge_in(theme::accent()) } else { theme::edge(0.12) }}
             text_size={px(14.)}
             text_color={theme::text()}
         >
-            {glyph("search", px(17.)).text_color(theme::text_faint())}
+            {glyph("search", px(18.)).text_color(if focused { theme::accent() } else { theme::text_dim() })}
             {field.clone()}
         </div>
     }
@@ -246,16 +265,15 @@ pub fn searched(field: &Entity<Field>, focused: bool) -> Div {
 /// Something a page does rather than sets: check for updates, forget a
 /// device. `strong` is for the one thing on a page that is the point of it.
 pub fn button(symbol: &'static str, label: impl Into<SharedString>, strong: bool) -> Div {
-    let (fill, ink) = if strong { (theme::accent(), theme::on_accent()) } else { (theme::white(0.08), theme::text()) };
     rsx! {
         <div
-            class="flex flex-none items-center gap-[7px] h-[34px] pl-[12px] pr-[14px] cursor-pointer"
-            rounded={px(8.)}
+            class="flex flex-none items-center gap-[8px] h-[36px] pl-[14px] pr-[16px] rounded-full cursor-pointer"
             text_size={px(13.)}
-            bg={fill}
-            text_color={ink}
-            when={(strong, |button| button.font_weight(FontWeight::MEDIUM).hover(|style| style.opacity(0.88)))}
-            when={(!strong, |button| button.hover(|style| style.bg(theme::white(0.12)).text_color(theme::text())))}
+            font_weight={FontWeight::MEDIUM}
+            bg={if strong { theme::accent().into() } else { theme::glass_tile() }}
+            shadow={theme::glass_rim()}
+            text_color={if strong { theme::on_accent() } else { theme::text() }}
+            hover={|style| if strong { style.opacity(0.9) } else { style.bg(theme::white(0.14)) }}
         >
             {glyph(symbol, px(16.))}
             {label.into()}
@@ -267,7 +285,7 @@ pub fn button(symbol: &'static str, label: impl Into<SharedString>, strong: bool
 /// right, where it can be selected by nobody because it is not text.
 pub fn fact(label: impl Into<SharedString>, value: impl Into<SharedString>) -> Div {
     rsx! {
-        <div class="flex flex-none items-center justify-between gap-[20px] min-h-[44px] py-[8px]">
+        <div class="flex flex-none items-center justify-between gap-[20px] min-h-[46px] py-[9px]">
             <div class="flex-none" text_size={px(14.)} text_color={theme::text_dim()}>{label.into()}</div>
             <div class="min-w-[0px] truncate" text_size={px(14.)} text_color={theme::text()}>{value.into()}</div>
         </div>
@@ -277,9 +295,9 @@ pub fn fact(label: impl Into<SharedString>, value: impl Into<SharedString>) -> D
 /// What a page says when it has nothing to list.
 pub fn nothing(symbol: &'static str, text: impl Into<SharedString>) -> Div {
     rsx! {
-        <div class="flex flex-col flex-none items-center gap-[8px] py-[34px]" text_color={theme::text_faint()}>
-            {glyph(symbol, px(26.))}
-            <div text_size={px(12.5)}>{text.into()}</div>
+        <div class="flex flex-col flex-none items-center gap-[10px] py-[36px]" text_color={theme::text_dim()}>
+            {glyph(symbol, px(28.)).text_color(theme::accent())}
+            <div text_size={px(13.5)}>{text.into()}</div>
         </div>
     }
 }

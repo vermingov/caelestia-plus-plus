@@ -89,7 +89,7 @@ impl Page {
             Page::AllApps => "All apps",
             Page::AppGpus => "Graphics cards",
             Page::WallpaperFolder(folder) => return folder.rsplit('/').next().unwrap_or_default().to_string().into(),
-            Page::Look => "Wallpaper and colours",
+            Page::Look => "Appearance",
             Page::Wallpapers => "Wallpapers",
             Page::Colours => "Colours",
             Page::Network => "Network",
@@ -109,16 +109,16 @@ impl Page {
             Page::Sidebar => "Sidebar",
             Page::Services => "Services",
             Page::Notifications => "Notifications",
-            Page::Region => "Units and time",
+            Page::Region => "Time and units",
             Page::Compositor => "Compositor",
-            Page::WindowLooks => "Blur, shadows and windows",
+            Page::WindowLooks => "Window effects",
             Page::Gaps => "Gaps",
             Page::Input => "Input and gestures",
-            Page::LaunchedApps => "Apps it starts",
-            Page::Keys => "Keybinds",
-            Page::CustomKeys => "Your own keybinds",
+            Page::LaunchedApps => "Startup apps",
+            Page::Keys => "Keyboard shortcuts",
+            Page::CustomKeys => "Custom shortcuts",
             Page::Monitors => "Screens",
-            Page::AllOptions => "Every option",
+            Page::AllOptions => "All options",
         };
         fixed.into()
     }
@@ -155,6 +155,7 @@ impl Page {
 
     /// The page a word on a command line means: `cae-shell settings audio`.
     fn named(word: &str) -> Option<Page> {
+        let word = if word == "appearance" { "look" } else { word };
         frame::ROOTS.iter().flat_map(|group| group.iter()).find(|root| root.word == word).map(|root| root.page.clone())
     }
 }
@@ -190,8 +191,8 @@ pub fn open(word: Option<&str>, cx: &mut App) {
         .find(|candidate| Some(candidate.id()) == display)
         .or_else(|| cx.primary_display())
         .map_or(Size::new(px(1920.), px(1080.)), |display| display.bounds().size);
-    let height = (screen.height * 0.72).clamp(px(520.), px(880.));
-    let size = Size::new((height * 1.4).min(screen.width * 0.92), height);
+    let height = (screen.height * 0.80).clamp(px(540.), px(808.)).min(screen.height * 0.9);
+    let size = Size::new(px(1096.).min(screen.width * 0.92), height);
 
     let options = WindowOptions {
         titlebar: None,
@@ -199,10 +200,8 @@ pub fn open(word: Option<&str>, cx: &mut App) {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size, cx))),
         window_min_size: Some(Size::new(px(760.), px(480.))),
         app_id: Some(APP_ID.to_string()),
-        window_background: WindowBackgroundAppearance::Transparent,
-        // The compositor's, which on Hyprland is a border and rounded
-        // corners and on anything else is whatever that desktop's windows
-        // have. Drawing our own would be a second frame inside the first.
+        window_background: WindowBackgroundAppearance::Blurred,
+        // Let the compositor handle the window border and resizing.
         window_decorations: Some(WindowDecorations::Server),
         ..crate::ui::surface::options()
     };

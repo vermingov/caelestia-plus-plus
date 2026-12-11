@@ -164,8 +164,7 @@ impl Render for Menu {
         let on = self.modes.iter().filter(|mode| mode.enabled).count();
         let rows: Vec<AnyElement> = self
             .modes
-            .clone()
-            .into_iter()
+            .iter()
             .enumerate()
             .map(|(at, mode)| {
                 let installing = self.installing == Some(mode.id);
@@ -175,8 +174,8 @@ impl Render for Menu {
                         id={("mode", at)}
                         class="flex flex-none items-center gap-[14px] p-[13px] cursor-pointer"
                         rounded={px(13.)}
-                        bg={theme::white(0.045)}
-                        hover={|style| style.bg(theme::white(0.07))}
+                        bg={theme::glass_tile()}
+                        hover={|style| style.bg(theme::white(0.12))}
                         onClick={cx.listener({
                             let mode = mode.clone();
                             move |menu: &mut Menu, _, _, cx| menu.set(&mode, cx)

@@ -254,7 +254,7 @@ impl Render for Face {
                     <div
                         class="relative flex items-center gap-[9px] py-[7px] px-[13px]"
                         rounded={px(999.)}
-                        bg={theme::white(0.07)}
+                        bg={theme::glass_tile()}
                         text_size={px(12.)}
                         text_color={theme::text_dim()}
                     >
@@ -270,8 +270,7 @@ impl Render for Face {
                         <div
                             class="flex items-center gap-[9px] h-[38px] w-[300px] px-[14px]"
                             rounded={px(999.)}
-                            bg={theme::white(0.09)}
-                            shadow={theme::edge(0.08)}
+                            bg={theme::glass_tile()}
                             text_size={px(13.)}
                             when={(self.wrong, |box_| box_.bg(theme::alert().opacity(0.18)))}
                         >

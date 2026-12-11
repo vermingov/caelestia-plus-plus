@@ -167,7 +167,7 @@ pub fn action(label: &str) -> Div {
         <div
             class="flex flex-1 items-center justify-center min-w-[0px] h-[28px] px-[10px] cursor-pointer"
             rounded={px(8.)}
-            bg={theme::white(0.07)}
+            bg={theme::glass_tile()}
             text_size={px(12.5)}
             text_color={theme::text()}
             hover={|style| style.bg(theme::white(0.13)).text_color(theme::text())}

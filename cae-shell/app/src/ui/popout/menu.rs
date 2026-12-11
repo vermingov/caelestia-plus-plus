@@ -54,7 +54,7 @@ fn entry(entry: &tray::MenuEntry, nested: bool) -> Div {
             text_size={px(if nested { 11.5 } else { 12. })}
             text_color={if entry.checked { theme::text() } else { theme::text_dim() }}
             when={(!entry.enabled, |entry| entry.opacity(0.4))}
-            when={(entry.checked, |entry| entry.bg(theme::white(0.09)).shadow(theme::edge(0.08)))}
+            when={(entry.checked, |entry| entry.bg(theme::highlight()))}
             when={(pressable && !entry.checked, |entry| {
                 entry.cursor_pointer().hover(|style| style.bg(theme::white(0.055)).text_color(theme::text()))
             })}

@@ -439,9 +439,7 @@ impl Render for Pane {
                     h={ROW}
                     rounded={px(12.)}
                     bg={theme::highlight()}
-                >
-                    <div class="absolute w-[3px] h-[20px] rounded-full" left={px(0.)} top={(ROW - px(20.)) / 2.} bg={theme::accent()} />
-                </div>
+                />
             };
 
             rsx! {

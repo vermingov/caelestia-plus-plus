@@ -10,13 +10,13 @@ use cae_core::launcher::{schemes, variants, wallpapers};
 use cae_core::{scheme, thumbs};
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, IntoElement, ObjectFit, PathBuilder, PathPromptOptions,
-    Pixels, Render, RetainAllImageCache, SharedString, Window, canvas, div, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgb,
+    Pixels, Render, RetainAllImageCache, SharedString, Task, Window, canvas, div, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgb,
 };
 
 use super::super::Page;
 use super::super::frame::{Reach, page_width};
 use super::super::list::ListPage;
-use super::super::rows::{button, chosen_mark, nothing, page, pick, pressable, row, rule, section_title};
+use super::super::rows::{button, chosen_mark, group, nothing, page, pick, pressable, rule, section_title};
 use super::super::schema;
 use crate::theme;
 use crate::ui::controls::switch;
@@ -41,14 +41,37 @@ fn file_name(path: &str) -> String {
     Path::new(path).file_stem().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-const ROUNDED: Pixels = px(10.);
+/// Keep the CLI identifiers intact for selection and prettify only their labels.
+fn scheme_name(name: &str, flavour: &str) -> String {
+    if name.is_empty() {
+        return "System default".into();
+    }
+    let flavour = if flavour == "default" { "" } else { flavour };
+    let mut label = String::with_capacity(name.len() + flavour.len() + 1);
+    for word in [name, flavour].into_iter().flat_map(|part| part.split(['-', '_', ' '])) {
+        let mut letters = word.chars();
+        let Some(first) = letters.next() else { continue };
+        if !label.is_empty() {
+            label.push(' ');
+        }
+        label.extend(first.to_uppercase());
+        label.push_str(letters.as_str());
+    }
+    label
+}
+
+fn variant_name(id: &str) -> &str {
+    variants::ALL.iter().find(|variant| variant.id == id).map_or(id, |variant| variant.name)
+}
+
+const ROUNDED: Pixels = px(14.);
 
 /// A picture with its corners rounded, or the glass it would sit on while
 /// there is no small copy of it yet. The picture rounds its own corners: a
 /// box clips what is in it to its edges, and not to the curve of them.
 fn picture(source: Option<&PathBuf>, width: Pixels, height: Pixels) -> gpui::Div {
     rsx! {
-        <div class="flex flex-none items-center justify-center" w={width} h={height} rounded={ROUNDED} bg={theme::white(0.04)} shadow={theme::edge(0.05)}>
+        <div class="relative flex flex-none items-center justify-center" w={width} h={height} rounded={ROUNDED} bg={theme::glass_well()}>
             {...source.map(|source| rsx! {
                 <img src={source.clone()} class="flex-none" w={width} h={height} rounded={ROUNDED} object_fit={ObjectFit::Cover} />
             })}
@@ -59,20 +82,26 @@ fn picture(source: Option<&PathBuf>, width: Pixels, height: Pixels) -> gpui::Div
 /// A small landscape in the current scheme when there is no wallpaper.
 /// Draw the hills at the preview size, with the same corners as a picture.
 fn landscape() -> gpui::Div {
-    let sky = linear_gradient(180., linear_color_stop(theme::accent_tint(0.17), 0.), linear_color_stop(theme::accent_tint(0.60), 1.));
+    let sky = linear_gradient(165., linear_color_stop(theme::accent_tint(0.14), 0.), linear_color_stop(theme::alert().opacity(0.82), 1.));
     rsx! {
         <div class="relative size-full" rounded={ROUNDED} bg={sky}>
-            <div class="absolute size-[30px] rounded-full" left={gpui::relative(0.68)} top={gpui::relative(0.2)} bg={theme::accent()} />
+            <div class="absolute flex items-center justify-center size-[54px] rounded-full" left={gpui::relative(0.64)} top={px(24.)} bg={theme::white(0.09)}>
+                <div class="size-[38px] rounded-full" bg={theme::white(0.88)} />
+            </div>
+            {for (x, y, size) in [(0.12, 0.26, 2.), (0.25, 0.13, 3.), (0.46, 0.28, 2.), (0.58, 0.17, 1.5), (0.88, 0.34, 2.)] {
+                <div class="absolute rounded-full" size={px(size)} left={gpui::relative(x)} top={gpui::relative(y)} bg={theme::white(0.64)} />
+            }}
             <canvas
                 class="absolute size-full"
                 prepaint={|_, _, _| ()}
                 paint={|bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
                     let at = |x: f32, y: f32| point(bounds.origin.x + bounds.size.width * x, bounds.origin.y + bounds.size.height * y);
                     let (left, right) = (at(0., 1.), at(1., 1.));
-                    for (start, high, low, end, opacity) in [
-                        (0.54, 0.12, 1.04, 0.48, 0.18),
-                        (0.62, 1.06, 0.21, 0.56, 0.26),
-                        (0.72, 0.53, 1.09, 0.71, 0.38),
+                    for (start, high, low, end, colour) in [
+                        (0.51, 0.02, 0.95, 0.42, theme::accent_tint(0.46)),
+                        (0.54, 0.98, 0.13, 0.49, theme::black(0.26)),
+                        (0.57, 0.30, 0.92, 0.62, theme::black(0.32)),
+                        (0.72, 1.01, 0.30, 0.57, theme::black(0.40)),
                     ] {
                         let mut path = PathBuilder::fill();
                         path.move_to(at(0., start));
@@ -83,7 +112,7 @@ fn landscape() -> gpui::Div {
                         path.curve_to(point(left.x, left.y - ROUNDED), left);
                         path.close();
                         if let Ok(path) = path.build() {
-                            window.paint_path(path, theme::black(opacity));
+                            window.paint_path(path, colour);
                         }
                     }
                 }}
@@ -99,6 +128,7 @@ pub struct Look {
     preview: Option<PathBuf>,
     set: scheme::Current,
     images: Entity<RetainAllImageCache>,
+    refresh: Option<Task<()>>,
 }
 
 impl Look {
@@ -112,27 +142,34 @@ impl Look {
             preview: None,
             set: scheme::current(),
             images: RetainAllImageCache::new(cx),
+            refresh: None,
         };
         look.look(Duration::ZERO, cx);
         look
     }
 
     fn look(&mut self, after: Duration, cx: &mut Context<Self>) {
-        cx.spawn(async move |look, cx| {
-            cx.background_executor().timer(after).await;
-            let found = cx
-                .background_spawn(async {
-                    let wallpaper = wallpapers::current();
-                    let preview = wallpaper.as_ref().and_then(|path| thumbs::thumbnail(Path::new(path)));
-                    (wallpaper, preview, scheme::current())
-                })
-                .await;
-            let _ = look.update(cx, |look: &mut Look, cx| {
-                (look.wallpaper, look.preview, look.set) = found;
-                cx.notify();
-            });
-        })
-        .detach();
+        // A scheme change can still be in flight when returning from Colours.
+        // Confirm once it has settled. A subsequent change cancels this read.
+        self.refresh = Some(cx.spawn(async move |look, cx| {
+            for wait in std::iter::once(after).chain(after.is_zero().then_some(SETTLED)) {
+                cx.background_executor().timer(wait).await;
+                let found = cx
+                    .background_spawn(async {
+                        let wallpaper = wallpapers::current();
+                        let preview = wallpaper.as_ref().and_then(|path| thumbs::thumbnail(Path::new(path)));
+                        (wallpaper, preview, scheme::current())
+                    })
+                    .await;
+                let applied = look.update(cx, |look, cx| {
+                    (look.wallpaper, look.preview, look.set) = found;
+                    cx.notify();
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     fn set_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
@@ -143,40 +180,104 @@ impl Look {
     }
 }
 
+/// The same roles and order used by the scheme picker. The palette is
+/// already loaded by the shell, so the preview never runs the scheme CLI.
+fn active_colours() -> gpui::Div {
+    let swatches = [
+        theme::accent(),
+        theme::coloured("secondary", 0),
+        theme::alert(),
+        theme::coloured("error", 0),
+        theme::coloured("surface", 0),
+    ];
+    rsx! {
+        <div class="flex flex-none items-center gap-[5px]">
+            {for colour in swatches.into_iter().filter(|colour| colour.a > 0.) {
+                <div class="flex-1 h-[24px]" rounded={px(6.)} bg={colour} shadow={theme::edge(0.13)} />
+            }}
+        </div>
+    }
+}
+
 impl Render for Look {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = self.reach.store.read(cx).flag(super::super::store::shell("background.wallpaperEnabled"), true);
         let name = match (&self.wallpaper, shown) {
-            (_, false) => "The wallpaper is switched off".to_string(),
+            (_, false) => "Wallpaper off".to_string(),
             (Some(path), true) => file_name(path),
-            (None, true) => "No wallpaper has been chosen".to_string(),
+            (None, true) => "Choose a wallpaper".to_string(),
         };
-        let scheme = if self.set.flavour == "default" { self.set.name.clone() } else { format!("{} {}", self.set.name, self.set.flavour) };
-        let colours = format!("{scheme}, {}", self.set.variant);
         let preview = self.preview.as_ref().filter(|_| shown);
         let (dark, nav) = (self.set.is_dark(), self.reach.nav.clone());
         let to_colours = nav.clone();
-        let width = (page_width(window) * 0.43).clamp(px(168.), px(304.));
+        let width = (page_width(window) - px(14.)) * 0.50;
+        let height = px(204.);
+        let shade = linear_gradient(180., linear_color_stop(theme::black(0.), 0.), linear_color_stop(theme::black(0.84), 1.));
 
         rsx! {
             <div base={page()} class="pb-[0px]" image_cache={self.images.clone()}>
-                <div class="flex flex-none items-center gap-[24px] pt-[4px] pb-[18px]">
-                    <div base={picture(preview, width, width * 0.625)}>
+                <div class="flex flex-none gap-[14px] pb-[14px]">
+                    <div
+                        base={picture(preview, width, height)}
+                        id="wallpapers"
+                        class="cursor-pointer"
+                        onClick={move |_, window, cx| nav.go(Page::Wallpapers, window, cx)}
+                    >
                         {...preview.is_none().then(landscape)}
+                        <div
+                            class="absolute flex flex-col justify-end w-full h-[112px] px-[16px] pb-[15px] gap-[4px]"
+                            bottom={px(0.)}
+                            rounded={ROUNDED}
+                            bg={shade}
+                            text_color={theme::white(1.)}
+                        >
+                            <div class="flex items-center gap-[6px]" text_size={px(12.5)} text_color={theme::white(0.85)}>
+                                {glyph("wallpaper", px(16.))}
+                                {"Wallpaper"}
+                            </div>
+                            <div class="flex items-center gap-[6px]">
+                                <div class="flex-1 min-w-[0px] truncate" text_size={px(16.)} font_weight={FontWeight::MEDIUM}>{name}</div>
+                                {glyph("chevron_right", px(18.))}
+                            </div>
+                        </div>
+                        <div class="absolute size-full" rounded={ROUNDED} shadow={theme::glass_rim()} hover={|style| style.bg(theme::white(0.06))} />
                     </div>
-                    <div class="flex flex-col flex-1 gap-[5px] min-w-[0px]">
-                        <div class="truncate" text_size={px(16.)} font_weight={FontWeight::MEDIUM}>{name}</div>
-                        <div class="truncate pb-[11px]" text_size={px(13.)} text_color={theme::text_dim()}>{colours}</div>
-                        <div class="flex flex-wrap items-center gap-[8px]">
-                            <div base={button("wallpaper", "Wallpapers", self.wallpaper.is_none())} id="wallpapers" onClick={move |_, window, cx| nav.go(Page::Wallpapers, window, cx)} />
-                            <div base={button("palette", "Colours", false)} id="colours" onClick={move |_, window, cx| to_colours.go(Page::Colours, window, cx)} />
+                    <div class="flex flex-col flex-1 min-w-[0px] px-[18px]" h={height} rounded={ROUNDED} bg={theme::glass_tile()}>
+                        <div
+                            id="colours"
+                            class="flex flex-col flex-1 justify-center gap-[9px] cursor-pointer mx-[-12px] px-[12px] my-[5px]"
+                            rounded={px(10.)}
+                            hover={|style| style.bg(theme::white(0.05))}
+                            onClick={move |_, window, cx| to_colours.go(Page::Colours, window, cx)}
+                        >
+                            <div class="flex items-center gap-[7px]" text_size={px(13.)} text_color={theme::text_dim()}>
+                                {glyph("palette", px(17.)).text_color(theme::accent())}
+                                <div class="flex-1">{"Colour scheme"}</div>
+                                {glyph("chevron_right", px(18.))}
+                            </div>
+                            <div class="flex flex-col gap-[2px] min-w-[0px]">
+                                <div class="truncate" text_size={px(18.)} font_weight={FontWeight::MEDIUM}>{scheme_name(&self.set.name, &self.set.flavour)}</div>
+                                {...(!self.set.variant.is_empty()).then(|| rsx! {
+                                    <div class="truncate" text_size={px(13.)} text_color={theme::text_dim()}>
+                                        {SharedString::from(variant_name(&self.set.variant))}
+                                    </div>
+                                })}
+                            </div>
+                            {active_colours()}
+                        </div>
+                        {rule()}
+                        <div
+                            base={pressable(div())}
+                            id="dark"
+                            class="flex flex-none items-center gap-[8px] h-[44px] my-[5px]"
+                            onClick={cx.listener(move |look, _, _, cx| look.set_dark(!dark, cx))}
+                        >
+                            {glyph(if dark { "dark_mode" } else { "light_mode" }, px(18.)).text_color(theme::accent())}
+                            <div class="flex-1" text_size={px(14.)}>{"Dark theme"}</div>
+                            {switch(dark)}
                         </div>
                     </div>
                 </div>
-                <div base={pressable(row("Dark theme", "", true))} id="dark" onClick={cx.listener(move |look, _, _, cx| look.set_dark(!dark, cx))}>
-                    {switch(dark)}
-                </div>
-                {rule()}
                 {self.rest.clone()}
             </div>
         }
@@ -341,8 +442,16 @@ impl Render for Wallpapers {
                 };
                 rsx! {
                     <div id={("tile", index)} class="relative flex flex-col flex-none gap-[7px] cursor-pointer" w={width} onClick={cx.listener(move |page, _, window, cx| page.press(index, window, cx))}>
-                        {picture(source, width, height).when(current, |picture| picture.shadow(theme::edge_in(theme::accent())))}
-                        <div class="flex items-center gap-[6px]" text_size={px(12.)}>
+                        {picture(source, width, height)}
+                        <div
+                            class="absolute"
+                            w={width}
+                            h={height}
+                            rounded={ROUNDED}
+                            shadow={if current { theme::tile_lifted() } else { theme::glass_rim() }}
+                            hover={|style| style.bg(theme::white(0.07))}
+                        />
+                        <div class="flex items-center gap-[6px] px-[3px]" text_size={px(13.)}>
                             {...matches!(tile, Tile::Folder { .. }).then(|| glyph("folder", px(15.)).text_color(theme::text_faint()))}
                             <div class="flex-1 min-w-[0px] truncate" text_color={if current { theme::text() } else { theme::text_dim() }}>{name}</div>
                             <div class="flex-none" text_color={theme::text_faint()}>{note}</div>
@@ -368,7 +477,7 @@ impl Render for Wallpapers {
             <div base={page()} image_cache={self.images.clone()}>
                 <div class="flex flex-none items-center gap-[8px] pt-[2px] pb-[18px]">
                     <div base={button("shuffle", "Random", false)} id="random" onClick={cx.listener(|page, _, _, cx| page.random(cx))} />
-                    <div base={button("folder_open", "Choose a file", false)} id="browse" onClick={cx.listener(|page, _, _, cx| page.browse(cx))} />
+                    <div base={button("folder_open", "Choose a file", true)} id="browse" onClick={cx.listener(|page, _, _, cx| page.browse(cx))} />
                 </div>
                 <div class="flex flex-wrap" gap={GAP}>{...tiles}</div>
                 {...(self.looked && self.tiles.is_empty()).then(|| nothing("hide_image", "No pictures in the wallpaper folder"))}
@@ -383,6 +492,7 @@ pub struct Colours {
     schemes: Vec<schemes::Scheme>,
     set: scheme::Current,
     looked: bool,
+    settling: Option<Task<()>>,
 }
 
 impl Colours {
@@ -396,20 +506,20 @@ impl Colours {
             });
         })
         .detach();
-        Colours { schemes: Vec::new(), set: scheme::current(), looked: false }
+        Colours { schemes: Vec::new(), set: scheme::current(), looked: false, settling: None }
     }
 
     fn settle(&mut self, cx: &mut Context<Self>) {
         cx.notify();
-        cx.spawn(async move |page, cx| {
+        // Only the most recent choice should refresh the selection.
+        self.settling = Some(cx.spawn(async move |page, cx| {
             cx.background_executor().timer(SETTLED).await;
             let set = cx.background_spawn(async { scheme::current() }).await;
             let _ = page.update(cx, |page: &mut Colours, cx| {
                 page.set = set;
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn choose(&mut self, name: String, flavour: String, cx: &mut Context<Self>) {
@@ -430,7 +540,8 @@ fn swatches(colours: &[String]) -> gpui::Div {
         <div class="flex flex-none items-center gap-[3px]">
             {for colour in colours {
                 <div
-                    class="flex-none size-[14px] rounded-full"
+                    class="flex-none size-[20px]"
+                    rounded={px(6.)}
                     bg={rgb(u32::from_str_radix(colour.trim_start_matches('#'), 16).unwrap_or(0))}
                     shadow={theme::edge(0.12)}
                 />
@@ -448,7 +559,7 @@ impl Render for Colours {
             .map(|(index, scheme)| {
                 let chosen = scheme.name == self.set.name && scheme.flavour == self.set.flavour;
                 let (name, flavour) = (scheme.name.clone(), scheme.flavour.clone());
-                let label = if scheme.flavour == "default" { scheme.name.clone() } else { format!("{} {}", scheme.name, scheme.flavour) };
+                let label = scheme_name(&scheme.name, &scheme.flavour);
                 rsx! {
                     <div class="flex flex-col flex-none">
                         {...(index > 0).then(rule)}
@@ -468,26 +579,44 @@ impl Render for Colours {
 
         rsx! {
             <div base={page()}>
-                {section_title("Variant", true)}
-                {for (index, variant) in variants::ALL.iter().enumerate() {
-                    <div class="flex flex-col flex-none" key={index}>
-                        {...(index > 0).then(rule)}
-                        <div
-                            base={pick(variant.icon, variant.name, variant.description, variant.id == self.set.variant)}
-                            id={("variant", index)}
-                            onClick={cx.listener(move |page, _, _, cx| page.vary(variant.id, cx))}
-                        >
-                            {...(variant.id == self.set.variant).then(chosen_mark)}
+                {section_title("Palette style", true)}
+                <div base={group()}>
+                    {for (index, variant) in variants::ALL.iter().enumerate() {
+                        <div class="flex flex-col flex-none" key={index}>
+                            {...(index > 0).then(rule)}
+                            <div
+                                base={pick(variant.icon, variant.name, variant.description, variant.id == self.set.variant)}
+                                id={("variant", index)}
+                                onClick={cx.listener(move |page, _, _, cx| page.vary(variant.id, cx))}
+                            >
+                                {...(variant.id == self.set.variant).then(chosen_mark)}
+                            </div>
                         </div>
-                    </div>
-                }}
+                    }}
+                </div>
 
-                {section_title("Scheme", false)}
-                {...schemes}
-                {...(!self.looked).then(|| rsx! {
-                    <div class="py-[14px]" text_size={px(12.5)} text_color={theme::text_faint()}>{SharedString::from("Asking for the schemes")}</div>
-                })}
+                {section_title("Colour schemes", false)}
+                <div base={group()}>
+                    {...schemes}
+                    {...(!self.looked).then(|| nothing("palette", "Loading colour schemes…"))}
+                    {...(self.looked && self.schemes.is_empty()).then(|| nothing("palette", "No colour schemes found"))}
+                </div>
             </div>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{scheme_name, variant_name};
+
+    #[test]
+    fn scheme_labels_keep_custom_names_and_handle_missing_state() {
+        assert_eq!(scheme_name("catppuccin", "mocha"), "Catppuccin Mocha");
+        assert_eq!(scheme_name("myPalette", "default"), "MyPalette");
+        assert_eq!(scheme_name("dark-forest", "deep_blue"), "Dark Forest Deep Blue");
+        assert_eq!(scheme_name("", ""), "System default");
+        assert_eq!(variant_name("tonalspot"), "Tonal Spot");
+        assert_eq!(variant_name("custom"), "custom");
     }
 }

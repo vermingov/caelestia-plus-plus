@@ -282,7 +282,7 @@ fn active_window(active: &cae_core::hypr::Active, hover: &Hover) -> AnyElement {
             class="flex flex-shrink-1 items-baseline gap-[8px] min-w-[0px] h-[26px] px-[4px]"
             rounded={theme::PILL_RADIUS}
             text_size={px(12.)}
-            hover={|style| style.bg(theme::white(0.08))}
+            hover={|style| style.bg(theme::glass_tile())}
         >
             <div class="flex-none" text_color={theme::text()}>{name}</div>
             {...detail.map(|title| rsx! {

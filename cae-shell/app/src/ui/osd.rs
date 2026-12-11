@@ -512,7 +512,12 @@ impl Pane {
                 <div class="flex-none font-medium" text_size={px(if muted { 11. } else { 13. })} text_color={colour} font_features={theme::tabular()}>
                     {if muted { "Muted".to_string() } else { shown.to_string() }}
                 </div>
-                <div class="relative flex flex-col flex-none justify-end w-[12px] rounded-full overflow-hidden" h={BAR} bg={theme::white(0.13)}>
+                <div
+                    class="relative flex flex-col flex-none justify-end w-[12px] rounded-full overflow-hidden"
+                    h={BAR}
+                    bg={theme::glass_well()}
+                    shadow={theme::glass_rim()}
+                >
                     <canvas class="absolute size-full" prepaint={|_, _, _| ()} paint={move |track, _, window, _| listen(track, window)} />
                     <div class="w-full rounded-full" h={relative(part)} bg={colour} />
                 </div>

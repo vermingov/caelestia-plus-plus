@@ -270,7 +270,7 @@ impl Render for Prompt {
                     <div
                         class="flex flex-col flex-none gap-[6px] p-[12px]"
                         rounded={px(12.)}
-                        bg={theme::white(0.05)}
+                        bg={theme::glass_tile()}
                     >
                         {line("Reaching", asking.reaching.clone())}
                         {line("Path", asking.exe.clone())}

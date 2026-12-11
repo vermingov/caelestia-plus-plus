@@ -159,8 +159,8 @@ impl Render for Power {
                 {...(!power.available.is_empty()).then(|| rsx! {
                     <div
                         class="flex flex-none items-center justify-between gap-[6px] p-[4px] rounded-full"
-                        bg={theme::white(0.045)}
-                        shadow={theme::edge(0.05)}
+                        bg={theme::glass_well()}
+                        shadow={theme::edge(0.09)}
                     >
                         {for (index, profile) in power.available.iter().enumerate() {
                             <div

@@ -8,7 +8,7 @@ use gpui::{AnyElement, AppContext, Context, IntoElement, Render, Window, div, pr
 
 use super::super::Page;
 use super::super::frame::Reach;
-use super::super::rows::{chosen_mark, leads, level, nothing, page, pick, press, rule, section_title};
+use super::super::rows::{chosen_mark, group, leads, level, nothing, page, pick, press, rule, section_title};
 use super::super::store::shell;
 use crate::ui::rsx;
 use crate::ui::slider::{Slide, slider};
@@ -77,10 +77,8 @@ impl Audio {
         } else {
             (system.microphone.clone(), &self.input, &self.sources, "source")
         };
-        let title = if output { "Output" } else { "Input" };
         let Some(now) = now else {
             return vec![
-                section_title(title, output).into_any_element(),
                 nothing(if output { "speaker" } else { "mic_off" }, if output { "No output device" } else { "No microphone" })
                     .into_any_element(),
             ];
@@ -105,7 +103,6 @@ impl Audio {
         };
 
         let mut rows = vec![
-            section_title(title, output).into_any_element(),
             level(mute, if output { "Volume" } else { "Microphone" }, says).into_any_element(),
             rsx! { <div class="flex-none pb-[10px]" when={(now.muted, |track| track.opacity(0.45))}>{slider(slide, now.level, (0, loudest), set)}</div> }
                 .into_any_element(),
@@ -140,14 +137,18 @@ impl Render for Audio {
         let nav = self.reach.nav.clone();
         rsx! {
             <div base={page()}>
-                {...self.end(true, cx)}
-                {...self.end(false, cx)}
-                <div class="flex-none h-[22px]" />
-                <div
-                    base={leads("tune", "App volumes", playing)}
-                    id="apps"
-                    onClick={move |_, window, cx| nav.go(Page::AppVolumes, window, cx)}
-                />
+                {section_title("Output", true)}
+                <div base={group()}>{...self.end(true, cx)}</div>
+                {section_title("Input", false)}
+                <div base={group()}>{...self.end(false, cx)}</div>
+                <div class="flex-none h-[18px]" />
+                <div base={group()}>
+                    <div
+                        base={leads("tune", "App volumes", playing)}
+                        id="apps"
+                        onClick={move |_, window, cx| nav.go(Page::AppVolumes, window, cx)}
+                    />
+                </div>
             </div>
         }
     }
@@ -207,35 +208,37 @@ impl Render for AppVolumes {
         }
         rsx! {
             <div base={page()}>
-                {for (place, stream) in self.streams.iter().enumerate() {
-                    <div class="flex flex-col flex-none" key={stream.index as usize}>
-                        {...(place > 0).then(rule)}
-                        {{
-                            let (index, muted) = (stream.index, stream.muted);
-                            let slide = self.slides.iter().find(|(known, _)| *known == index).map(|(_, slide)| slide.clone()).unwrap_or_default();
-                            let mute = rsx! {
-                                <div
-                                    base={press(speaker(stream.level, muted), muted)}
-                                    id={("mute", index as usize)}
-                                    onClick={cx.listener(move |page, _, _, cx| page.mute(index, !muted, cx))}
-                                />
-                            };
-                            let label = if stream.playing.is_empty() { stream.name.clone() } else { format!("{}  ·  {}", stream.name, stream.playing) };
-                            let says = if muted { "Muted".to_string() } else { format!("{}%", slide.showing(stream.level)) };
-                            let set = move |value: i64, cx: &mut gpui::App| {
-                                cx.background_spawn(async move { streams::set_level(index, value) }).detach();
-                            };
-                            rsx! {
-                                <div class="flex flex-col flex-none">
-                                    {level(mute, label, says)}
-                                    <div class="flex-none pb-[10px]" when={(muted, |track| track.opacity(0.45))}>
-                                        {slider(&slide, stream.level, (0, 150), set)}
+                <div base={group()}>
+                    {for (place, stream) in self.streams.iter().enumerate() {
+                        <div class="flex flex-col flex-none" key={stream.index as usize}>
+                            {...(place > 0).then(rule)}
+                            {{
+                                let (index, muted) = (stream.index, stream.muted);
+                                let slide = self.slides.iter().find(|(known, _)| *known == index).map(|(_, slide)| slide.clone()).unwrap_or_default();
+                                let mute = rsx! {
+                                    <div
+                                        base={press(speaker(stream.level, muted), muted)}
+                                        id={("mute", index as usize)}
+                                        onClick={cx.listener(move |page, _, _, cx| page.mute(index, !muted, cx))}
+                                    />
+                                };
+                                let label = if stream.playing.is_empty() { stream.name.clone() } else { format!("{}  ·  {}", stream.name, stream.playing) };
+                                let says = if muted { "Muted".to_string() } else { format!("{}%", slide.showing(stream.level)) };
+                                let set = move |value: i64, cx: &mut gpui::App| {
+                                    cx.background_spawn(async move { streams::set_level(index, value) }).detach();
+                                };
+                                rsx! {
+                                    <div class="flex flex-col flex-none">
+                                        {level(mute, label, says)}
+                                        <div class="flex-none pb-[10px]" when={(muted, |track| track.opacity(0.45))}>
+                                            {slider(&slide, stream.level, (0, 150), set)}
+                                        </div>
                                     </div>
-                                </div>
-                            }
-                        }}
-                    </div>
-                }}
+                                }
+                            }}
+                        </div>
+                    }}
+                </div>
             </div>
         }
     }

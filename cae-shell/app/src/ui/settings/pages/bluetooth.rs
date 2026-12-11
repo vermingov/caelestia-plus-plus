@@ -8,7 +8,7 @@ use gpui::{AnyElement, AppContext, Context, IntoElement, Render, SharedString, W
 
 use super::super::Page;
 use super::super::frame::Reach;
-use super::super::rows::{button, chosen_mark, fact, leads, nothing, page, pick, press, press_twice, pressable, row, rule, section_title};
+use super::super::rows::{button, chosen_mark, fact, group, leads, nothing, page, pick, press, press_twice, pressable, row, rule, section_title};
 use crate::theme;
 use crate::ui::controls::{meter, switch};
 use crate::ui::glyph::glyph;
@@ -150,34 +150,40 @@ impl Render for Bluetooth {
 
         rsx! {
             <div base={page()}>
-                <div base={pressable(row("Bluetooth", "", true))} id="power" onClick={cx.listener(move |page, _, _, cx| page.power(!powered, cx))}>
-                    {switch(powered)}
+                <div base={group()}>
+                    <div base={pressable(row("Bluetooth", "", true))} id="power" onClick={cx.listener(move |page, _, _, cx| page.power(!powered, cx))}>
+                        {switch(powered)}
+                    </div>
+                    {...powered.then(|| devices).into_iter().flatten()}
+                    {...(powered && self.paired.is_empty()).then(|| nothing("devices_other", "No paired devices"))}
+                    {...(!powered).then(|| nothing("bluetooth_disabled", "Bluetooth is off"))}
                 </div>
-                {...powered.then(|| devices).into_iter().flatten()}
-                {...(powered && self.paired.is_empty()).then(|| nothing("devices_other", "Nothing is paired"))}
-                {...(!powered).then(|| nothing("bluetooth_disabled", "Bluetooth is off"))}
 
                 {...powered.then(|| {
                     let nav = self.reach.nav.clone();
                     rsx! {
                         <div class="flex flex-col flex-none">
                             <div class="flex-none h-[18px]" />
-                            <div base={leads("add", "Pair a new device", "")} id="pair" onClick={move |_, window, cx| nav.go(Page::Pairing, window, cx)} />
-                            {section_title("To other devices", false)}
-                            <div
-                                base={pressable(row("Discoverable", "Devices nearby can find this computer", true))}
-                                id="discoverable"
-                                onClick={cx.listener(move |page, _, _, cx| page.show_itself(true, !adapter.discoverable, cx))}
-                            >
-                                {switch(adapter.discoverable)}
+                            <div base={group()}>
+                                <div base={leads("add", "Pair a new device", "")} id="pair" onClick={move |_, window, cx| nav.go(Page::Pairing, window, cx)} />
                             </div>
-                            {rule()}
-                            <div
-                                base={pressable(row("Pairable", "Devices nearby can ask to pair with it", true))}
-                                id="pairable"
-                                onClick={cx.listener(move |page, _, _, cx| page.show_itself(false, !adapter.pairable, cx))}
-                            >
-                                {switch(adapter.pairable)}
+                            {section_title("Visibility and pairing", false)}
+                            <div base={group()}>
+                                <div
+                                    base={pressable(row("Discoverable", "Devices nearby can find this computer", true))}
+                                    id="discoverable"
+                                    onClick={cx.listener(move |page, _, _, cx| page.show_itself(true, !adapter.discoverable, cx))}
+                                >
+                                    {switch(adapter.discoverable)}
+                                </div>
+                                {rule()}
+                                <div
+                                    base={pressable(row("Pairable", "Allow nearby devices to request pairing", true))}
+                                    id="pairable"
+                                    onClick={cx.listener(move |page, _, _, cx| page.show_itself(false, !adapter.pairable, cx))}
+                                >
+                                    {switch(adapter.pairable)}
+                                </div>
                             </div>
                         </div>
                     }
@@ -293,21 +299,25 @@ impl Render for Device {
                     />
                 </div>
 
-                {flip("Trusted", "May connect by itself", "trusted", device.trusted, bluetooth::set_trusted, cx)}
-                {rule()}
-                {flip("Blocked", "May not connect at all", "blocked", device.blocked, bluetooth::set_blocked, cx)}
-                {rule()}
-                {flip("Wakes this computer", "", "wakes", device.wakes, bluetooth::set_wakes, cx)}
+                <div base={group()}>
+                    {flip("Trusted", "Allow automatic connections", "trusted", device.trusted, bluetooth::set_trusted, cx)}
+                    {rule()}
+                    {flip("Blocked", "Prevent this device from connecting", "blocked", device.blocked, bluetooth::set_blocked, cx)}
+                    {rule()}
+                    {flip("Wakes this computer", "", "wakes", device.wakes, bluetooth::set_wakes, cx)}
+                </div>
 
-                {section_title("About it", false)}
-                {...device.battery.map(|battery| rsx! {
-                    <div class="flex flex-col flex-none">
-                        {fact("Battery", format!("{battery}%"))}
-                        <div class="pb-[10px]">{meter(f64::from(battery))}</div>
-                        {rule()}
-                    </div>
-                })}
-                {fact("Address", device.address.clone())}
+                {section_title("Device details", false)}
+                <div base={group()}>
+                    {...device.battery.map(|battery| rsx! {
+                        <div class="flex flex-col flex-none">
+                            {fact("Battery", format!("{battery}%"))}
+                            <div class="pb-[10px]">{meter(f64::from(battery))}</div>
+                            {rule()}
+                        </div>
+                    })}
+                    {fact("Address", device.address.clone())}
+                </div>
                 {...failure_line(&self.failure)}
             </div>
         }
@@ -376,22 +386,24 @@ impl Render for Pairing {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         rsx! {
             <div base={page()}>
-                {section_title("Nearby, and ready to pair", true)}
-                {for (index, (address, name)) in self.nearby.iter().enumerate() {
-                    <div class="flex flex-col flex-none" key={index}>
-                        {...(index > 0).then(rule)}
-                        <div
-                            base={pick("bluetooth", name.clone(), if self.pairing == *address { "Pairing".to_string() } else { address.clone() }, false)}
-                            id={("nearby", index)}
-                            when={(!self.pairing.is_empty(), |row| row.opacity(0.55))}
-                            onClick={cx.listener({
-                                let address = address.clone();
-                                move |page, _, window, cx| page.pair(address.clone(), window, cx)
-                            })}
-                        />
-                    </div>
-                }}
-                {...self.nearby.is_empty().then(|| nothing("bluetooth_searching", "Looking. Put the device in its pairing mode"))}
+                {section_title("Nearby devices", true)}
+                <div base={group()}>
+                    {for (index, (address, name)) in self.nearby.iter().enumerate() {
+                        <div class="flex flex-col flex-none" key={index}>
+                            {...(index > 0).then(rule)}
+                            <div
+                                base={pick("bluetooth", name.clone(), if self.pairing == *address { "Pairing".to_string() } else { address.clone() }, false)}
+                                id={("nearby", index)}
+                                when={(!self.pairing.is_empty(), |row| row.opacity(0.55))}
+                                onClick={cx.listener({
+                                    let address = address.clone();
+                                    move |page, _, window, cx| page.pair(address.clone(), window, cx)
+                                })}
+                            />
+                        </div>
+                    }}
+                    {...self.nearby.is_empty().then(|| nothing("bluetooth_searching", "Searching… Put your device in pairing mode."))}
+                </div>
                 {...failure_line(&self.failure)}
             </div>
         }

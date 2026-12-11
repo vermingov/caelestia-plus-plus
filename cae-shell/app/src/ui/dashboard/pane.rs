@@ -26,6 +26,7 @@ const BAR: f32 = 50.;
 pub const SURFACE: Size<Pixels> = Size { width: px(48. + 900. + 48.), height: px(50. + 448. + 48.) };
 
 const HEAD: Pixels = px(52.);
+const TAB_MARKER: Size<Pixels> = Size { width: px(156.), height: px(34.) };
 
 const ENTER: Duration = Duration::from_millis(260);
 const LEAVE: Duration = Duration::from_millis(170);
@@ -214,10 +215,12 @@ impl Render for Pane {
             >
                 {...several.then(|| rsx! {
                     <div
-                        class="absolute h-[3px] w-[104px] rounded-full"
-                        bottom={px(0.)}
-                        left={tab_width * (marker + 0.5) - px(52.)}
-                        bg={theme::accent()}
+                        class="absolute rounded-full"
+                        top={(HEAD - TAB_MARKER.height) / 2.}
+                        left={tab_width * (marker + 0.5) - TAB_MARKER.width / 2.}
+                        w={TAB_MARKER.width}
+                        h={TAB_MARKER.height}
+                        bg={theme::glass_tile()}
                     />
                 })}
                 {for (index, tab) in self.tabs.iter().copied().enumerate() {
@@ -271,7 +274,7 @@ impl Render for Pane {
                         // Square where it meets the bar, round where it ends:
                         // one shape continuing out of another, rather than a
                         // second shape parked under the first.
-                        rounded_b={px(15.)}
+                        rounded_b={theme::RADIUS}
                         bg={theme::pane()}
                         shadow={theme::hanging_shadows()}
                         text_color={theme::text()}

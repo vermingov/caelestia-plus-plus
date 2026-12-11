@@ -48,7 +48,7 @@ impl Weather {
             }
         };
         rsx! {
-            <div class="flex flex-col flex-none justify-between w-[290px] h-full p-[24px]" rounded_bl={px(15.)} bg={theme::accent_tint(0.055)}>
+            <div class="flex flex-col flex-none justify-between w-[290px] h-full p-[24px]" rounded_bl={theme::RADIUS} bg={theme::glass_well()}>
                 <div class="flex flex-col gap-[4px]">
                     <div class="truncate" text_size={px(19.)} font_weight={FontWeight::MEDIUM}>
                         {if weather.place.city.is_empty() { "Here".to_string() } else { weather.place.city.clone() }}

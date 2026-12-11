@@ -9,7 +9,7 @@ use gpui::{Context, Entity, IntoElement, Render, Window, div, prelude::*, px};
 
 use super::super::frame::Reach;
 use super::super::list::ListPage;
-use super::super::rows::{page, pressable, row, rule, section_title};
+use super::super::rows::{group, page, pressable, row, rule, section_title};
 use super::super::schema;
 use super::super::store::shell;
 use crate::ui::controls::switch;
@@ -20,11 +20,11 @@ use crate::ui::rsx;
 /// not here: those are switched by preferences of their own, below.
 pub const ENTRIES: [(&str, &str, &str); 10] = [
     ("workspaces", "Workspaces", ""),
-    ("specials", "Special workspaces", "Shown while one has something in it"),
-    ("media", "Now playing", "Shown while something is playing"),
-    ("visualiser", "Visualiser", "The spectrum along the foot of the bar"),
-    ("firewall", "Security", "The shield, and what is waiting for a verdict"),
-    ("features", "Features", "The wrench, and which modes are on"),
+    ("specials", "Special workspaces", "Show active special workspaces"),
+    ("media", "Now playing", "Show the current track during playback"),
+    ("visualiser", "Visualiser", "Display the audio spectrum along the bottom of the bar"),
+    ("firewall", "Security", "Show the security shield and pending requests"),
+    ("features", "Features", "Show the tools menu and active modes"),
     ("tray", "Tray", ""),
     ("statusIcons", "Status icons", ""),
     ("clock", "Clock", ""),
@@ -58,22 +58,24 @@ impl Render for Bar {
 
         rsx! {
             <div base={page()} class="pb-[0px]">
-                {section_title("On the bar", true)}
-                {for (index, (id, label, note)) in ENTRIES.into_iter().enumerate() {
-                    <div class="flex flex-col" key={index}>
-                        {...(index > 0).then(rule)}
-                        <div
-                            base={pressable(row(label, note, true))}
-                            id={("carries", index)}
-                            onClick={cx.listener({
-                                let on = carried(id);
-                                move |bar, _, _, cx| bar.carry(id, !on, cx)
-                            })}
-                        >
-                            {switch(carried(id))}
+                {section_title("Bar items", true)}
+                <div base={group()}>
+                    {for (index, (id, label, note)) in ENTRIES.into_iter().enumerate() {
+                        <div class="flex flex-col" key={index}>
+                            {...(index > 0).then(rule)}
+                            <div
+                                base={pressable(row(label, note, true))}
+                                id={("carries", index)}
+                                onClick={cx.listener({
+                                    let on = carried(id);
+                                    move |bar, _, _, cx| bar.carry(id, !on, cx)
+                                })}
+                            >
+                                {switch(carried(id))}
+                            </div>
                         </div>
-                    </div>
-                }}
+                    }}
+                </div>
                 <div class="flex-none h-[26px]" />
                 {self.rest.clone()}
             </div>

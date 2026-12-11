@@ -23,7 +23,7 @@ fn card(children: Vec<AnyElement>) -> gpui::Div {
         <div
             class="flex flex-col flex-none gap-[10px] p-[14px]"
             rounded={px(13.)}
-            bg={theme::white(0.048)}
+            bg={theme::glass_tile()}
         >
             {...children}
         </div>
@@ -39,8 +39,8 @@ fn mark(symbol: &'static str, lit: bool) -> gpui::Div {
     rsx! {
         <div
             class="flex flex-none items-center justify-center size-[38px] rounded-full"
-            bg={theme::accent_tint(if lit { 0.23 } else { 0.10 })}
-            text_color={theme::accent()}
+            bg={if lit { theme::highlight() } else { theme::glass_well() }}
+            text_color={if lit { theme::accent() } else { theme::text_dim() }}
         >
             {glyph(symbol, px(20.))}
         </div>
@@ -254,12 +254,15 @@ impl Render for Recorder {
             </div>
         };
 
-        let rows: Vec<AnyElement> = self.made.iter().take(24).enumerate().map(|(at, made)| self.row(at, made, cx)).collect();
         let mut parts = vec![head.into_any_element(), choices.into_any_element()];
-        if listing && !rows.is_empty() {
+        if listing && !self.made.is_empty() {
             parts.push(
                 rsx! {
-                    <div id="recordings" class="flex flex-col flex-none gap-[2px] overflow-y-scroll" max_h={px(132.)}>{...rows}</div>
+                    <div id="recordings" class="flex flex-col flex-none gap-[2px] overflow-y-scroll" max_h={px(132.)}>
+                        {for (at, made) in self.made.iter().take(24).enumerate() {
+                            {self.row(at, made, cx)}
+                        }}
+                    </div>
                 }
                 .into_any_element(),
             );
@@ -356,7 +359,7 @@ fn switch(
             id={id}
             class="flex flex-1 items-center justify-center h-[44px] cursor-pointer"
             rounded={px(12.)}
-            bg={if on { theme::accent() } else { theme::white(0.07) }}
+            bg={if on { theme::accent().into() } else { theme::glass_well() }}
             text_color={if on { theme::on_accent() } else { theme::text_dim() }}
             hover={move |style| if on { style.bg(theme::accent_tint(0.87)) } else { style.bg(theme::white(0.13)).text_color(theme::text()) }}
             onClick={pressed}

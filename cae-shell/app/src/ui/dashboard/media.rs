@@ -213,8 +213,8 @@ impl Media {
                     class="flex flex-none items-center justify-center rounded-full"
                     size={px(if large { 44. } else { 36. })}
                     text_color={if live { theme::text() } else { theme::text_faint() }}
-                    when={(large, |button| button.bg(if live { theme::accent_tint(0.15) } else { theme::white(0.06) }))}
-                    when={(large && live, |button| button.text_color(theme::accent()))}
+                    when={(large, |button| button.bg(if live { theme::highlight() } else { theme::glass_tile() }))}
+                    when={(large && live, |button| button.shadow(theme::glass_rim()).text_color(theme::accent()))}
                     when={(live, |button| button.cursor_pointer().hover(|style| style.bg(if large { theme::accent_tint(0.23) } else { theme::white(0.09) })))}
                     onClick={cx.listener(move |page, _, _, cx| if live { page.control(action, cx) })}
                 >
@@ -324,7 +324,7 @@ impl Render for Media {
                         class="flex flex-none items-center h-[26px] px-[10px] cursor-pointer max-w-[120px]"
                         rounded={px(7.)}
                         text_size={px(12.)}
-                        bg={if is_shown { theme::accent_tint(0.12) } else { theme::white(0.04) }}
+                        bg={if is_shown { theme::highlight() } else { theme::glass_tile() }}
                         text_color={if is_shown { theme::accent() } else { theme::text_dim() }}
                         when={(!is_shown, |button| button.hover(|style| style.bg(theme::white(0.08)).text_color(theme::text())))}
                         onClick={cx.listener(move |page, _, _, cx| {
@@ -358,9 +358,9 @@ impl Render for Media {
 
         rsx! {
             <div class="flex size-full" image_cache={self.pictures.cache()}>
-                <div class="flex flex-col flex-none justify-between w-[340px] h-full p-[24px]" rounded_bl={px(15.)} bg={theme::accent_tint(0.055)}>
+                <div class="flex flex-col flex-none justify-between w-[340px] h-full p-[24px]" rounded_bl={theme::RADIUS} bg={theme::glass_well()}>
                     <div class="flex items-center gap-[18px]">
-                        <div class="flex flex-none items-center justify-center size-[112px]" rounded={px(12.)} bg={theme::white(0.05)} text_color={theme::text_dim()}>
+                        <div class="flex flex-none items-center justify-center size-[112px]" rounded={px(12.)} bg={theme::glass_tile()} text_color={theme::text_dim()}>
                             {match &self.cover {
                                 Some(cover) => rsx! { <img src={cover.clone()} class="flex-none size-full" rounded={px(12.)} object_fit={ObjectFit::Cover} /> }
                                     .into_any_element(),

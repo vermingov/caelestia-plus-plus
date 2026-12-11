@@ -3,11 +3,12 @@
 //! Dark surfaces keep text legible over a wallpaper. Active controls,
 //! selected rows and progress pick up the user's colours from scheme.json.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use gpui::{Background, BoxShadow, FontFeatures, Hsla, Pixels, hsla, linear_color_stop, linear_gradient, px, rgba};
+use cae_core::logo::Glass;
+use gpui::{Background, BoxShadow, FontFeatures, Hsla, Pixels, glass_background, hsla, linear_color_stop, linear_gradient, px, rgba};
 
 /// The pill's own height, and the gap above it. The bar's surface is exactly
 /// the two together: popouts are windows of their own, so nothing taller has
@@ -15,9 +16,9 @@ use gpui::{Background, BoxShadow, FontFeatures, Hsla, Pixels, hsla, linear_color
 pub const PILL: Pixels = px(38.);
 pub const FLOAT: Pixels = px(12.);
 
-pub const PILL_RADIUS: Pixels = px(8.);
+pub const PILL_RADIUS: Pixels = px(11.);
 /// A panel's corners: rounder than a pill's, because it is a bigger thing.
-pub const RADIUS: Pixels = px(16.);
+pub const RADIUS: Pixels = px(20.);
 pub const GAP: Pixels = px(6.);
 
 pub const FONT: &str = "Rubik";
@@ -57,7 +58,7 @@ pub fn text_faint() -> Hsla {
 
 /// GPUI paints on the UI thread. Keep converted colours there and check
 /// the timestamp at most once per 400ms of drawing.
-fn coloured(key: &str, fallback: u32) -> Hsla {
+pub(crate) fn coloured(key: &str, fallback: u32) -> Hsla {
     thread_local! {
         static KEPT: RefCell<Palette> = RefCell::new(Palette::read(cae_core::scheme::modified()));
     }
@@ -121,22 +122,52 @@ pub fn on_accent() -> Hsla {
     coloured("onPrimary", 0x1a0d0cff)
 }
 
-/// The pill's surface. Denser than it would be over a compositor blur,
-/// because there is none behind this surface: at this alpha it still takes
-/// the colour of what is behind it without turning to soup over a busy
-/// wallpaper.
+thread_local! {
+    static MATERIAL: Cell<Glass> = const { Cell::new(Glass::Balanced) };
+}
+
+pub fn set_glass(value: Glass) -> bool {
+    MATERIAL.replace(value) != value
+}
+
+/// Leave enough contrast for text without a blur, and keep the entire
+/// body above Hyprland's 0.6 layer blur threshold, even in Clear.
+fn glass(top: u32, bottom: u32, reflection: f32) -> Background {
+    let material = MATERIAL.get();
+    let tint = |colour: u32| {
+        let mut colour: Hsla = rgba(colour).into();
+        colour.a = match material {
+            Glass::Opaque => 1.,
+            Glass::Clear => (colour.a - 0.095).max(0.62),
+            Glass::Balanced => colour.a,
+            Glass::Dense => (colour.a + 0.115).min(0.98),
+        };
+        colour
+    };
+    glass_background(tint(top), tint(bottom), reflection)
+}
+
+/// The always-visible bar uses a stronger tint so it needs no live blur.
 pub fn face() -> Background {
-    linear_gradient(180., linear_color_stop(rgba(0x21232bf2), 0.), linear_color_stop(rgba(0x181a21f2), 1.))
+    glass(0x292c37d5, 0x12141bdc, 1.)
 }
 
-/// The bar ends at the pill's bottom edge. Only an inset fits there.
-pub fn face_shadows() -> Vec<BoxShadow> {
-    edge(0.08)
-}
-
-/// A panel's surface: the pill's own glass, lit from one corner.
 pub fn panel() -> Background {
-    linear_gradient(160., linear_color_stop(rgba(0x24262ff2), 0.), linear_color_stop(rgba(0x191b22f5), 1.))
+    glass(0x272b38c5, 0x11151dd1, 0.94)
+}
+
+/// A clear raised surface inside a tinted pane. Light falls towards the
+/// lower right, leaving the wallpaper and accent visible through the tint.
+pub fn glass_tile() -> Background {
+    glass_background(rgba(0xedf2ff19).into(), rgba(0xe4eaff09).into(), 0.64)
+}
+
+pub fn glass_well() -> Background {
+    linear_gradient(180., linear_color_stop(black(0.30), 0.), linear_color_stop(black(0.14), 1.))
+}
+
+pub fn glass_rim() -> Vec<BoxShadow> {
+    vec![BoxShadow::new(px(0.), px(0.5), white(0.13)).spread_radius(px(0.75)).inset()]
 }
 
 /// GPUI draws the Gaussian out to three blur radii beyond the spread.
@@ -146,9 +177,9 @@ fn panel_shadow() -> BoxShadow {
     BoxShadow::new(px(0.), px(16.), black(0.5)).blur_radius(px(10.)).spread_radius(px(-10.))
 }
 
-/// One soft shadow and a single rim separate a panel from its backdrop.
+/// The material itself supplies the rim.
 pub fn panel_shadows() -> Vec<BoxShadow> {
-    vec![panel_shadow(), rim()]
+    vec![panel_shadow()]
 }
 
 /// A hairline drawn just inside an edge, in white at some strength: what
@@ -166,10 +197,8 @@ pub fn thumb_shadow() -> Vec<BoxShadow> {
     vec![BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., 0.5)).blur_radius(px(4.))]
 }
 
-/// The launcher's pane: the same glass as a panel's, thinner, because it is
-/// over a blur the compositor makes for it and a panel is not.
 pub fn pane() -> Background {
-    linear_gradient(155., linear_color_stop(rgba(0x24262fe3), 0.), linear_color_stop(rgba(0x171920e8), 1.))
+    glass(0x262b38b7, 0x10121cc9, 1.)
 }
 
 /// The short blend at the top of a drawer, over the glass and under the
@@ -185,7 +214,7 @@ pub fn pane() -> Background {
 /// into the glass underneath. The join has nothing to see and the rest is the
 /// quick menu's material.
 pub fn join() -> Background {
-    linear_gradient(180., linear_color_stop(rgba(0x181a21f2), 0.), linear_color_stop(rgba(0x181a2100), 1.))
+    linear_gradient(180., linear_color_stop(rgba(0x12141b77), 0.), linear_color_stop(rgba(0x12141b00), 1.))
 }
 
 /// How deep that blend runs.
@@ -210,26 +239,27 @@ pub fn hanging_shadows() -> Vec<BoxShadow> {
 /// to be behind it, and with no promise of a blur: the compositor turns that
 /// off on battery.
 pub fn window() -> Background {
-    linear_gradient(160., linear_color_stop(rgba(0x1d1f27fa), 0.), linear_color_stop(rgba(0x15171dfc), 1.))
+    glass(0x202431c0, 0x0f121dd2, 0.92)
 }
 
-fn rim() -> BoxShadow {
-    BoxShadow::new(px(0.), px(0.), white(0.09)).spread_radius(px(1.)).inset()
+/// The inset navigation shares the window tint, with a lighter leading edge.
+pub fn sidebar() -> Background {
+    glass_background(rgba(0xe8edff1b).into(), rgba(0xc9d2fa0c).into(), 0.9)
 }
 
 /// The wide shadow has room to fade on a full-screen surface.
 pub fn pane_shadows() -> Vec<BoxShadow> {
-    vec![BoxShadow::new(px(0.), px(12.), black(0.48)).blur_radius(px(22.)).spread_radius(px(-6.)), rim()]
+    vec![BoxShadow::new(px(0.), px(12.), black(0.46)).blur_radius(px(22.)).spread_radius(px(-6.))]
 }
 
 /// The OSD, utilities and clock have their own close-fitting surfaces.
 pub fn compact_pane_shadows() -> Vec<BoxShadow> {
-    vec![BoxShadow::new(px(0.), px(5.), black(0.5)).blur_radius(px(9.)).spread_radius(px(-4.)), rim()]
+    vec![BoxShadow::new(px(0.), px(5.), black(0.46)).blur_radius(px(9.)).spread_radius(px(-4.))]
 }
 
-/// A flat selection moves inside the clipped list.
+/// A selection moves inside the clipped list.
 pub fn highlight() -> Background {
-    accent_tint(0.15).into()
+    glass_background(accent_tint(0.24), accent_tint(0.12), 0.70)
 }
 
 /// Keep the selection inside the thumbnail even at the ends of the strip.
@@ -259,6 +289,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn glass_only_invalidates_the_desktop_when_the_tint_changes() {
+        let previous = MATERIAL.get();
+        set_glass(Glass::Balanced);
+        let balanced = pane();
+        assert!(!set_glass(Glass::Balanced));
+        for tint in [Glass::Clear, Glass::Dense, Glass::Opaque] {
+            assert!(set_glass(tint));
+            assert_ne!(pane(), balanced);
+            assert!(pane().opacity(0.).is_transparent());
+        }
+        set_glass(previous);
+    }
+
+    #[test]
     fn shadows_fade_before_their_surface_ends() {
         fn fits(shadows: Vec<BoxShadow>, side: f32, top: f32, bottom: f32) {
             for shadow in shadows.iter().filter(|s| !s.inset) {
@@ -269,7 +313,6 @@ mod tests {
             }
         }
 
-        assert!(face_shadows().iter().all(|s| s.inset));
         fits(compact_pane_shadows(), 28., 28., 28.); // clock, OSD (44), utilities (48)
         fits(hanging_shadows(), 48., 0., 48.); // dashboard
         fits(panel_shadows(), 28., 6., 52.); // tightest of notification column and popouts

@@ -126,7 +126,8 @@ impl Render for Join {
                         <div class="flex items-center gap-[6px]">
                             <div
                                 class="flex flex-1 items-center min-w-[0px] h-[24px] px-[9px] rounded-full"
-                                bg={theme::white(0.07)}
+                                bg={theme::glass_well()}
+                                shadow={theme::edge(0.09)}
                                 text_size={px(12.)}
                             >
                                 {self.password.clone()}

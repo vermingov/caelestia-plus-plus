@@ -11,9 +11,9 @@ use std::time::Duration;
 use cae_core::checkup::{self, Fix, Report, Row, Status};
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
-use gpui::{AppContext, Context, Div, IntoElement, Render, SharedString, Styled, Window, div, prelude::*, px};
+use gpui::{AppContext, Context, Div, FontWeight, IntoElement, Render, SharedString, Styled, Window, div, prelude::*, px};
 
-use super::super::rows::{button, nothing, page, rule, section_title};
+use super::super::rows::{button, group, nothing, page, rule, section_title};
 use crate::theme;
 use crate::ui::glyph::glyph;
 use crate::ui::rsx;
@@ -206,8 +206,8 @@ fn finding(row: &Row, mend: Option<impl IntoElement>) -> Div {
         <div class="flex flex-none items-start gap-[12px] py-[10px]">
             <div class="flex-none pt-[1px]" text_color={colour}>{glyph(symbol, px(17.))}</div>
             <div class="flex flex-col flex-1 gap-[3px] min-w-[0px]">
-                <div text_size={px(13.)} text_color={theme::text()}>{row.name.clone()}</div>
-                <div text_size={px(11.5)} line_height={px(16.)} text_color={theme::text_faint()}>{row.detail.clone()}</div>
+                <div class="font-medium" text_size={px(14.)} text_color={theme::text()}>{row.name.clone()}</div>
+                <div text_size={px(12.5)} line_height={px(18.)} text_color={theme::text_dim()}>{row.detail.clone()}</div>
             </div>
             {...mend}
         </div>
@@ -217,9 +217,9 @@ fn finding(row: &Row, mend: Option<impl IntoElement>) -> Div {
 /// The block of commands a fix will run, as they are written.
 fn commands(fix: &Fix) -> Div {
     rsx! {
-        <div class="flex flex-col flex-none gap-[4px] p-[11px]" rounded={px(9.)} bg={theme::black(0.22)}>
+        <div class="flex flex-col flex-none gap-[4px] p-[11px]" rounded={px(11.)} bg={theme::glass_well()}>
             {for command in fix.commands.iter().cloned() {
-                <div text_size={px(11.)} line_height={px(16.)} text_color={theme::text_dim()} font_features={theme::tabular()}>
+                <div text_size={px(12.5)} line_height={px(18.)} text_color={theme::text_dim()} font_features={theme::tabular()}>
                     {command}
                 </div>
             }}
@@ -229,13 +229,13 @@ fn commands(fix: &Fix) -> Div {
 
 impl Render for Checkup {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let report = self.report.clone();
+        let report = &self.report;
         let problems = report.as_ref().map_or(0, Report::problems);
         let checks = report.as_ref().map_or(0, |report| report.rows.len());
         let missing = report.as_ref().map(Report::missing_packages).unwrap_or_default();
         let needs_agent = report.as_ref().is_some_and(Report::polkit_missing);
         let says: SharedString = if self.scanning && report.is_none() {
-            "Looking over the machine".into()
+            "Scanning system…".into()
         } else if problems > 0 {
             let needs = if problems == 1 { "needs" } else { "need" };
             format!("{problems} of {checks} checks {needs} attention").into()
@@ -247,17 +247,17 @@ impl Render for Checkup {
 
         rsx! {
             <div base={page()}>
-                <div class="flex flex-none items-center gap-[14px] pt-[6px] pb-[16px]">
+                <div class="flex flex-none items-center gap-[14px] p-[18px] mb-[14px]" rounded={theme::RADIUS} bg={theme::glass_tile()}>
                     <div class="flex-none" text_color={if problems > 0 { theme::warn() } else { theme::text_dim() }}>
                         {glyph(if problems > 0 { "troubleshoot" } else { "health_and_safety" }, px(26.))}
                     </div>
                     <div class="flex flex-col flex-1 gap-[2px] min-w-[0px]">
-                        <div text_size={px(15.)}>{says}</div>
+                        <div class="font-medium" text_size={px(16.)}>{says}</div>
                         {...(!self.at.is_empty()).then(|| rsx! {
-                            <div text_size={px(11.5)} text_color={theme::text_faint()}>{format!("Last looked at {}", self.at)}</div>
+                            <div text_size={px(11.5)} text_color={theme::text_faint()}>{format!("Last scan at {}", self.at)}</div>
                         })}
                     </div>
-                    {...bundle.clone().map(|bundle| {
+                    {...bundle.map(|bundle| {
                         let count = missing.len();
                         rsx! {
                             <div
@@ -278,14 +278,14 @@ impl Render for Checkup {
                 {...self.staged.as_ref().map(|staged| {
                     let fix = staged.fix.clone();
                     rsx! {
-                        <div class="flex flex-col flex-none gap-[12px] p-[15px] mb-[10px]" rounded={px(13.)} bg={theme::white(0.05)}>
+                        <div class="flex flex-col flex-none gap-[12px] p-[15px] mb-[10px]" rounded={theme::RADIUS} bg={theme::glass_tile()}>
                             <div text_size={px(13.5)} text_color={theme::text()}>{staged.what.clone()}</div>
-                            <div text_size={px(11.5)} line_height={px(17.)} text_color={theme::text_faint()}>{staged.fix.summary.clone()}</div>
+                            <div text_size={px(12.5)} line_height={px(18.)} text_color={theme::text_dim()}>{staged.fix.summary.clone()}</div>
                             {...(!staged.fix.commands.is_empty()).then(|| commands(&staged.fix))}
                             {...(staged.fix.root && needs_agent).then(|| rsx! {
-                                <div class="flex flex-none items-center gap-[8px]" text_size={px(11.5)} text_color={theme::alert()}>
+                                <div class="flex flex-none items-center gap-[8px]" text_size={px(12.5)} text_color={theme::alert()}>
                                     {glyph("lock", px(15.))}
-                                    "No polkit agent is running, so the password prompt cannot appear — this will hang"
+                                    "Start a polkit agent before running this fix. Without one, the password prompt cannot appear and the fix will hang."
                                 </div>
                             })}
                             <div class="flex flex-none items-center gap-[9px]">
@@ -320,7 +320,7 @@ impl Render for Checkup {
                         (_, Some(code)) => ("error", format!("Stopped at exit {code} — the log shows where").into()),
                     };
                     rsx! {
-                        <div class="flex flex-col flex-none gap-[10px] p-[15px] mb-[10px]" rounded={px(13.)} bg={theme::white(0.05)}>
+                        <div class="flex flex-col flex-none gap-[10px] p-[15px] mb-[10px]" rounded={theme::RADIUS} bg={theme::glass_tile()}>
                             <div class="flex flex-none items-center gap-[10px]">
                                 <div class="flex-none" text_color={if running.ended == Some(0) { theme::accent() } else { theme::text_dim() }}>
                                     {glyph(symbol, px(18.))}
@@ -334,9 +334,9 @@ impl Render for Checkup {
                                 <div text_size={px(11.)} text_color={theme::text_faint()}>{format!("{hidden} earlier lines — copy for all of them")}</div>
                             })}
                             {...(!shown.is_empty()).then(|| rsx! {
-                                <div class="flex flex-col flex-none gap-[2px] p-[11px]" rounded={px(9.)} bg={theme::black(0.22)}>
+                                <div class="flex flex-col flex-none gap-[2px] p-[11px]" rounded={px(11.)} bg={theme::glass_well()}>
                                     {for line in shown.into_iter() {
-                                        <div text_size={px(10.5)} line_height={px(15.)} text_color={theme::text_faint()} font_features={theme::tabular()}>
+                                        <div text_size={px(12.)} line_height={px(17.)} text_color={theme::text_dim()} font_features={theme::tabular()}>
                                             {line}
                                         </div>
                                     }}
@@ -356,40 +356,48 @@ impl Render for Checkup {
                 })}
 
                 {...report.as_ref().map(|report| {
-                    let (wrong, well): (Vec<Row>, Vec<Row>) = report.rows.iter().cloned().partition(|row| row.status != Status::Ok);
+                    let (wrong, well): (Vec<&Row>, Vec<&Row>) = report.rows.iter().partition(|row| row.status != Status::Ok);
                     let (any_wrong, any_well) = (!wrong.is_empty(), !well.is_empty());
                     rsx! {
                         <div class="flex flex-col flex-none">
-                            {...any_wrong.then(|| section_title("Worth a look", true))}
-                            {for (index, row) in wrong.into_iter().enumerate() {
-                                <div class="flex flex-col flex-none" key={index}>
-                                    {...(index > 0).then(rule)}
-                                    {finding(&row, row.fix.clone().map(|fix| {
-                                        let what: SharedString = row.name.clone().into();
-                                        rsx! {
-                                            <div
-                                                base={button("build", fix.label.clone(), false)}
-                                                id={SharedString::from(row.id.clone())}
-                                                when={(busy, |button| button.opacity(0.45))}
-                                                onClick={cx.listener(move |page, _, _, cx| page.stage(what.clone(), fix.clone(), cx))}
-                                            />
-                                        }
-                                    }))}
+                            {...any_wrong.then(|| section_title("Needs attention", true))}
+                            {...any_wrong.then(|| rsx! {
+                                <div base={group()}>
+                                    {for (index, row) in wrong.into_iter().enumerate() {
+                                        <div class="flex flex-col flex-none" key={index}>
+                                            {...(index > 0).then(rule)}
+                                            {finding(row, row.fix.clone().map(|fix| {
+                                                let what: SharedString = row.name.clone().into();
+                                                rsx! {
+                                                    <div
+                                                        base={button("build", fix.label.clone(), false)}
+                                                        id={SharedString::from(row.id.clone())}
+                                                        when={(busy, |button| button.opacity(0.45))}
+                                                        onClick={cx.listener(move |page, _, _, cx| page.stage(what.clone(), fix.clone(), cx))}
+                                                    />
+                                                }
+                                            }))}
+                                        </div>
+                                    }}
                                 </div>
-                            }}
+                            })}
 
-                            {...any_well.then(|| section_title("Well", !any_wrong))}
-                            {for (index, row) in well.into_iter().enumerate() {
-                                <div class="flex flex-col flex-none" key={index}>
-                                    {...(index > 0).then(rule)}
-                                    {finding(&row, None::<Div>)}
+                            {...any_well.then(|| section_title("Passed", !any_wrong))}
+                            {...any_well.then(|| rsx! {
+                                <div base={group()}>
+                                    {for (index, row) in well.into_iter().enumerate() {
+                                        <div class="flex flex-col flex-none" key={index}>
+                                            {...(index > 0).then(rule)}
+                                            {finding(row, None::<Div>)}
+                                        </div>
+                                    }}
                                 </div>
-                            }}
+                            })}
                         </div>
                     }
                 })}
 
-                {...(report.is_none() && !self.scanning).then(|| nothing("troubleshoot", "Nothing looked at yet"))}
+                {...(report.is_none() && !self.scanning).then(|| nothing("troubleshoot", "No results yet"))}
             </div>
         }
     }

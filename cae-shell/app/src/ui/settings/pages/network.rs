@@ -8,7 +8,7 @@ use gpui::{AnyElement, AppContext, Context, Entity, Focusable, IntoElement, Rend
 
 use super::super::Page;
 use super::super::frame::{Commit, Reach};
-use super::super::rows::{button, chosen_mark, fact, leads, nothing, page, pick, press_twice, pressable, row, rule, section_title, typed};
+use super::super::rows::{button, chosen_mark, fact, group, leads, nothing, page, pick, press_twice, pressable, row, rule, section_title, typed};
 use super::super::store::shell;
 use crate::theme;
 use crate::ui::controls::{chip, switch};
@@ -275,19 +275,21 @@ impl Render for Network {
                 on_action={cx.listener(|network, _: &Commit, _, cx| network.submit(cx))}
             >
                 {...has_wired.then(|| section_title("Wired", true))}
-                {...wired}
+                {...has_wired.then(|| rsx! { <div base={group()}>{...wired}</div> })}
 
                 {section_title("Wireless", !has_wired)}
-                <div
-                    base={pressable(row("Wi-Fi", if self.scanning { "Looking for networks" } else { "" }, true))}
-                    id="radio"
-                    onClick={cx.listener(|network, _, _, cx| network.toggle_radio(cx))}
-                >
-                    {switch(self.radio)}
+                <div base={group()}>
+                    <div
+                        base={pressable(row("Wi-Fi", if self.scanning { "Looking for networks" } else { "" }, true))}
+                        id="radio"
+                        onClick={cx.listener(|network, _, _, cx| network.toggle_radio(cx))}
+                    >
+                        {switch(self.radio)}
+                    </div>
+                    {...wireless}
+                    {...(self.radio && self.networks.is_empty()).then(|| nothing("wifi_find", "No networks in range"))}
+                    {...(!self.radio).then(|| nothing("signal_wifi_off", "Wi-Fi is off"))}
                 </div>
-                {...wireless}
-                {...(self.radio && self.networks.is_empty()).then(|| nothing("wifi_find", "Nothing in range yet"))}
-                {...(!self.radio).then(|| nothing("signal_wifi_off", "Wi-Fi is off"))}
                 {...(!self.failure.is_empty()).then(|| rsx! {
                     <div class="pt-[10px]" text_size={px(12.)} text_color={theme::alert()}>{SharedString::from(self.failure.clone())}</div>
                 })}
@@ -424,7 +426,7 @@ impl Render for Ethernet {
         let edited = self.edited(cx);
         let changed = self.kept.as_ref().is_some_and(|kept| *kept != edited);
         let objection = changed.then(|| self.objection(&edited)).flatten();
-        let ways = [(Addressing::Automatic, "Automatic"), (Addressing::AutomaticWithDns, "Own name servers"), (Addressing::Manual, "Manual")];
+        let ways = [(Addressing::Automatic, "Automatic"), (Addressing::AutomaticWithDns, "Custom DNS"), (Addressing::Manual, "Manual")];
         let typed_row = |label: &'static str, note: &'static str, field: &Entity<Field>| {
             rsx! { <div base={row(label, note, true)}>{typed(field, field.read(cx).is_focused())}</div> }
         };
@@ -441,52 +443,56 @@ impl Render for Ethernet {
                     />
                 </div>
 
-                {section_title("This link", true)}
-                {fact("Interface", self.interface.clone())}
-                {rule()}
-                {fact("Address", known(&link.address))}
-                {rule()}
-                {fact("Gateway", known(&link.gateway))}
-                {rule()}
-                {fact("Name servers", known(&link.dns.join(", ")))}
-                {rule()}
-                {fact("Hardware address", known(&link.mac))}
-                {...(!link.speed.is_empty()).then(|| rsx! { <div class="flex flex-col flex-none">{rule()}{fact("Speed", link.speed.clone())}</div> })}
-                {...(self.connected && !link.carried.is_empty()).then(|| rsx! {
-                    <div class="flex flex-col flex-none">{rule()}{fact("Carried since startup", link.carried.clone())}</div>
-                })}
+                {section_title("Connection details", true)}
+                <div base={group()}>
+                    {fact("Interface", self.interface.clone())}
+                    {rule()}
+                    {fact("Address", known(&link.address))}
+                    {rule()}
+                    {fact("Gateway", known(&link.gateway))}
+                    {rule()}
+                    {fact("DNS servers", known(&link.dns.join(", ")))}
+                    {rule()}
+                    {fact("Hardware address", known(&link.mac))}
+                    {...(!link.speed.is_empty()).then(|| rsx! { <div class="flex flex-col flex-none">{rule()}{fact("Speed", link.speed.clone())}</div> })}
+                    {...(self.connected && !link.carried.is_empty()).then(|| rsx! {
+                        <div class="flex flex-col flex-none">{rule()}{fact("Data since startup", link.carried.clone())}</div>
+                    })}
+                </div>
 
                 {...self.kept.is_some().then(|| rsx! {
                     <div class="flex flex-col flex-none">
                         {section_title("IPv4", false)}
-                        <div base={row("Address from", "", true)}>
-                            <div class="flex flex-none items-center gap-[4px]">
-                                {for (index, (way, label)) in ways.into_iter().enumerate() {
-                                    <div
-                                        base={chip(label, self.addressing == way)}
-                                        id={("way", index)}
-                                        onClick={cx.listener(move |page, _, _, cx| {
-                                            page.addressing = way;
-                                            cx.notify();
-                                        })}
-                                    />
-                                }}
+                        <div base={group()}>
+                            <div base={row("Configuration", "", true)}>
+                                <div class="flex flex-wrap justify-end items-center gap-[4px] min-w-[0px]">
+                                    {for (index, (way, label)) in ways.into_iter().enumerate() {
+                                        <div
+                                            base={chip(label, self.addressing == way)}
+                                            id={("way", index)}
+                                            onClick={cx.listener(move |page, _, _, cx| {
+                                                page.addressing = way;
+                                                cx.notify();
+                                            })}
+                                        />
+                                    }}
+                                </div>
                             </div>
+                            {...(self.addressing == Addressing::Manual).then(|| rsx! {
+                                <div class="flex flex-col flex-none">
+                                    {rule()}
+                                    {typed_row("Address", "Include the network prefix", &self.address)}
+                                    {rule()}
+                                    {typed_row("Gateway", "", &self.gateway)}
+                                </div>
+                            })}
+                            {...(self.addressing != Addressing::Automatic).then(|| rsx! {
+                                <div class="flex flex-col flex-none">
+                                    {rule()}
+                                    {typed_row("DNS servers", "Separate addresses with commas", &self.dns)}
+                                </div>
+                            })}
                         </div>
-                        {...(self.addressing == Addressing::Manual).then(|| rsx! {
-                            <div class="flex flex-col flex-none">
-                                {rule()}
-                                {typed_row("Address", "With its prefix", &self.address)}
-                                {rule()}
-                                {typed_row("Gateway", "", &self.gateway)}
-                            </div>
-                        })}
-                        {...(self.addressing != Addressing::Automatic).then(|| rsx! {
-                            <div class="flex flex-col flex-none">
-                                {rule()}
-                                {typed_row("Name servers", "Commas between them", &self.dns)}
-                            </div>
-                        })}
                         {...changed.then(|| rsx! {
                             <div class="flex flex-none items-center justify-end gap-[14px] pt-[12px]">
                                 {...objection.map(|why| rsx! { <div text_size={px(12.)} text_color={theme::alert()}>{why}</div> })}

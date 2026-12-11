@@ -29,8 +29,9 @@ fn control(action: &'static str, symbol: &'static str, primary: bool, enabled: b
             id={action}
             class="flex flex-none items-center justify-center rounded-full"
             size={across}
-            bg={theme::white(if primary { 0.16 } else { 0.07 })}
-            text_color={if primary { theme::text() } else { theme::text_dim() }}
+            bg={if primary { theme::highlight() } else { theme::glass_tile() }}
+            when={(primary, |control| control.shadow(theme::glass_rim()))}
+            text_color={if primary { theme::accent() } else { theme::text_dim() }}
             when={(!enabled, |control| control.opacity(0.35))}
             when={(enabled, |control| {
                 control

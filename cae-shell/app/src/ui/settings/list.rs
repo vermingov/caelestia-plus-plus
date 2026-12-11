@@ -4,10 +4,11 @@ use gpui::{AnyElement, Context, Entity, Focusable, IntoElement, Render, Window, 
 use serde_json::Value;
 
 use super::frame::{Commit, Reach};
-use super::rows::{figure, figure_text, leads, page, pressable, row, rule, section_title, step, typed};
+use super::rows::{figure, figure_text, group, leads, page, pressable, row, rule, section_title, step, typed};
 use super::schema::{CLOCK_POSITION, Control, Item, Row, Section};
 use super::store::Source;
-use crate::ui::controls::{chip, switch, warning};
+use crate::theme;
+use crate::ui::controls::{segment, switch, warning};
 use crate::ui::field::Field;
 use crate::ui::rsx;
 
@@ -81,11 +82,11 @@ impl ListPage {
     fn item(&self, index: usize, item: &'static Item, cx: &mut Context<Self>) -> AnyElement {
         let store = self.reach.store.read(cx);
         match item {
-            Item::Leads { glyph, label, to, says } => {
+            Item::Leads { glyph, to, says } => {
                 let nav = self.reach.nav.clone();
                 rsx! {
                     <div
-                        base={leads(glyph, *label, says(store))}
+                        base={leads(glyph, to().title(), says(store))}
                         id={("leads", index)}
                         onClick={move |_, window, cx| nav.go(to(), window, cx)}
                     />
@@ -94,7 +95,20 @@ impl ListPage {
             }
             Item::Row(setting) => {
                 let live = setting.needs.is_none_or(|(switch, otherwise)| store.flag(switch, otherwise));
-                self.setting(index, setting, live, cx)
+                let line = self.setting(index, setting, live, cx);
+                if self.reach.target.get() == Some(setting.at) {
+                    div()
+                        .id("matched-setting")
+                        .flex_none()
+                        .w_full()
+                        .anchor_scroll(Some(self.reach.anchor.clone()))
+                        .bg(theme::accent_tint(0.10))
+                        .rounded(px(9.))
+                        .child(line)
+                        .into_any_element()
+                } else {
+                    line
+                }
             }
         }
     }
@@ -129,7 +143,7 @@ impl ListPage {
                 let (lower, raise) = (live && shown > from, live && shown < to);
                 rsx! {
                     <div base={line}>
-                        <div class="flex flex-none items-center gap-[2px]">
+                        <div class="flex flex-none items-center gap-[2px] p-[3px] rounded-full" bg={theme::glass_well()} shadow={theme::edge(0.06)}>
                             <div
                                 base={step("remove", lower)}
                                 id={("lower", index)}
@@ -148,19 +162,23 @@ impl ListPage {
             }
             Control::Choice { otherwise, options } => {
                 let chosen = store.get(at).and_then(|value| options.iter().position(|(_, pick)| pick.matches(value))).unwrap_or(otherwise);
-                // Clock positions map to a 3 × 3 grid, even in a narrow window.
+                // Three 96px cells with 3px gaps and padding fit beside the
+                // label even at the smallest supported window width.
                 let positions = at == CLOCK_POSITION;
                 rsx! {
-                    <div base={line}>
+                    <div base={line} when={(positions, |row| row.flex_wrap())}>
                         <div
-                            class="flex flex-wrap justify-end items-center gap-[4px] min-w-[0px]"
-                            when={(positions, |grid| grid.flex_none().w(px(320.)))}
+                            class="flex flex-wrap justify-end items-center gap-[3px] p-[3px] min-w-[0px]"
+                            rounded={px(12.)}
+                            bg={theme::glass_well()}
+                            shadow={theme::edge(0.06)}
+                            when={(positions, |grid| grid.flex_none().w(px(300.)))}
                         >
                             {for (option, (label, pick)) in options.iter().enumerate() {
                                 <div
-                                    base={chip(*label, option == chosen)}
+                                    base={segment(*label, option == chosen, live)}
                                     id={("choice", index * 16 + option)}
-                                    when={(positions, |cell| cell.w(px(104.)).px(px(4.)).justify_center())}
+                                    when={(positions, |cell| cell.w(px(96.)).px(px(3.)))}
                                     when={(live, |chip| chip.on_click(cx.listener(move |page, _, _, cx| page.set(at, pick.to_json(), cx))))}
                                 />
                             }}
@@ -184,7 +202,7 @@ impl Render for ListPage {
         if self.compositor && self.reach.store.read(cx).knows_compositor() == Some(false) {
             return rsx! {
                 <div base={page()}>
-                    {warning("These are settings of the Hyprland config Caelestia++ installs, and this machine's is not one it knows its way around.")}
+                    {warning("These controls require the Caelestia++ Hyprland configuration.")}
                 </div>
             };
         }
@@ -197,13 +215,15 @@ impl Render for ListPage {
             } else if position > 0 {
                 body.push(rsx! { <div class="flex-none h-[18px]" /> }.into_any_element());
             }
+            let mut rows = group();
             for (place, item) in section.items.iter().enumerate() {
                 if place > 0 {
-                    body.push(rule().into_any_element());
+                    rows = rows.child(rule());
                 }
-                body.push(self.item(index, item, cx));
+                rows = rows.child(self.item(index, item, cx));
                 index += 1;
             }
+            body.push(rows.into_any_element());
         }
 
         rsx! {

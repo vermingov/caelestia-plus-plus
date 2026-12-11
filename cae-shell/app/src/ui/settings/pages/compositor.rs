@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::super::frame::{Commit, Reach};
 use super::super::rows::{
-    button, chosen_mark, figure, figure_text, nothing, page, pick, press, press_twice, pressable, row, rule, searched, section_title, step, typed,
+    button, chosen_mark, figure, figure_text, group, nothing, page, pick, press, press_twice, pressable, row, rule, searched, section_title, step, typed,
 };
 use crate::theme;
 use crate::ui::controls::{chip, switch, warning};
@@ -33,8 +33,8 @@ const ARMED: Duration = Duration::from_secs(4);
 
 /// What a keybind does, as the helper names the three kinds.
 const KINDS: [(&str, &str, &str); 3] = [
-    ("exec", "Runs a command", "firefox"),
-    ("global", "A shell action", "caelestia:launcher"),
+    ("exec", "Command", "firefox"),
+    ("global", "Shell action", "caelestia:launcher"),
     ("lua", "Lua", "hl.dsp.togglefloating()"),
 ];
 
@@ -133,31 +133,35 @@ impl Render for CustomKeys {
 
         rsx! {
             <div base={page()} on_action={cx.listener(|page, _: &Commit, _, cx| page.add(cx))}>
-                {...binds}
-                {...self.binds.is_empty().then(|| nothing("keyboard", "No keybinds of your own yet"))}
-
-                {section_title("A new one", false)}
-                <div base={row("Keys", "As Hyprland writes them", true)}>{typed(&self.keys, self.keys.read(cx).is_focused())}</div>
-                {rule()}
-                <div base={row("It", "", true)}>
-                    <div class="flex flex-none items-center gap-[4px]">
-                        {for (index, (_, label, _)) in KINDS.iter().enumerate() {
-                            <div
-                                base={chip(*label, index == self.kind)}
-                                id={("kind", index)}
-                                onClick={cx.listener(move |page, _, _, cx| {
-                                    page.kind = index;
-                                    cx.notify();
-                                })}
-                            />
-                        }}
-                    </div>
+                <div base={group()}>
+                    {...binds}
+                    {...self.binds.is_empty().then(|| nothing("keyboard", "No custom shortcuts yet"))}
                 </div>
-                {rule()}
-                <div base={row("Which", KINDS[self.kind].2, true)}>{typed(&self.does, self.does.read(cx).is_focused())}</div>
+
+                {section_title("New shortcut", false)}
+                <div base={group()}>
+                    <div base={row("Keys", "Use Hyprland key names", true)}>{typed(&self.keys, self.keys.read(cx).is_focused())}</div>
+                    {rule()}
+                    <div base={row("Action", "", true)}>
+                        <div class="flex flex-none items-center gap-[4px]">
+                            {for (index, (_, label, _)) in KINDS.iter().enumerate() {
+                                <div
+                                    base={chip(*label, index == self.kind)}
+                                    id={("kind", index)}
+                                    onClick={cx.listener(move |page, _, _, cx| {
+                                        page.kind = index;
+                                        cx.notify();
+                                    })}
+                                />
+                            }}
+                        </div>
+                    </div>
+                    {rule()}
+                    <div base={row("Target", KINDS[self.kind].2, true)}>{typed(&self.does, self.does.read(cx).is_focused())}</div>
+                </div>
                 <div class="flex flex-none justify-end pt-[12px]">
                     <div
-                        base={button("add", "Add the keybind", true)}
+                        base={button("add", "Add shortcut", true)}
                         id="add"
                         when={(!ready, |button| button.opacity(0.45))}
                         onClick={cx.listener(|page, _, _, cx| page.add(cx))}
@@ -419,64 +423,66 @@ impl Render for Monitors {
                 {self.picture(cx)}
                 {...several.then(|| rsx! {
                     <div class="pt-[8px]" text_size={px(11.5)} text_color={theme::text_faint()}>
-                        {"Drag a screen to where it stands. It applies as it is let go"}
+                        {"Drag a display to reposition it. Release to apply."}
                     </div>
                 })}
 
                 {section_title(SharedString::from(if monitor.description.is_empty() { name.clone() } else { format!("{name}, {}", monitor.description) }), false)}
-                <div
-                    base={pressable(row("Resolution and refresh rate", "", true))}
-                    id="modes"
-                    onClick={cx.listener(|page, _, _, cx| {
-                        page.modes_open = !page.modes_open;
-                        cx.notify();
-                    })}
-                >
-                    <div class="flex flex-none items-center gap-[6px]" text_size={px(13.)} text_color={theme::text_dim()} font_features={theme::tabular()}>
-                        {monitor.mode().replace('@', " at ") + " Hz"}
-                        {press(if self.modes_open { "expand_less" } else { "expand_more" }, self.modes_open)}
-                    </div>
-                </div>
-                {...self.modes_open.then(|| rsx! {
-                    <div id="mode-list" class="flex flex-col flex-none max-h-[264px] overflow-y-scroll pl-[14px]">{...modes}</div>
-                })}
-                {rule()}
-                <div base={row("Scale", "How large everything is drawn on it", true)}>
-                    <div class="flex flex-none items-center gap-[2px]">
-                        <div
-                            base={step("remove", lower)}
-                            id="scale-down"
-                            when={(lower, |end| end.on_click(cx.listener(move |page, _, _, cx| page.save(&to_lower, json!({ "scale": scale_to(-1.) }), cx))))}
-                        />
-                        {figure(figure_text(monitor.scale * 100., 1., "%"))}
-                        <div
-                            base={step("add", raise)}
-                            id="scale-up"
-                            when={(raise, |end| end.on_click(cx.listener(move |page, _, _, cx| page.save(&to_raise, json!({ "scale": scale_to(1.) }), cx))))}
-                        />
-                    </div>
-                </div>
-                {...several.then(|| rsx! {
-                    <div class="flex flex-col flex-none">
-                        {rule()}
-                        <div
-                            base={pressable(row("Primary", "Where workspace 1 lives after a restart", true))}
-                            id="primary"
-                            onClick={cx.listener(move |page, _, _, cx| {
-                                let name = if primary { String::new() } else { to_primary.clone() };
-                                page.saved.primary = name.clone();
-                                page.reach.store.update(cx, |store, _| store.run("primary monitor", move || hyprmod::set_primary(&name)));
-                                cx.notify();
-                            })}
-                        >
-                            {switch(primary)}
+                <div base={group()}>
+                    <div
+                        base={pressable(row("Resolution and refresh rate", "", true))}
+                        id="modes"
+                        onClick={cx.listener(|page, _, _, cx| {
+                            page.modes_open = !page.modes_open;
+                            cx.notify();
+                        })}
+                    >
+                        <div class="flex flex-none items-center gap-[6px]" text_size={px(13.)} text_color={theme::text_dim()} font_features={theme::tabular()}>
+                            {monitor.mode().replace('@', " at ") + " Hz"}
+                            {press(if self.modes_open { "expand_less" } else { "expand_more" }, self.modes_open)}
                         </div>
                     </div>
-                })}
+                    {...self.modes_open.then(|| rsx! {
+                        <div id="mode-list" class="flex flex-col flex-none max-h-[264px] overflow-y-scroll pl-[14px]">{...modes}</div>
+                    })}
+                    {rule()}
+                    <div base={row("Scale", "Adjust the size of text and windows", true)}>
+                        <div class="flex flex-none items-center gap-[2px]">
+                            <div
+                                base={step("remove", lower)}
+                                id="scale-down"
+                                when={(lower, |end| end.on_click(cx.listener(move |page, _, _, cx| page.save(&to_lower, json!({ "scale": scale_to(-1.) }), cx))))}
+                            />
+                            {figure(figure_text(monitor.scale * 100., 1., "%"))}
+                            <div
+                                base={step("add", raise)}
+                                id="scale-up"
+                                when={(raise, |end| end.on_click(cx.listener(move |page, _, _, cx| page.save(&to_raise, json!({ "scale": scale_to(1.) }), cx))))}
+                            />
+                        </div>
+                    </div>
+                    {...several.then(|| rsx! {
+                        <div class="flex flex-col flex-none">
+                            {rule()}
+                            <div
+                                base={pressable(row("Primary", "Open workspace 1 on this display after restart", true))}
+                                id="primary"
+                                onClick={cx.listener(move |page, _, _, cx| {
+                                    let name = if primary { String::new() } else { to_primary.clone() };
+                                    page.saved.primary = name.clone();
+                                    page.reach.store.update(cx, |store, _| store.run("primary monitor", move || hyprmod::set_primary(&name)));
+                                    cx.notify();
+                                })}
+                            >
+                                {switch(primary)}
+                            </div>
+                        </div>
+                    })}
+                </div>
                 {...saved.then(|| rsx! {
                     <div class="flex flex-none justify-end pt-[14px]">
                         <div
-                            base={button("restart_alt", "Forget what was saved for it", false)}
+                            base={button("restart_alt", "Reset display settings", false)}
                             id="forget"
                             onClick={cx.listener(move |page, _, _, cx| {
                                 let name = to_forget.clone();
@@ -633,11 +639,13 @@ impl Render for Options {
         rsx! {
             <div base={page()} on_action={cx.listener(|page, _: &Commit, window, cx| page.reach.nav.settle(window, cx))}>
                 {searched(&self.search, self.search.read(cx).is_focused())}
-                {...rows}
-                {...nothing_found.then(|| nothing("search_off", "No option by that name"))}
+                <div base={group()}>
+                    {...rows}
+                    {...nothing_found.then(|| nothing("search_off", "No matching options"))}
+                </div>
                 {...more.then(|| rsx! {
                     <div class="pt-[12px]" text_size={px(12.)} text_color={theme::text_faint()}>
-                        {format!("The first {MOST_SHOWN} of {all}. A few letters in the search finds the rest")}
+                        {format!("Showing the first {MOST_SHOWN} of {all}. Search to narrow the list.")}
                     </div>
                 })}
             </div>

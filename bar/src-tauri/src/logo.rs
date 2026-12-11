@@ -64,6 +64,28 @@ fn os_release(field: &str) -> Option<String> {
         .map(|value| value.trim_matches('"').to_string())
 }
 
+/// Native shell material. The old transparency switch takes precedence,
+/// so a user can temporarily disable glass without losing their tint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glass {
+    Opaque,
+    Clear,
+    Balanced,
+    Dense,
+}
+
+fn glass(config: &serde_json::Value) -> Glass {
+    let transparency = config.pointer("/appearance/transparency");
+    if transparency.and_then(|t| t.get("enabled")).and_then(serde_json::Value::as_bool) == Some(false) {
+        return Glass::Opaque;
+    }
+    match transparency.and_then(|t| t.get("tint")).and_then(serde_json::Value::as_str) {
+        Some("clear") => Glass::Clear,
+        Some("dense") => Glass::Dense,
+        _ => Glass::Balanced,
+    }
+}
+
 /// Which status glyphs the row carries, and in what order the bar's entries
 /// are laid out — both of which are the user's config, not the bar's choice.
 ///
@@ -75,6 +97,9 @@ fn os_release(field: &str) -> Option<String> {
 pub struct Layout {
     /// Entry ids in the order they are drawn.
     pub entries: Vec<String>,
+    /// Native surfaces share the bar's existing configuration watch.
+    #[serde(skip)]
+    pub glass: Glass,
     pub status: Status,
     pub stats: Stats,
 }
@@ -265,6 +290,7 @@ pub fn layout() -> Layout {
 
     Layout {
         entries,
+        glass: glass(&config),
         stats,
         status: Status {
             show_network: flag("showNetwork", fallback.show_network),
@@ -482,6 +508,18 @@ mod tests {
         // fallback chain ends at Caelestia's own mark rather than at nothing.
         let logo = read();
         assert!(["caelestia", "cachyos"].contains(&logo.kind.as_str()), "kind was {:?}", logo.kind);
+    }
+
+    #[test]
+    fn transparency_takes_precedence_and_unknown_tints_use_the_default() {
+        let read = |enabled, tint: &str| glass(&serde_json::json!({
+            "appearance": {"transparency": {"enabled": enabled, "tint": tint}}
+        }));
+        assert_eq!(glass(&serde_json::Value::Null), Glass::Balanced);
+        assert_eq!(read(false, "clear"), Glass::Opaque);
+        assert_eq!(read(true, "clear"), Glass::Clear);
+        assert_eq!(read(true, "dense"), Glass::Dense);
+        assert_eq!(read(true, "unknown"), Glass::Balanced);
     }
 
     #[test]

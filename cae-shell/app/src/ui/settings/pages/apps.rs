@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::super::Page;
 use super::super::frame::Reach;
-use super::super::rows::{chosen_mark, fact, leads, nothing, page, pressable, row, rule, searched, section_title};
+use super::super::rows::{chosen_mark, fact, group, leads, nothing, page, pressable, row, rule, searched, section_title};
 use super::super::store::{Source, shell};
 use crate::theme;
 use crate::ui::controls::{chip, switch};
@@ -142,16 +142,18 @@ impl Render for Apps {
 
         rsx! {
             <div base={page()}>
-                {section_title("What the shell opens things with", true)}
-                {...opened}
-                <div class="flex-none h-[22px]" />
-                <div base={leads("apps", "All apps", "Favourites, and what the launcher hides")} id="all" onClick={move |_, window, cx| to_all.go(Page::AllApps, window, cx)} />
-                {...(self.cards > 1).then(|| rsx! {
-                    <div class="flex flex-col flex-none">
-                        {rule()}
-                        <div base={leads("memory", "Graphics cards", "Which card each app starts on")} id="cards" onClick={move |_, window, cx| to_cards.go(Page::AppGpus, window, cx)} />
-                    </div>
-                })}
+                {section_title("Default applications", true)}
+                <div base={group()}>{...opened}</div>
+                {section_title("App preferences", false)}
+                <div base={group()}>
+                    <div base={leads("apps", "All apps", "Choose favourite and hidden apps")} id="all" onClick={move |_, window, cx| to_all.go(Page::AllApps, window, cx)} />
+                    {...(self.cards > 1).then(|| rsx! {
+                        <div class="flex flex-col flex-none">
+                            {rule()}
+                            <div base={leads("memory", "Graphics cards", "Choose the GPU each app uses")} id="cards" onClick={move |_, window, cx| to_cards.go(Page::AppGpus, window, cx)} />
+                        </div>
+                    })}
+                </div>
             </div>
         }
     }
@@ -313,7 +315,7 @@ impl Render for AppList {
                         <div class="flex flex-col flex-1 gap-[2px] min-w-[0px]">
                             <div class="truncate" text_size={px(13.)}>{app.name.clone()}</div>
                             {...(!app.comment.is_empty()).then(|| rsx! {
-                                <div class="truncate" text_size={px(11.5)} text_color={theme::text_faint()}>{app.comment.clone()}</div>
+                                <div class="truncate" text_size={px(12.5)} text_color={theme::text_dim()}>{app.comment.clone()}</div>
                             })}
                         </div>
                     </div>
@@ -367,11 +369,13 @@ impl Render for AppList {
         rsx! {
             <div base={page()} image_cache={self.images.clone()}>
                 {searched(&self.search, self.search.read(cx).is_focused())}
-                {...rows}
-                {...nothing_found.then(|| nothing("search_off", "No app by that name"))}
+                <div base={group()}>
+                    {...rows}
+                    {...nothing_found.then(|| nothing("search_off", "No matching apps"))}
+                </div>
                 {...more.then(|| rsx! {
                     <div class="pt-[12px]" text_size={px(12.)} text_color={theme::text_faint()}>
-                        {format!("The first {MOST_SHOWN} of {all}. A few letters in the search finds the rest")}
+                        {format!("Showing the first {MOST_SHOWN} of {all}. Search to narrow the list.")}
                     </div>
                 })}
             </div>
@@ -461,14 +465,18 @@ impl Render for AppInfo {
                 </div>
 
                 {section_title("In the launcher", true)}
-                {self.listed("Favourite", "Kept at the top of the results", "favourite", shell("launcher.favouriteApps"), cx)}
-                {rule()}
-                {self.listed("Hidden", "Never in the results", "hidden", shell("launcher.hiddenApps"), cx)}
+                <div base={group()}>
+                    {self.listed("Favourite", "Pin near the top of search results", "favourite", shell("launcher.favouriteApps"), cx)}
+                    {rule()}
+                    {self.listed("Hidden", "Exclude from search results", "hidden", shell("launcher.hiddenApps"), cx)}
+                </div>
 
                 {section_title("On disk", false)}
-                {fact("Desktop entry", app.id.clone())}
-                {rule()}
-                {fact("Runs", app.exec.clone())}
+                <div base={group()}>
+                    {fact("Desktop entry", app.id.clone())}
+                    {rule()}
+                    {fact("Runs", app.exec.clone())}
+                </div>
             </div>
         }
     }

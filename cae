@@ -570,6 +570,9 @@ EOF
     fi
 
     say "removing the user-level bits"
+    if [[ -f $SHELL_DIR/cae-shell/glass_rules.py ]]; then
+        python3 "$SHELL_DIR/cae-shell/glass_rules.py" --undo || warn "could not restore the previous glass rules"
+    fi
     if [[ -x $SHELL_DIR/cli/install.sh ]]; then
         "$SHELL_DIR/cli/install.sh" --uninstall >/dev/null 2>&1 || true
         step "fast CLI removed"

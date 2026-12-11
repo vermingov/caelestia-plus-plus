@@ -262,7 +262,7 @@ impl Render for Prompt {
                         </div>
                     </div>
 
-                    <div class="flex flex-col flex-none gap-[7px] p-[12px]" rounded={px(12.)} bg={theme::white(0.05)}>
+                    <div class="flex flex-col flex-none gap-[7px] p-[12px]" rounded={px(12.)} bg={theme::glass_tile()}>
                         {for package in missing.packages.iter().cloned() {
                             {wanted("inventory_2", package)}
                         }}

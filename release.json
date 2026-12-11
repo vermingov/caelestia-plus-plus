@@ -47,6 +47,14 @@
             "done": "python3 \"$SHELL_DIR/cae-shell/retire.py\" | grep -q 'already retired'",
             "run": "python3 \"$SHELL_DIR/cae-shell/retire.py\" --apply",
             "after": "the desktop is cae's alone; `cae status` no longer has a Quickshell to report"
+        },
+        {
+            "name": "glass-rules",
+            "label": "update Hyprland rules for Settings and notifications",
+            "says": "Match the blur to the rounded Settings window and blur the desktop behind notifications. Only stock rules in hypr/hyprland/rules.lua are targeted. The bar rule stays unchanged. A copy is saved as rules.lua.before-cae-glass. Run `python3 cae-shell/glass_rules.py --undo` from the checkout to restore it.",
+            "done": "python3 \"$SHELL_DIR/cae-shell/glass_rules.py\" --check",
+            "run": "python3 \"$SHELL_DIR/cae-shell/glass_rules.py\" --apply",
+            "after": "Hyprland will use the new rules on reload or next login"
         }
     ],
     "//migrations": "Changes to the machine that a release needs and a build cannot make: a unit to enable, a config line to retire. Read from the NEW checkout for the same reason `components` is. `done` is a test that must be true when there is nothing left to do \u2014 it is run before and after, so a migration that half-applied on a previous run is finished rather than repeated. `run` is the whole of it, and must be safe to run twice."

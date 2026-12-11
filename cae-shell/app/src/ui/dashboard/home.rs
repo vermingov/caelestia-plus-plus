@@ -99,7 +99,7 @@ impl Home {
         });
 
         rsx! {
-            <div class="flex flex-col flex-none justify-between w-[244px] h-full px-[24px] py-[36px]" rounded_bl={px(15.)} bg={theme::accent_tint(0.055)}>
+            <div class="flex flex-col flex-none justify-between w-[244px] h-full px-[24px] py-[36px]" rounded_bl={theme::RADIUS} bg={theme::glass_well()}>
                 <div class="flex flex-col gap-[4px]">
                     <div class="flex items-baseline" text_size={px(if half.is_empty() { 62. } else { 51. })} line_height={px(68.)} font_weight={FontWeight::MEDIUM} font_features={theme::tabular()}>
                         {hour}
@@ -141,7 +141,7 @@ impl Home {
                         text_size={px(13.5)}
                         font_features={theme::tabular()}
                         text_color={if is_today { theme::on_accent() } else if weekend { theme::text_dim() } else { theme::text() }}
-                        when={(is_today, |day| day.bg(theme::accent()).font_weight(FontWeight::SEMIBOLD))}
+                        when={(is_today, |day| day.bg(theme::accent()).shadow(theme::glass_rim()).font_weight(FontWeight::SEMIBOLD))}
                     >
                         {day.to_string()}
                     </div>
@@ -213,7 +213,7 @@ impl Home {
                     Some(face) => rsx! { <img src={face.clone()} class="flex-none size-[52px]" rounded={px(26.)} object_fit={ObjectFit::Cover} /> }
                         .into_any_element(),
                     None => rsx! {
-                        <div class="flex flex-none items-center justify-center size-[52px] rounded-full" bg={theme::white(0.07)} text_color={theme::text_dim()}>
+                        <div class="flex flex-none items-center justify-center size-[52px] rounded-full" bg={theme::glass_tile()} text_color={theme::text_dim()}>
                             {glyph("person", px(26.))}
                         </div>
                     }
@@ -269,7 +269,7 @@ impl Home {
                     id={id}
                     class="flex flex-none items-center justify-center size-[32px] rounded-full"
                     text_color={if there { theme::text() } else { theme::text_faint() }}
-                    when={(there && id == "play", |button| button.bg(theme::accent_tint(0.14)).text_color(theme::accent()))}
+                    when={(there && id == "play", |button| button.bg(theme::highlight()).text_color(theme::accent()))}
                     when={(there, |button| button.cursor_pointer().hover(|style| style.bg(theme::white(0.09)).text_color(theme::text())))}
                     onClick={move |_, _, cx| if there { actions::media(cx, action) }}
                 >

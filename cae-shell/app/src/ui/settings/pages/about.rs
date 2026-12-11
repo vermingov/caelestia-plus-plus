@@ -3,7 +3,7 @@
 use cae_core::about::{self, Machine, Software};
 use gpui::{AppContext, Context, FontWeight, IntoElement, Render, Window, div, prelude::*, px, svg};
 
-use super::super::rows::{fact, page, rule, section_title};
+use super::super::rows::{fact, group, page, rule, section_title};
 use crate::theme;
 use crate::ui::rsx;
 
@@ -36,7 +36,8 @@ fn known(value: &str) -> String {
 impl Render for About {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let machine = &self.machine;
-        let software = self.software.clone().unwrap_or_default();
+        let loading = Software::default();
+        let software = self.software.as_ref().unwrap_or(&loading);
         let version = match software.release.as_str() {
             "" => format!("{} at {}", env!("CARGO_PKG_VERSION"), known(&software.revision)),
             release => format!("{} ({release})", env!("CARGO_PKG_VERSION")),
@@ -44,31 +45,35 @@ impl Render for About {
 
         rsx! {
             <div base={page()}>
-                <div class="flex flex-none items-center gap-[16px] pt-[4px] pb-[10px]">
-                    <svg src="marks/caelestia.svg" class="flex-none size-[44px]" text_color={theme::accent()} />
+                <div class="flex flex-none items-center gap-[18px] p-[22px]" rounded={theme::RADIUS} bg={theme::glass_tile()}>
+                    <svg src="marks/caelestia.svg" class="flex-none size-[50px]" text_color={theme::accent()} />
                     <div class="flex flex-col gap-[3px]">
-                        <div text_size={px(17.)} font_weight={FontWeight::MEDIUM}>{"Caelestia++"}</div>
-                        <div text_size={px(12.)} text_color={theme::text_faint()}>{"The desktop shell, drawn by cae"}</div>
+                        <div text_size={px(20.)} font_weight={FontWeight::MEDIUM}>{"Caelestia++"}</div>
+                        <div text_size={px(13.)} text_color={theme::text_dim()}>{"Desktop shell for Hyprland"}</div>
                     </div>
                 </div>
 
-                {section_title("This machine", false)}
-                {fact("Name", known(&machine.hostname))}
-                {rule()}
-                {fact("Device", known(&machine.device))}
-                {rule()}
-                {fact("System", known(&machine.distro))}
-                {rule()}
-                {fact("Kernel", known(&machine.kernel))}
-                {rule()}
-                {fact("Firmware", known(&machine.firmware))}
+                {section_title("Device information", false)}
+                <div base={group()}>
+                    {fact("Hostname", known(&machine.hostname))}
+                    {rule()}
+                    {fact("Model", known(&machine.device))}
+                    {rule()}
+                    {fact("Operating system", known(&machine.distro))}
+                    {rule()}
+                    {fact("Kernel", known(&machine.kernel))}
+                    {rule()}
+                    {fact("Firmware", known(&machine.firmware))}
+                </div>
 
                 {section_title("Software", false)}
-                {fact("Shell", version)}
-                {rule()}
-                {fact("Compositor", if software.compositor.is_empty() { known("") } else { format!("Hyprland {}", software.compositor) })}
-                {rule()}
-                {fact("Command line", known(&software.cli))}
+                <div base={group()}>
+                    {fact("Shell", version)}
+                    {rule()}
+                    {fact("Compositor", if software.compositor.is_empty() { known("") } else { format!("Hyprland {}", software.compositor) })}
+                    {rule()}
+                    {fact("Caelestia CLI", known(&software.cli))}
+                </div>
             </div>
         }
     }

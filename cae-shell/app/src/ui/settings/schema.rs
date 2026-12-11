@@ -108,7 +108,7 @@ pub enum Item {
     /// page is made when it is wanted: some pages are named by something
     /// found while running, and a table written at compile time cannot hold
     /// a type that might.
-    Leads { glyph: &'static str, label: &'static str, to: fn() -> Page, says: fn(&Store) -> String },
+    Leads { glyph: &'static str, to: fn() -> Page, says: fn(&Store) -> String },
 }
 
 impl Item {
@@ -164,17 +164,15 @@ pub fn sections(page: &Page) -> Option<&'static [Section]> {
 const PANELS: &[Section] = &[Section {
     title: "",
     items: &[
-        Item::Leads { glyph: "dock_to_bottom", label: "Bar", to: || Page::Bar, says: |_| "What it carries, workspaces, status icons".to_string() },
-        Item::Leads { glyph: "apps", label: "Launcher", to: || Page::Launcher, says: |_| "Results, keys, commands".to_string() },
+        Item::Leads { glyph: "dock_to_bottom", to: || Page::Bar, says: |_| "Layout, workspaces and status icons".to_string() },
+        Item::Leads { glyph: "apps", to: || Page::Launcher, says: |_| "Search results, shortcuts and commands".to_string() },
         Item::Leads {
             glyph: "dashboard",
-            label: "Dashboard",
             to: || Page::Dashboard,
             says: |store| on_or_off(store, shell("dashboard.enabled"), true),
         },
         Item::Leads {
             glyph: "dock_to_right",
-            label: "Sidebar",
             to: || Page::Sidebar,
             says: |store| on_or_off(store, shell("sidebar.enabled"), true),
         },
@@ -187,7 +185,7 @@ const DASHBOARD: &[Section] = &[
         items: &[
             switch("Enabled", shell("dashboard.enabled"), true),
             switch("Show on hover", shell("dashboard.showOnHover"), true)
-                .noted("Opens when the pointer reaches the foot of the screen, at the left")
+                .noted("Move the pointer to the bottom left of the screen to open the dashboard")
                 .needs(shell("dashboard.enabled"), true),
         ],
     },
@@ -201,7 +199,7 @@ const DASHBOARD: &[Section] = &[
         ],
     },
     Section {
-        title: "On the performance tab",
+        title: "Performance metrics",
         items: &[
             switch("Battery", shell("dashboard.performance.showBattery"), true),
             switch("GPU", shell("dashboard.performance.showGpu"), true),
@@ -234,33 +232,38 @@ pub const LOOK: &[Section] = &[
     Section {
         title: "",
         items: &[
-            switch("Show the wallpaper", shell("background.wallpaperEnabled"), true),
-            switch("Transparency", shell("appearance.transparency.enabled"), false).noted("Panels let what is behind them through"),
+            switch("Show wallpaper", shell("background.wallpaperEnabled"), true),
+            switch("Transparency", shell("appearance.transparency.enabled"), true).noted("Show the desktop through glass panels"),
+            choice("Glass tint", shell("appearance.transparency.tint"), 1, &[
+                ("Clear", Pick::Word("clear")),
+                ("Balanced", Pick::Word("balanced")),
+                ("Dense", Pick::Word("dense")),
+            ]).needs(shell("appearance.transparency.enabled"), true),
         ],
     },
     Section {
         title: "Desktop clock",
         items: &[
-            switch("Show it", shell("background.desktopClock.enabled"), false).noted("The time on the wallpaper, behind everything that is worked in"),
-            choice("Where", CLOCK_POSITION, 8, CLOCK_SPOTS).needs(shell("background.desktopClock.enabled"), false),
-            scaled("Size", shell("background.desktopClock.scale"), 1., (40., 400., 10.), 100., "%")
+            switch("Show desktop clock", shell("background.desktopClock.enabled"), false).noted("Display the time behind your windows"),
+            choice("Position", CLOCK_POSITION, 8, CLOCK_SPOTS).needs(shell("background.desktopClock.enabled"), false),
+            scaled("Clock size", shell("background.desktopClock.scale"), 1., (40., 400., 10.), 100., "%")
                 .needs(shell("background.desktopClock.enabled"), false),
-            switch("Plate behind it", shell("background.desktopClock.background.enabled"), true)
-                .noted("What keeps it readable over a bright wallpaper")
+            switch("Clock background", shell("background.desktopClock.background.enabled"), true)
+                .noted("Improve contrast on bright wallpapers")
                 .needs(shell("background.desktopClock.enabled"), false),
-            scaled("How solid the plate is", shell("background.desktopClock.background.opacity"), 0.7, (10., 100., 5.), 100., "%")
+            scaled("Background opacity", shell("background.desktopClock.background.opacity"), 0.7, (10., 100., 5.), 100., "%")
                 .needs(shell("background.desktopClock.background.enabled"), true),
-            switch("Shadow under the plate", shell("background.desktopClock.shadow.enabled"), true)
+            switch("Background shadow", shell("background.desktopClock.shadow.enabled"), true)
                 .needs(shell("background.desktopClock.background.enabled"), true),
         ],
     },
     Section {
-        title: "With no wallpaper",
+        title: "When wallpaper is off",
         items: &[
-            switch("DNA helix", prefs("dnaEnabled"), true).noted("Something that moves, drawn behind the windows"),
-            switch("In the scheme's colour", prefs("dnaUseThemeColor"), true).needs(prefs("dnaEnabled"), true),
-            text("Its own colour", prefs("dnaCustomColor"), "#ff5449")
-                .noted("As hexadecimal. Used when it is not in the scheme's")
+            switch("Animated DNA helix", prefs("dnaEnabled"), true).noted("Play a background animation on the desktop"),
+            switch("Use theme colour", prefs("dnaUseThemeColor"), true).needs(prefs("dnaEnabled"), true),
+            text("Custom colour", prefs("dnaCustomColor"), "#ff5449")
+                .noted("Enter a hex colour to use when the theme colour is off")
                 .needs(prefs("dnaEnabled"), true),
         ],
     },
@@ -272,7 +275,7 @@ pub const BAR: &[Section] = &[
         title: "",
         items: &[
             switch("Logo", prefs("barLogoShow"), true),
-            switch("Window title", prefs("barShowActiveWindow"), false).noted("What the focused window calls itself, in the middle of the bar"),
+            switch("Window title", prefs("barShowActiveWindow"), false).noted("Show the active window title in the centre of the bar"),
         ],
     },
     Section {
@@ -286,8 +289,8 @@ pub const BAR: &[Section] = &[
     Section {
         title: "",
         items: &[
-            Item::Leads { glyph: "workspaces", label: "Workspaces", to: || Page::BarWorkspaces, says: |_| "How many, the marker, labels".to_string() },
-            Item::Leads { glyph: "signal_cellular_alt", label: "Status icons", to: || Page::BarStatus, says: |_| "Which are shown".to_string() },
+            Item::Leads { glyph: "workspaces", to: || Page::BarWorkspaces, says: |_| "Workspace count, indicator and labels".to_string() },
+            Item::Leads { glyph: "signal_cellular_alt", to: || Page::BarStatus, says: |_| "Choose which system icons to display".to_string() },
         ],
     },
 ];
@@ -333,15 +336,15 @@ const LAUNCHER: &[Section] = &[
     Section {
         title: "",
         items: &[
-            stepper("Results shown", shell("launcher.maxShown"), 8., (1., 20., 1.), "").noted("More than this and the list scrolls"),
+            stepper("Results shown", shell("launcher.maxShown"), 8., (1., 20., 1.), "").noted("Scroll to see additional results"),
             stepper("Wallpapers shown", shell("launcher.maxWallpapers"), 9., (1., 30., 1.), ""),
         ],
     },
     Section {
         title: "Keys and commands",
         items: &[
-            switch("Vim keys", shell("launcher.vimKeybinds"), true).noted("Ctrl+J and Ctrl+K walk the results"),
-            text("Command prefix", shell("launcher.actionPrefix"), ">").noted("What turns a search into a command"),
+            switch("Vim keys", shell("launcher.vimKeybinds"), true).noted("Use Ctrl+J and Ctrl+K to move through results"),
+            text("Command prefix", shell("launcher.actionPrefix"), ">").noted("Start a search with this text to run a command"),
             switch("Dangerous commands", shell("launcher.enableDangerousActions"), false)
                 .noted("Lets the launcher shut down, reboot and log out"),
         ],
@@ -363,13 +366,12 @@ const SERVICES: &[Section] = &[
         title: "",
         items: &[Item::Leads {
             glyph: "notifications",
-            label: "Notifications",
             to: || Page::Notifications,
             says: |_| "Timeouts, fullscreen, toasts".to_string(),
         }],
     },
     Section {
-        title: "How often things are read",
+        title: "Refresh intervals",
         items: &[
             stepper("Media position", shell("dashboard.mediaUpdateInterval"), 500., (100., 2000., 50.), "ms"),
             scaled("System monitor", shell("dashboard.resourceUpdateInterval"), 1000., (0.5, 10., 0.5), 0.001, "s")
@@ -379,7 +381,7 @@ const SERVICES: &[Section] = &[
     Section {
         title: "Media",
         items: &[choice(
-            "Lyrics from",
+            "Lyrics source",
             shell("services.lyricsBackend"),
             0,
             &[("Auto", Pick::Word("Auto")), ("Local", Pick::Word("Local")), ("LRCLIB", Pick::Word("LRCLIB")), ("NetEase", Pick::Word("NetEase"))],
@@ -388,9 +390,9 @@ const SERVICES: &[Section] = &[
     Section {
         title: "Steps",
         items: &[
-            scaled("Volume step", shell("services.audioIncrement"), 0.1, (1., 50., 1.), 100., "%").noted("How much one scroll changes it"),
+            scaled("Volume step", shell("services.audioIncrement"), 0.1, (1., 50., 1.), 100., "%").noted("Volume change per scroll step"),
             scaled("Brightness step", shell("services.brightnessIncrement"), 0.1, (1., 50., 1.), 100., "%"),
-            scaled("Loudest volume", shell("services.maxVolume"), 1., (50., 200., 5.), 100., "%"),
+            scaled("Maximum volume", shell("services.maxVolume"), 1., (50., 200., 5.), 100., "%"),
         ],
     },
     Section {
@@ -398,7 +400,7 @@ const SERVICES: &[Section] = &[
         items: &[
             stepper("Visualiser bars", shell("services.visualiserBars"), 60., (10., 120., 2.), ""),
             switch("Scheme from the wallpaper", shell("services.smartScheme"), true)
-                .noted("Light or dark, and which variant, follow the picture"),
+                .noted("Match light or dark mode and palette style to the wallpaper"),
             choice(
                 "GPU to monitor",
                 shell("services.gpuType"),
@@ -417,25 +419,25 @@ const NOTIFICATIONS: &[Section] = &[
         title: "",
         items: &[
             choice("Over fullscreen windows", shell("notifs.fullscreen"), 1, &[("Hidden", Pick::Word("off")), ("Shown", Pick::Word("on"))]),
-            switch("Leave by themselves", shell("notifs.expire"), true)
-                .noted("Off, a notification stays until it is dismissed"),
-            stepper("Stay for", shell("notifs.defaultExpireTimeout"), 5000., (1000., 60000., 500.), "ms")
-                .noted("When the sender does not say")
+            switch("Auto-dismiss notifications", shell("notifs.expire"), true)
+                .noted("Turn off to keep notifications visible until dismissed"),
+            stepper("Default timeout", shell("notifs.defaultExpireTimeout"), 5000., (1000., 60000., 500.), "ms")
+                .noted("Applies when the sender sets no timeout")
                 .needs(shell("notifs.expire"), true),
-            switch("Open unfolded", shell("notifs.openExpanded"), false),
-            stepper("Shown per group", shell("notifs.groupPreviewNum"), 3., (1., 10., 1.), "").noted("The rest fold away under them"),
-            switch("Click presses the only action", shell("notifs.actionOnClick"), false),
+            switch("Expand notifications by default", shell("notifs.openExpanded"), false),
+            stepper("Previews per group", shell("notifs.groupPreviewNum"), 3., (1., 10., 1.), "").noted("Expand a group to see all its notifications"),
+            switch("Run single actions on click", shell("notifs.actionOnClick"), false),
         ],
     },
     Section {
         title: "Shell messages",
         items: &[
             choice("Over fullscreen windows", shell("utilities.toasts.fullscreen"), 0, FULLSCREEN_TOASTS),
-            stepper("At once", shell("utilities.maxToasts"), 4., (1., 10., 1.), ""),
+            stepper("Maximum visible messages", shell("utilities.maxToasts"), 4., (1., 10., 1.), ""),
         ],
     },
     Section {
-        title: "Say when",
+        title: "Show a message when",
         items: &[
             switch("Charging starts or stops", shell("utilities.toasts.chargingChanged"), true),
             switch("Game mode changes", shell("utilities.toasts.gameModeChanged"), true),
@@ -445,7 +447,7 @@ const NOTIFICATIONS: &[Section] = &[
             switch("Caps lock changes", shell("utilities.toasts.capsLockChanged"), true),
             switch("Num lock changes", shell("utilities.toasts.numLockChanged"), true),
             switch("The keyboard layout changes", shell("utilities.toasts.kbLayoutChanged"), true),
-            switch("The VPN connects or drops", shell("utilities.toasts.vpnChanged"), true),
+            switch("The VPN connects or disconnects", shell("utilities.toasts.vpnChanged"), true),
             switch("A new track starts", shell("utilities.toasts.nowPlaying"), false),
         ],
     },
@@ -475,13 +477,11 @@ const COMPOSITOR: &[Section] = &[Section {
     items: &[
         Item::Leads {
             glyph: "blur_on",
-            label: "Blur, shadows and windows",
             to: || Page::WindowLooks,
             says: |store| format!("Blur {}", if store.flag(knob("blurEnabled"), false) { "on" } else { "off" }),
         },
         Item::Leads {
             glyph: "space_dashboard",
-            label: "Gaps",
             to: || Page::Gaps,
             says: |store| {
                 format!("{} px between windows, {} px at the edges", store.number(knob("windowGapsIn"), 5.), store.number(knob("windowGapsOut"), 10.))
@@ -489,15 +489,14 @@ const COMPOSITOR: &[Section] = &[Section {
         },
         Item::Leads {
             glyph: "touchpad_mouse",
-            label: "Input and gestures",
             to: || Page::Input,
             says: |_| "Touchpad, gestures, volume keys, cursor".to_string(),
         },
-        Item::Leads { glyph: "apps", label: "Apps it starts", to: || Page::LaunchedApps, says: |store| store.text(knob("terminal"), "") },
-        Item::Leads { glyph: "keyboard", label: "Keybinds", to: || Page::Keys, says: |_| "Workspaces, windows, apps, the shell".to_string() },
-        Item::Leads { glyph: "keyboard_command_key", label: "Your own keybinds", to: || Page::CustomKeys, says: |_| "Keys that run something of yours".to_string() },
-        Item::Leads { glyph: "monitor", label: "Screens", to: || Page::Monitors, says: |_| "Where each stands, resolution, scale".to_string() },
-        Item::Leads { glyph: "manufacturing", label: "Every option", to: || Page::AllOptions, says: |_| "All of Hyprland's, by name".to_string() },
+        Item::Leads { glyph: "apps", to: || Page::LaunchedApps, says: |store| store.text(knob("terminal"), "") },
+        Item::Leads { glyph: "keyboard", to: || Page::Keys, says: |_| "Workspaces, windows, apps, the shell".to_string() },
+        Item::Leads { glyph: "keyboard_command_key", to: || Page::CustomKeys, says: |_| "Run a custom command with a shortcut".to_string() },
+        Item::Leads { glyph: "monitor", to: || Page::Monitors, says: |_| "Arrangement, resolution and scale".to_string() },
+        Item::Leads { glyph: "manufacturing", to: || Page::AllOptions, says: |_| "Search all Hyprland settings".to_string() },
     ],
 }];
 
@@ -514,7 +513,7 @@ const WINDOW_LOOKS: &[Section] = &[
                 .needs(knob("blurEnabled"), false),
             stepper("Size", knob("blurSize"), 5., (1., 15., 1.), "").needs(knob("blurEnabled"), false),
             stepper("Passes", knob("blurPasses"), 2., (1., 6., 1.), "")
-                .noted("More is smoother, and costs more")
+                .noted("More passes smooth the blur and use more GPU time")
                 .needs(knob("blurEnabled"), false),
         ],
     },
@@ -543,7 +542,7 @@ const GAPS: &[Section] = &[Section {
         stepper("At the screen's edges", knob("windowGapsOut"), 10., (0., 50., 1.), "px"),
         stepper("At the edges, with one window", knob("singleWindowGapsOut"), 20., (0., 60., 1.), "px")
             .noted("Applies when the compositor reloads"),
-        stepper("Between workspaces", knob("workspaceGaps"), 20., (0., 100., 1.), "px").noted("Seen while sliding from one to the next"),
+        stepper("Between workspaces", knob("workspaceGaps"), 20., (0., 100., 1.), "px").noted("Visible when switching workspaces"),
     ],
 }];
 
@@ -579,7 +578,7 @@ const INPUT: &[Section] = &[
 ];
 
 const LAUNCHED_APPS: &[Section] = &[Section {
-    title: "What the compositor's keybinds and gestures start. Applies on reload",
+    title: "Apps opened by shortcuts and gestures after reload",
     items: &[
         text("Terminal", knob("terminal"), "kitty"),
         text("Browser", knob("browser"), "firefox"),
@@ -667,6 +666,17 @@ pub struct Listed {
     pub under: &'static str,
 }
 
+/// Use the same destinations in search and navigation. These are the four
+/// lists that lead to subpages, including the list embedded in Bar.
+pub fn destinations() -> impl Iterator<Item = (&'static str, Page)> {
+    [PANELS, BAR, SERVICES, COMPOSITOR].into_iter().flatten()
+        .flat_map(|section| section.items)
+        .filter_map(|item| match item {
+            Item::Leads { glyph, to, .. } => Some((*glyph, to())),
+            _ => None,
+        })
+}
+
 /// Every row on every list page, for the search.
 pub fn every_row() -> impl Iterator<Item = Listed> {
     LISTED.iter().flat_map(|page| {
@@ -748,6 +758,11 @@ mod tests {
         assert_eq!(switch_default("bar.status.showMicrophone"), status.show_microphone);
         assert_eq!(switch_default("bar.status.showKbLayout"), status.show_kb_layout);
         assert_eq!(switch_default("bar.status.showLockStatus"), status.show_lock_status);
+    }
+
+    #[test]
+    fn transparency_is_on_by_default() {
+        assert!(switch_default("appearance.transparency.enabled"));
     }
 
     #[test]

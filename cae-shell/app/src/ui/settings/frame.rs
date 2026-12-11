@@ -1,14 +1,16 @@
 //! The window's frame: the pages down the side, and the one that is open.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyView, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement, KeyBinding, MouseButton,
-    Pixels, Render, ScrollHandle, SharedString, Styled, WeakEntity, Window, actions, div, prelude::*, px,
+    AnyView, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement, KeyBinding, MouseButton,
+    Pixels, Render, ScrollAnchor, ScrollHandle, SharedString, Size, Styled, WeakEntity, Window, actions, canvas, div, fill, point, prelude::*, px,
 };
 
 use super::list::ListPage;
-use super::store::Store;
+use super::store::{Source, Store};
 use super::{Page, pages, schema};
 use crate::ease::{Curve, Tween};
 use crate::feeds::Feeds;
@@ -18,7 +20,7 @@ use crate::ui::field::{Field, FieldEvent};
 use crate::ui::glyph::glyph;
 use crate::ui::{pointer, rsx};
 
-actions!(settings, [Back, Commit, Find]);
+actions!(settings, [Back, Commit, Find, PreviousMatch, NextMatch]);
 
 /// What the keys do while the settings have the keyboard. Once, at startup.
 pub fn bind_keys(cx: &mut App) {
@@ -27,6 +29,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Back, CONTEXT),
         KeyBinding::new("enter", Commit, CONTEXT),
         KeyBinding::new("ctrl-f", Find, CONTEXT),
+        KeyBinding::new("up", PreviousMatch, Some("SettingsSearch")),
+        KeyBinding::new("down", NextMatch, Some("SettingsSearch")),
     ]);
 }
 
@@ -46,25 +50,27 @@ const fn root(page: Page, glyph: &'static str, word: &'static str, also: &'stati
 
 /// The pages down the side, in the groups they are drawn in.
 pub const ROOTS: &[&[Root]] = &[
-    &[root(Page::Look, "palette", "look", "wallpaper background colours scheme theme dark light transparency variant")],
+    &[
+        root(Page::Look, "palette", "look", "wallpaper background colours colors scheme theme dark light transparency variant"),
+        root(Page::Panels, "dock_to_bottom", "panels", "bar launcher dashboard sidebar workspaces tray clock"),
+        root(Page::Compositor, "grid_view", "compositor", "hyprland blur gaps shadows gestures keybinds shortcuts monitors"),
+    ],
     &[
         root(Page::Network, "wifi", "network", "wifi wireless ethernet wired internet ip address dns gateway"),
-        root(Page::Bluetooth, "bluetooth", "bluetooth", "devices pair headphones keyboard mouse discoverable"),
+        root(Page::Bluetooth, "bluetooth", "bluetooth", "devices pair a new device headphones keyboard mouse discoverable"),
         root(Page::Audio, "volume_up", "audio", "sound volume microphone speakers output input device app"),
     ],
     &[
-        root(Page::Compositor, "grid_view", "compositor", "hyprland blur gaps shadows gestures keybinds monitors"),
-        root(Page::Updates, "update", "updates", "release version upgrade"),
-        root(Page::Checkup, "troubleshoot", "scan", "system check health diagnose repair fix missing packages broken"),
-    ],
-    &[
-        root(Page::Panels, "dock_to_bottom", "panels", "bar launcher dashboard sidebar workspaces tray clock"),
-        root(Page::Apps, "apps", "apps", "default terminal file manager favourite hidden launcher graphics card gpu"),
+        root(Page::Apps, "apps", "apps", "default terminal file manager favourite hidden launcher graphics cards gpu"),
         root(Page::Services, "build", "services", "notifications toasts lyrics volume brightness visualiser gpu"),
         root(Page::Region, "schedule", "region", "celsius fahrenheit temperature clock 12 24 hour"),
+        root(Page::Updates, "update", "updates", "release version upgrade"),
+        root(Page::Checkup, "troubleshoot", "scan", "system check health diagnose repair fix missing packages broken"),
+        root(Page::About, "info", "about", "version hostname kernel system"),
     ],
-    &[root(Page::About, "info", "about", "version hostname kernel system")],
 ];
+
+const GROUP_NAMES: [&str; ROOTS.len()] = ["Desktop", "Devices", "System"];
 
 /// What every page is handed: the settings themselves, what the desktop is
 /// doing, and the way to the other pages.
@@ -73,6 +79,9 @@ pub struct Reach {
     pub store: Entity<Store>,
     pub feeds: Feeds,
     pub nav: Nav,
+    /// The matching row can be nested inside a page and a section.
+    pub target: Rc<Cell<Option<Source>>>,
+    pub anchor: ScrollAnchor,
 }
 
 /// The way from one page to another, for a page to keep.
@@ -95,19 +104,25 @@ impl Nav {
     }
 }
 
-const SIDE: Pixels = px(240.);
-const HEAD: Pixels = px(72.);
-const ROOT_ROW: Pixels = px(38.);
+const FRAME: Pixels = px(12.);
+const HEAD: Pixels = px(80.);
+const ROOT_ROW: Pixels = px(40.);
 const ROOT_GAP: Pixels = px(2.);
-const GROUP_GAP: Pixels = px(14.);
-/// The header and page share a left edge, even in a wide tiled window.
+const GROUP_HEAD: Pixels = px(34.);
+const GROUP_GAP: Pixels = px(6.);
+
+fn sidebar(width: Pixels) -> Pixels {
+    if width < px(900.) { px(202.) } else { px(246.) }
+}
+
+/// The header, content groups and previews share a leading edge.
 fn inset(width: Pixels) -> Pixels {
-    ((width - SIDE - px(1.) - super::rows::COLUMN) / 2.).max(px(26.))
+    ((width - sidebar(width) - FRAME - super::rows::COLUMN) / 2.).max(px(20.))
 }
 
 pub(super) fn page_width(window: &Window) -> Pixels {
     let width = window.viewport_size().width;
-    width - SIDE - px(1.) - inset(width) * 2.
+    width - sidebar(width) - FRAME - inset(width) * 2.
 }
 
 const TRAVEL: Duration = Duration::from_millis(210);
@@ -123,6 +138,10 @@ pub struct Frame {
     view: AnyView,
     search: Entity<Field>,
     found: Option<Vec<Found>>,
+    selected: usize,
+    results: ScrollHandle,
+    navigation: ScrollHandle,
+    navigation_height: Pixels,
     focus: FocusHandle,
     /// Where down the side the marker is, in pixels from the first row.
     marker: Tween,
@@ -136,6 +155,7 @@ pub struct Frame {
 fn root_offset(page: &Page) -> Option<f32> {
     let mut offset = 0.;
     for group in ROOTS {
+        offset += f32::from(GROUP_HEAD);
         for root in *group {
             if root.page == *page {
                 return Some(offset);
@@ -158,7 +178,9 @@ impl Frame {
         // changes to the store all redraw the frame without changing hits.
         cx.subscribe(&search, |frame: &mut Frame, search, _: &FieldEvent, cx| {
             let query = search.read(cx).text();
-            frame.found = (!query.is_empty()).then(|| find(query));
+            frame.found = (!query.trim().is_empty()).then(|| find(query));
+            frame.selected = 0;
+            frame.results.set_offset(gpui::point(px(0.), px(0.)));
             cx.notify();
         })
         .detach();
@@ -166,7 +188,14 @@ impl Frame {
         cx.on_focus(&handle, window, |_, _, cx| cx.notify()).detach();
         cx.on_blur(&handle, window, |_, _, cx| cx.notify()).detach();
 
-        let reach = Reach { store, feeds: feeds.clone(), nav: Nav(cx.weak_entity()) };
+        let scroll = ScrollHandle::new();
+        let reach = Reach {
+            store,
+            feeds: feeds.clone(),
+            nav: Nav(cx.weak_entity()),
+            target: Rc::new(Cell::new(None)),
+            anchor: ScrollAnchor::for_handle(scroll.clone()),
+        };
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         // What a window list and a task switcher call it.
@@ -181,17 +210,24 @@ impl Frame {
             view,
             search,
             found: None,
+            selected: 0,
+            results: ScrollHandle::new(),
+            navigation: ScrollHandle::new(),
+            navigation_height: px(0.),
             focus,
             marker,
             arriving: Tween::still(1.),
             arrives_from: 1.,
-            scroll: ScrollHandle::new(),
+            scroll,
         }
     }
 
     /// Opens `page` as somewhere new, reached from the side of the window.
     pub fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        self.search.update(cx, |search, cx| search.set_text("", cx));
+        if !self.search.read(cx).text().is_empty() {
+            self.search.update(cx, |search, cx| search.set_text("", cx));
+            window.focus(&self.focus, cx);
+        }
         self.replace(page.trail(), 1., window, cx);
     }
 
@@ -217,6 +253,8 @@ impl Frame {
     }
 
     fn replace(&mut self, trail: Vec<Page>, from: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.reach.target.set(None);
+        self.navigation_height = px(0.);
         if trail == self.trail {
             return;
         }
@@ -235,96 +273,164 @@ impl Frame {
         cx.notify();
     }
 
-    fn side(&self, focused: bool, cx: &Context<Self>) -> impl IntoElement {
+    fn open_match(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.found.as_ref().and_then(|hits| hits.get(index)) else { return };
+        let row = hit.row;
+        self.show(hit.page.clone(), window, cx);
+        if let Some(at) = row {
+            self.reach.target.set(Some(at));
+            self.reach.anchor.scroll_to(window, cx);
+            // The anchor resolves after layout, even on a page already open.
+            let frame = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = frame.update(cx, |_, cx| cx.notify());
+            });
+        }
+        cx.notify();
+    }
+
+    fn move_match(&mut self, by: isize, cx: &mut Context<Self>) {
+        if let Some(matches) = self.found.as_ref().filter(|matches| !matches.is_empty()) {
+            self.selected = (self.selected as isize + by).rem_euclid(matches.len() as isize) as usize;
+            self.results.scroll_to_item(self.selected);
+            cx.notify();
+        }
+    }
+
+    fn side(&self, width: Pixels, focused: bool, cx: &Context<Self>) -> impl IntoElement {
         let open = &self.trail[0];
         let pages = || rsx! {
-            <div class="relative flex flex-col" gap={GROUP_GAP}>
+            <div class="relative flex flex-col flex-none" gap={GROUP_GAP}>
                 <div
                     class="absolute w-full"
                     top={px(self.marker.value())}
                     h={ROOT_ROW}
-                    rounded={px(8.)}
-                    bg={theme::accent_tint(0.14)}
-                >
-                    <div class="absolute w-[3px] h-[18px] rounded-full" top={(ROOT_ROW - px(18.)) / 2.} bg={theme::accent()} />
-                </div>
-                {for group in ROOTS.iter() {
-                    <div class="flex flex-col" gap={ROOT_GAP}>
-                        {for root in group.iter() {
-                            <div
-                                id={root.word}
-                                class="relative flex flex-none items-center gap-[11px] px-[12px] cursor-pointer"
-                                h={ROOT_ROW}
-                                rounded={px(8.)}
-                                text_size={px(13.5)}
-                                text_color={if root.page == *open { theme::text() } else { theme::text_dim() }}
-                                when={(root.page == *open, |row| row.font_weight(FontWeight::MEDIUM))}
-                                when={(root.page != *open, |row| row.hover(|style| style.bg(theme::white(0.055)).text_color(theme::text())))}
-                                onClick={cx.listener(|frame, _, window, cx| frame.show(root.page.clone(), window, cx))}
-                            >
-                                {glyph(root.glyph, px(19.)).when(root.page == *open, |icon| icon.text_color(theme::accent()))}
-                                <div class="min-w-[0px] truncate">{root.page.title()}</div>
-                            </div>
-                        }}
+                    rounded={px(13.)}
+                    bg={theme::highlight()}
+                />
+                {for (group, title) in ROOTS.iter().zip(GROUP_NAMES) {
+                    <div class="flex flex-col flex-none">
+                        <div
+                            class="flex items-center pl-[11px] pt-[5px] font-medium"
+                            h={GROUP_HEAD}
+                            text_size={px(12.)}
+                            text_color={theme::text_faint()}
+                        >{title}</div>
+                        <div class="flex flex-col" gap={ROOT_GAP}>
+                            {for root in group.iter() {
+                                <div
+                                    id={root.word}
+                                    class="relative flex flex-none items-center gap-[11px] px-[10px] cursor-pointer"
+                                    h={ROOT_ROW}
+                                    rounded={px(13.)}
+                                    text_size={px(14.)}
+                                    text_color={if root.page == *open { theme::text() } else { theme::white(0.82) }}
+                                    when={(root.page == *open, |row| row.font_weight(FontWeight::MEDIUM))}
+                                    when={(root.page != *open, |row| row.hover(|style| style.bg(theme::white(0.065)).text_color(theme::text())))}
+                                    onClick={cx.listener(|frame, _, window, cx| frame.show(root.page.clone(), window, cx))}
+                                >
+                                    <div
+                                        class="flex flex-none items-center justify-center size-[26px]"
+                                        rounded={px(9.)}
+                                        bg={if root.page == *open { theme::accent() } else { theme::white(0.075) }}
+                                        text_color={if root.page == *open { theme::on_accent() } else { theme::text() }}
+                                    >
+                                        {glyph(root.glyph, px(17.))}
+                                    </div>
+                                    <div class="min-w-[0px] truncate">{root.page.title()}</div>
+                                </div>
+                            }}
+                        </div>
                     </div>
                 }}
             </div>
         };
 
         rsx! {
-            <div class="flex flex-col flex-none h-full px-[12px] pb-[12px]" w={SIDE} bg={theme::black(0.16)}>
-                <div class="flex flex-none items-center" h={HEAD}>
-                    <div
-                        id="search-settings"
-                        class="flex items-center w-full h-[36px] gap-[9px] px-[11px]"
-                        rounded={px(8.)}
-                        bg={theme::white(0.055)}
-                        shadow={if focused { theme::edge_in(theme::accent()) } else { theme::edge(0.14) }}
-                        text_size={px(13.5)}
-                        onMouseDown={(MouseButton::Left, cx.listener(|frame, _, window, cx| window.focus(&frame.search.focus_handle(cx), cx)))}
-                    >
-                        {glyph("search", px(18.)).text_color(if focused { theme::accent() } else { theme::text_dim() })}
-                        {self.search.clone()}
-                        {...(!focused && self.found.is_none()).then(|| rsx! {
-                            <div class="flex-none" text_size={px(11.5)} text_color={theme::text_faint()}>{"Ctrl F"}</div>
-                        })}
-                    </div>
+            <div
+                class="flex flex-col flex-none px-[10px] pb-[10px]"
+                w={width}
+                my={FRAME}
+                ml={FRAME}
+                rounded={px(20.)}
+                bg={theme::sidebar()}
+            >
+                <div
+                    class="flex flex-none items-center h-[56px] gap-[10px] px-[10px]"
+                    text_size={px(20.)}
+                    font_weight={FontWeight::SEMIBOLD}
+                    onMouseDown={(MouseButton::Left, |_, window: &mut Window, _: &mut App| window.start_window_move())}
+                >
+                    {glyph("tune", px(22.)).text_color(theme::accent())}
+                    {"Settings"}
                 </div>
-                <div id="side" class="flex flex-col flex-1 min-h-[0px] overflow-y-scroll">
-                    {match self.found.as_ref() {
-                        None => pages().into_any_element(),
-                        Some(found) if found.is_empty() => rsx! {
-                            <div class="px-[10px] pt-[6px]" text_size={px(12.5)} text_color={theme::text_faint()}>
-                                {"Nothing by that name"}
-                            </div>
-                        }
-                        .into_any_element(),
-                        Some(found) => rsx! {
-                            <div class="flex flex-col" gap={ROOT_GAP}>
-                                {for (index, hit) in found.iter().cloned().enumerate() {
-                                    <div
-                                        id={("found", index)}
-                                        class="flex flex-none items-center gap-[11px] px-[12px] py-[8px] cursor-pointer"
-                                        min_h={ROOT_ROW}
-                                        rounded={px(9.)}
-                                        text_color={theme::text_dim()}
-                                        hover={|style| style.bg(theme::white(0.05)).text_color(theme::text())}
-                                        onClick={cx.listener(move |frame, _, window, cx| frame.show(hit.page.clone(), window, cx))}
-                                    >
-                                        {...hit.glyph.map(|symbol| glyph(symbol, px(19.)))}
-                                        <div class="flex flex-col flex-1 gap-[2px] min-w-[0px]">
-                                            <div class="truncate" text_size={px(13.)}>{hit.label}</div>
-                                            {...(!hit.place.is_empty()).then(|| rsx! {
-                                                <div class="truncate" text_size={px(11.5)} text_color={theme::text_faint()}>{hit.place}</div>
-                                            })}
-                                        </div>
+                <div
+                    id="search-settings"
+                    key_context="SettingsSearch"
+                    class="flex flex-none items-center w-full h-[36px] gap-[8px] px-[10px] mb-[5px]"
+                    rounded={px(12.)}
+                    bg={theme::glass_well()}
+                    shadow={if focused { theme::edge_in(theme::accent()) } else { theme::edge(0.12) }}
+                    text_size={px(13.5)}
+                    onMouseDown={(MouseButton::Left, cx.listener(|frame, _, window, cx| window.focus(&frame.search.focus_handle(cx), cx)))}
+                    on_action={cx.listener(|frame, _: &NextMatch, _, cx| frame.move_match(1, cx))}
+                    on_action={cx.listener(|frame, _: &PreviousMatch, _, cx| frame.move_match(-1, cx))}
+                    on_action={cx.listener(|frame, _: &Commit, window, cx| frame.open_match(frame.selected, window, cx))}
+                >
+                    {glyph("search", px(18.)).text_color(if focused { theme::accent() } else { theme::text_dim() })}
+                    {self.search.clone()}
+                    {...(!focused && self.found.is_none()).then(|| rsx! {
+                        <div class="flex-none" text_size={px(11.5)} text_color={theme::text_faint()}>{"Ctrl F"}</div>
+                    })}
+                    {...self.found.is_some().then(|| rsx! {
+                        <div
+                            id="clear-settings-search"
+                            base={ghost("close")}
+                            onClick={cx.listener(|frame, _, _, cx| frame.search.update(cx, |field, cx| field.set_text("", cx)))}
+                        />
+                    })}
+                </div>
+                {match self.found.as_ref() {
+                    None => rsx! {
+                        <div id="side" class="flex flex-col flex-1 min-h-[0px] overflow-y-scroll" track_scroll={&self.navigation}>
+                            {pages()}
+                        </div>
+                    }.into_any_element(),
+                    Some(found) if found.is_empty() => rsx! {
+                        <div class="flex items-center gap-[8px] px-[10px] pt-[20px]" text_size={px(13.)} text_color={theme::text_dim()}>
+                            {glyph("search_off", px(18.))}{"No settings found"}
+                        </div>
+                    }.into_any_element(),
+                    Some(found) => rsx! {
+                        <div
+                            id="settings-results"
+                            class="flex flex-col flex-1 min-h-[0px] overflow-y-scroll"
+                            gap={ROOT_GAP}
+                            track_scroll={&self.results}
+                        >
+                            {for (index, hit) in found.iter().enumerate() {
+                                <div
+                                    id={("found", index)}
+                                    class="flex flex-none items-center gap-[9px] px-[10px] py-[9px] cursor-pointer"
+                                    min_h={ROOT_ROW}
+                                    rounded={px(12.)}
+                                    text_color={theme::text()}
+                                    when={(index == self.selected, |result| result.bg(theme::highlight()))}
+                                    hover={|style| style.bg(theme::white(0.10))}
+                                    onClick={cx.listener(move |frame, _, window, cx| frame.open_match(index, window, cx))}
+                                >
+                                    {glyph(hit.glyph.unwrap_or("tune"), px(18.)).text_color(theme::accent())}
+                                    <div class="flex flex-col flex-1 gap-[3px] min-w-[0px]">
+                                        <div class="truncate" text_size={px(13.5)}>{hit.label.clone()}</div>
+                                        {...(!hit.place.is_empty()).then(|| rsx! {
+                                            <div class="truncate" text_size={px(11.5)} text_color={theme::text_dim()}>{hit.place.clone()}</div>
+                                        })}
                                     </div>
-                                }}
-                            </div>
-                        }
-                        .into_any_element(),
-                    }}
-                </div>
+                                </div>
+                            }}
+                        </div>
+                    }.into_any_element(),
+                }}
             </div>
         }
     }
@@ -340,13 +446,25 @@ impl Frame {
                 // The window has no title bar, so the top of it is one.
                 onMouseDown={(MouseButton::Left, |_, window: &mut Window, _: &mut App| window.start_window_move())}
             >
+                {...(last > 0).then(|| rsx! {
+                    <div
+                        id="back-page"
+                        class="flex flex-none items-center justify-center size-[32px] rounded-full cursor-pointer"
+                        bg={theme::glass_tile()}
+                        hover={|style| style.bg(theme::white(0.15))}
+                        onMouseDown={(MouseButton::Left, |_, _: &mut Window, cx: &mut App| cx.stop_propagation())}
+                        onClick={cx.listener(|frame, _, window, cx| frame.back(window, cx))}
+                    >
+                        {glyph("arrow_back", px(18.))}
+                    </div>
+                })}
                 {for (depth, page) in self.trail.iter().enumerate() {
                     <div class="flex items-center gap-[8px] min-w-[0px]" key={depth}>
                         {...(depth > 0).then(|| glyph("chevron_right", px(18.)).text_color(theme::text_faint()))}
                         <div
                             id={("crumb", depth)}
                             class="min-w-[0px] truncate"
-                            text_size={px(if depth == last { 22. } else { 14. })}
+                            text_size={px(if depth == last { 25. } else { 13. })}
                             font_weight={if depth == last { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }}
                             text_color={if depth == last { theme::text() } else { theme::text_dim() }}
                             when={(depth != last, |crumb| crumb.cursor_pointer().hover(|style| style.text_color(theme::text())))}
@@ -364,6 +482,7 @@ impl Frame {
                     base={ghost("close")}
                     id="close"
                     class="size-[32px]"
+                    bg={theme::glass_tile()}
                     onMouseDown={(MouseButton::Left, |_, _: &mut Window, cx: &mut App| cx.stop_propagation())}
                     onClick={|_, window, _| window.remove_window()}
                 />
@@ -409,13 +528,13 @@ fn build(page: &Page, reach: &Reach, window: &mut Window, cx: &mut Context<Frame
 
 /// Something the search found: what it is called, where it is, and the page
 /// to open for it.
-#[derive(Clone)]
 struct Found {
     /// A page's own glyph, for a page. A row has none.
     glyph: Option<&'static str>,
     label: SharedString,
     place: SharedString,
     page: Page,
+    row: Option<Source>,
 }
 
 /// How many the side of the window has room to show.
@@ -426,7 +545,22 @@ fn find(query: &str) -> Vec<Found> {
     let says = |text: &str| text.to_lowercase().contains(&query);
 
     let pages = ROOTS.iter().flat_map(|group| group.iter()).filter(|root| says(&root.page.title()) || says(root.also));
-    let pages = pages.map(|root| Found { glyph: Some(root.glyph), label: root.page.title(), place: "".into(), page: root.page.clone() });
+    let pages = pages.map(|root| Found { glyph: Some(root.glyph), label: root.page.title(), place: "".into(), page: root.page.clone(), row: None });
+
+    // Pairing and GPU assignment are reached through their parent pages,
+    // where availability is checked before starting discovery or setup.
+    let subpages = schema::destinations().chain([
+        ("wallpaper", Page::Wallpapers),
+        ("palette", Page::Colours),
+        ("volume_up", Page::AppVolumes),
+        ("apps", Page::AllApps),
+    ]).filter(|(_, page)| says(&page.title())).map(|(symbol, page)| Found {
+        glyph: Some(symbol),
+        label: page.title(),
+        place: page.parent().map(|p| p.title()).unwrap_or_default(),
+        row: None,
+        page,
+    });
 
     let rows = schema::every_row().filter(|listed| says(listed.row.label) || says(listed.row.note) || says(listed.under));
     let rows = rows.map(|listed| {
@@ -434,10 +568,38 @@ fn find(query: &str) -> Vec<Found> {
         if !listed.under.is_empty() {
             way.push(listed.under.to_string());
         }
-        Found { glyph: None, label: listed.row.label.into(), place: way.join(" › ").into(), page: listed.page }
+        Found { glyph: None, label: listed.row.label.into(), place: way.join(" › ").into(), page: listed.page, row: Some(listed.row.at) }
     });
 
-    pages.chain(rows).take(MOST_FOUND).collect()
+    let mut hits: Vec<_> = pages.chain(subpages).chain(rows).take(MOST_FOUND).collect();
+    // An exact title should win over a page that merely lists it as a keyword.
+    if let Some(i) = hits.iter().position(|hit| hit.label.to_lowercase() == query) {
+        hits[..=i].rotate_right(1);
+    }
+    hits
+}
+
+/// Paint from the final scroll bounds, after layout. There is no timer,
+/// extra layout or reserved space when the page fits.
+fn scroll_indicator(scroll: ScrollHandle) -> impl IntoElement {
+    rsx! {
+        <canvas
+            class="absolute w-[3px]"
+            top={HEAD}
+            bottom={FRAME}
+            right={px(9.)}
+            prepaint={|_, _, _| ()}
+            paint={move |track: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+                let max = scroll.max_offset().y;
+                if max <= px(0.) { return; }
+                let height = track.size.height;
+                let thumb = (height * (height / (height + max))).max(px(26.)).min(height);
+                let y = (height - thumb) * (-scroll.offset().y / max).clamp(0., 1.);
+                let bounds = Bounds::new(point(track.origin.x, track.origin.y + y), Size::new(track.size.width, thumb));
+                window.paint_quad(fill(bounds, theme::white(0.20)).corner_radii(px(1.5)));
+            }}
+        />
+    }
 }
 
 impl Focusable for Frame {
@@ -452,7 +614,17 @@ impl Render for Frame {
             window.request_animation_frame();
         }
         let focused = self.search.focus_handle(cx).is_focused(window);
-        let left = inset(window.viewport_size().width);
+        let Size { width, height } = window.viewport_size();
+        // Keep the destination in sight on short screens, including when
+        // entered from search. Wheel scrolling is free between navigations.
+        if self.found.is_none() && self.navigation_height != height {
+            self.navigation_height = height;
+            let viewport = height - FRAME * 2. - px(56. + 36. + 5. + 10.);
+            let top = px(root_offset(&self.trail[0]).unwrap_or_default());
+            let start = (-self.navigation.offset().y).min(top).max(top + ROOT_ROW - viewport);
+            self.navigation.set_offset(point(px(0.), -start));
+        }
+        let left = inset(width);
         let arrived = self.arriving.value();
         let failure = self.reach.store.read(cx).failure.clone();
 
@@ -463,6 +635,7 @@ impl Render for Frame {
                 key_context="Settings"
                 track_focus={&self.focus}
                 font_family={theme::FONT}
+                rounded={px(24.)}
                 bg={theme::window()}
                 text_color={theme::text()}
                 on_action={cx.listener(|frame, _: &Back, window, cx| {
@@ -474,14 +647,14 @@ impl Render for Frame {
                 })}
                 on_action={cx.listener(|frame, _: &Find, window, cx| window.focus(&frame.search.focus_handle(cx), cx))}
             >
-                {self.side(focused, cx)}
-                <div class="flex-none w-[1px] h-full" bg={theme::white(0.075)} />
+                {self.side(sidebar(width), focused, cx)}
                 <div class="flex flex-col flex-1 min-w-[0px] h-full">
                     {self.head(left, cx)}
                     <div
                         id="page"
                         class="flex flex-col flex-1 min-h-[0px] overflow-y-scroll"
                         px={left}
+                        mb={FRAME}
                         track_scroll={&self.scroll}
                         opacity={arrived}
                         ml={px((1. - arrived) * SLIDE * self.arrives_from)}
@@ -490,8 +663,36 @@ impl Render for Frame {
                         {self.view.clone()}
                     </div>
                 </div>
+                {scroll_indicator(self.scroll.clone())}
                 {pointer::see_out()}
             </div>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_opens_nested_pages_by_their_displayed_titles() {
+        for (_, page) in schema::destinations().chain([("wallpaper", Page::Wallpapers), ("palette", Page::Colours)]) {
+            assert_eq!(find(&page.title()).first().map(|hit| &hit.page), Some(&page));
+        }
+        assert_eq!(find("  GlAss TiNt ")[0].page, Page::Look);
+        assert!(find("unlikely missing setting").is_empty());
+    }
+
+    #[test]
+    fn search_respects_device_availability_checks() {
+        assert_eq!(find(&Page::Pairing.title())[0].page, Page::Bluetooth);
+        assert_eq!(find(&Page::AppGpus.title())[0].page, Page::Apps);
+    }
+
+    #[test]
+    fn sidebar_marker_accounts_for_all_group_headings_and_gaps() {
+        assert_eq!(root_offset(&Page::Look), Some(34.));
+        assert_eq!(root_offset(&Page::Network), Some(198.));
+        assert_eq!(root_offset(&Page::About), Some(572.));
     }
 }

@@ -29,7 +29,7 @@ impl Column {
                 class="relative flex flex-col flex-none ml-[-8px]"
                 left={px(self.pulled(&What::Row(id)))}
                 rounded={px(10.)}
-                when={(expanded, |row| row.mb(px(5.)).p(px(12.)).bg(theme::white(0.045)))}
+                when={(expanded, |row| row.mb(px(5.)).p(px(12.)).bg(theme::glass_well()))}
                 when={(!expanded, |row| row.py(px(3.)).px(px(8.)))}
                 onMouseDown={(MouseButton::Left, cx.listener(move |column, _, _, cx| {
                     column.press(What::Row(id), f32::from(CENTRE));
@@ -118,7 +118,7 @@ impl Column {
                         id={("count", index)}
                         class="flex flex-none items-center gap-[2px] h-[26px] pl-[9px] pr-[4px] cursor-pointer"
                         rounded={px(8.)}
-                        bg={if expanded { theme::accent_tint(0.12) } else { theme::white(0.06) }}
+                        bg={if expanded { theme::highlight() } else { theme::glass_tile() }}
                         text_size={px(12.)}
                         font_features={theme::tabular()}
                         text_color={if expanded { theme::accent() } else { theme::text_dim() }}

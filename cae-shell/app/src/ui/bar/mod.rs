@@ -71,7 +71,6 @@ impl Render for Bar {
                     right={theme::FLOAT}
                     h={theme::PILL}
                     bg={theme::face()}
-                    shadow={theme::face_shadows()}
                 />
                 {...spectrum.then(|| self.visualiser.clone().cached(pill_box()))}
                 {self.strip.clone().cached(pill_box())}

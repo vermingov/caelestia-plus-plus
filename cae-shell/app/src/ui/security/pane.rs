@@ -136,7 +136,7 @@ impl Render for Pane {
                     <div
                         id={which.title()}
                         class="flex flex-none items-center gap-[7px] h-[32px] px-[13px] rounded-full cursor-pointer"
-                        bg={if here { theme::white(0.12) } else { theme::white(0.0) }}
+                        when={(here, |tab| tab.bg(theme::highlight()))}
                         text_color={if here { theme::text() } else { theme::text_dim() }}
                         text_size={px(12.5)}
                         hover={|style| style.text_color(theme::text())}

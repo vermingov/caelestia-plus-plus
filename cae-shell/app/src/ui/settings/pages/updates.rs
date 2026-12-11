@@ -2,10 +2,10 @@
 
 use cae_core::about;
 use cae_core::updates::{self, Found};
-use gpui::{AppContext, Context, IntoElement, Render, SharedString, Window, div, prelude::*, px};
+use gpui::{AppContext, Context, FontWeight, IntoElement, Render, SharedString, Window, div, prelude::*, px};
 
 use super::super::frame::Reach;
-use super::super::rows::{button, fact, page, rule, section_title};
+use super::super::rows::{button, fact, group, page, rule, section_title};
 use crate::theme;
 use crate::ui::glyph::glyph;
 use crate::ui::rsx;
@@ -65,16 +65,16 @@ impl Updates {
 impl Render for Updates {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (symbol, says, behind): (_, SharedString, _) = match &self.looked {
-            Looked::Looking => ("sync", "Looking for a newer release".into(), false),
+            Looked::Looking => ("sync", "Checking for updates…".into(), false),
             Looked::Failed(why) => ("cloud_off", why.clone().into(), false),
-            Looked::Found(found) if found.behind > 0 => ("deployed_code_update", format!("{} is out", found.release).into(), true),
-            Looked::Found(found) if found.release.is_empty() => ("check_circle", "Nothing has been published yet".into(), false),
+            Looked::Found(found) if found.behind > 0 => ("deployed_code_update", format!("{} is available", found.release).into(), true),
+            Looked::Found(found) if found.release.is_empty() => ("check_circle", "No releases published yet".into(), false),
             Looked::Found(_) => ("check_circle", "Caelestia++ is up to date".into(), false),
         };
         let looking = matches!(self.looked, Looked::Looking);
-        let changes: Vec<String> = match &self.looked {
-            Looked::Found(found) if found.behind > 0 => found.changes.clone(),
-            _ => Vec::new(),
+        let changes = match &self.looked {
+            Looked::Found(found) if found.behind > 0 => found.changes.as_slice(),
+            _ => &[],
         };
         let release = match &self.looked {
             Looked::Found(found) if found.behind == 0 && !found.release.is_empty() => found.release.clone(),
@@ -84,32 +84,44 @@ impl Render for Updates {
 
         rsx! {
             <div base={page()}>
-                <div class="flex flex-none items-center gap-[14px] pt-[6px] pb-[16px]">
-                    <div class="flex-none" text_color={if behind { theme::accent() } else { theme::text_dim() }}>{glyph(symbol, px(26.))}</div>
-                    <div class="flex-1 min-w-[0px]" text_size={px(15.)}>{says}</div>
-                    {...behind.then(|| rsx! {
-                        <div base={button("download", "Update and restart", true)} id="update" onClick={cx.listener(|page, _, _, cx| page.update(cx))} />
-                    })}
-                    <div
-                        base={button("refresh", "Check again", false)}
-                        id="check"
-                        when={(looking, |button| button.opacity(0.5))}
-                        onClick={cx.listener(|page, _, _, cx| if !matches!(page.looked, Looked::Looking) { page.look(cx) })}
-                    />
+                <div class="flex flex-col flex-none gap-[14px] mb-[14px] p-[18px]" rounded={theme::RADIUS} bg={theme::glass_tile()}>
+                    <div class="flex flex-none items-center gap-[12px]">
+                        <div class="flex-none" text_color={if matches!(self.looked, Looked::Failed(_)) { theme::warn() } else { theme::accent() }}>
+                            {glyph(symbol, px(26.))}
+                        </div>
+                        <div class="flex-1 min-w-[0px] font-medium" text_size={px(17.)}>{says}</div>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-[8px]">
+                        {...behind.then(|| rsx! {
+                            <div base={button("download", "Update and restart", true)} id="update" onClick={cx.listener(|page, _, _, cx| page.update(cx))} />
+                        })}
+                        <div
+                            base={button("refresh", "Check again", false)}
+                            id="check"
+                            when={(looking, |button| button.opacity(0.5))}
+                            onClick={cx.listener(|page, _, _, cx| if !matches!(page.looked, Looked::Looking) { page.look(cx) })}
+                        />
+                    </div>
                 </div>
 
-                {...(!changes.is_empty()).then(|| section_title("What is new", true))}
-                {for (index, change) in changes.into_iter().enumerate() {
-                    <div class="flex flex-col flex-none" key={index}>
-                        {...(index > 0).then(rule)}
-                        <div class="py-[9px]" text_size={px(12.5)} line_height={px(17.)} text_color={theme::text_dim()}>{change}</div>
+                {...(!changes.is_empty()).then(|| section_title("What's new", true))}
+                {...(!changes.is_empty()).then(|| rsx! {
+                    <div base={group()}>
+                        {for (index, change) in changes.iter().cloned().enumerate() {
+                            <div class="flex flex-col flex-none" key={index}>
+                                {...(index > 0).then(rule)}
+                                <div class="py-[9px]" text_size={px(13.)} line_height={px(19.)} text_color={theme::text_dim()}>{change}</div>
+                            </div>
+                        }}
                     </div>
-                }}
+                })}
 
-                {section_title("Installed", false)}
-                {fact("Release", release)}
-                {rule()}
-                {fact("Revision", if self.revision.is_empty() { "Unknown".to_string() } else { self.revision.clone() })}
+                {section_title("Installed", !behind)}
+                <div base={group()}>
+                    {fact("Release", release)}
+                    {rule()}
+                    {fact("Revision", if self.revision.is_empty() { "Unknown".to_string() } else { self.revision.clone() })}
+                </div>
             </div>
         }
     }

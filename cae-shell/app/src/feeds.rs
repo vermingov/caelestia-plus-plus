@@ -233,6 +233,14 @@ impl Feeds {
         refresh();
 
         pump(cx, &feeds.services, move |tx| sample_services(tx, watcher, asked));
+        // A single subscription keeps already-open panels in sync, including
+        // those with no other reason to listen to bar preferences.
+        crate::theme::set_glass(feeds.settings.read(cx).value.layout.glass);
+        cx.observe(&feeds.settings, |settings, cx| {
+            if crate::theme::set_glass(settings.read(cx).value.layout.glass) {
+                cx.refresh_windows();
+            }
+        }).detach();
         pump(cx, &feeds.settings, watch_settings);
         // Nothing draws this: it says so once, the way the shell it replaced
         // did, and the settings show what there is to know.

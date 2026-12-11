@@ -110,7 +110,7 @@ pub fn tile(entry: &Entry, width: Pixels, current: bool) -> Div {
             w={width}
             h={tile_height(width)}
             rounded={px(12.)}
-            bg={theme::white(0.04)}
+            bg={theme::glass_tile()}
         >
             <div class="flex flex-none overflow-hidden" w={width} h={height}>
                 {...(!entry.preview.is_empty()).then(|| rsx! {
@@ -127,7 +127,7 @@ pub fn tile(entry: &Entry, width: Pixels, current: bool) -> Div {
             <div
                 class="absolute size-full"
                 rounded={px(12.)}
-                shadow={if current { theme::tile_lifted() } else { theme::edge(0.05) }}
+                shadow={if current { theme::tile_lifted() } else { theme::glass_rim() }}
             />
             <div class="flex-none truncate px-[10px] pt-[7px] font-medium" text_size={px(12.)}>
                 {SharedString::from(entry.name.clone())}
@@ -153,8 +153,7 @@ pub fn key(name: &'static str) -> impl IntoElement {
         <div
             class="flex flex-none items-center justify-center min-w-[20px] h-[20px] px-[5px]"
             rounded={px(6.)}
-            bg={theme::white(0.07)}
-            shadow={theme::edge(0.05)}
+            bg={theme::glass_tile()}
             text_size={px(11.)}
             text_color={theme::text_dim()}
         >

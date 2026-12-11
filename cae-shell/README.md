@@ -150,6 +150,20 @@ is up.
 (`WindowFactory.create()`, which the `nexus` IPC target and the utilities
 card call) hand over to it while cae is the shell that is running.
 
+Press **Ctrl+F** to search Settings. Use the arrow keys to select a result
+and **Enter** to open it. Matching rows scroll into view.
+
+In **Appearance**, select **Clear**, **Balanced** (the default) or **Dense**
+under **Glass tint**. Switching off **Transparency** keeps the tint for next
+time. The shell draws highlights and rounded edges in the surface shader.
+Hyprland supplies the backdrop blur when enabled. The always-visible bar
+uses a stronger tint to avoid continuous blur.
+
+On a stock Hyprland setup, `cae` offers to update the rules for Settings and
+notifications. Run `cae migrate` to apply the change later. From this
+directory, `python3 glass_rules.py --undo` restores the saved rules if they
+have not been edited since the migration.
+
 Nearly every setting is a key in one of two files, `shell.json` and
 `prefs.json`, and the QML shell watches both: a switch here is written to the
 file and both shells follow it. The compositor's are the exception, and go
