@@ -136,7 +136,7 @@ impl<K> Frame<K> {
 /// signalling `signals` and the frame's fence. A pass that clears, clears to
 /// nothing at all.
 #[allow(clippy::too_many_arguments)]
-pub fn draw<K: Copy + PartialEq>(
+pub fn draw<K: Copy + PartialEq, const WAITS: usize>(
     card: &Card,
     frame: &mut Frame<K>,
     extent: vk::Extent2D,
@@ -144,7 +144,7 @@ pub fn draw<K: Copy + PartialEq>(
     key: Option<K>,
     fill: impl FnOnce(&Mapped),
     record: impl FnOnce(&Card, &Frame<K>),
-    waits: &[vk::Semaphore],
+    waits: &[vk::Semaphore; WAITS],
     signals: &[vk::Semaphore],
 ) -> Result<(), Fault> {
     let device = &card.device;
@@ -171,7 +171,7 @@ pub fn draw<K: Copy + PartialEq>(
             device.end_command_buffer(frame.commands)?;
             frame.recorded = key;
         }
-        let stages = vec![vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT; waits.len()];
+        let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT; WAITS];
         let commands = [frame.commands];
         let submit = vk::SubmitInfo::default().wait_semaphores(waits).wait_dst_stage_mask(&stages).command_buffers(&commands).signal_semaphores(signals);
         device.queue_submit(card.queue, &[submit], frame.done)?;

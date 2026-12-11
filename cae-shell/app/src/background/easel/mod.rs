@@ -181,7 +181,9 @@ impl Work {
             // A picture was cut for the screen, and is not the helix's.
             desk.screens.iter_mut().filter_map(|screen| screen.sheet.as_mut()).for_each(|sheet| sheet.resized = true);
         }
-        self.shown = Some(wishes.showing.clone());
+        if new {
+            self.shown = Some(wishes.showing.clone());
+        }
         self.again = None;
         match &wishes.showing {
             Showing::Helix(colours) => self.show_helix(desk, wishes, colours, new),
@@ -194,7 +196,6 @@ impl Work {
     /// new to show: a new size, or new colours.
     fn show_helix(&mut self, desk: &mut Desk, wishes: &Wishes, colours: &Colours, recoloured: bool) -> Result<(), String> {
         let now = Instant::now();
-        let handing = handing_over(desk);
         let moving = desk.screens.iter().any(|screen| screen.sheet.is_some() && wishes.seen.contains(&screen.name));
         let time = if moving { self.turning.on(now) } else { self.turning.elapsed };
         if !moving {
@@ -208,7 +209,7 @@ impl Work {
                 // Every pixel the screen has: the middle of the helix is in
                 // focus, and sharp is what makes the rest read as blurred.
                 let pixels = sheet.pixels(screen.scale);
-                self.fit(sheet, pixels, &desk.compositor, handing.as_ref())?;
+                self.fit(sheet, pixels, &desk.compositor, desk.dmabuf.as_ref().filter(|_| desk.takes_plain))?;
             }
             let turning = moving && wishes.seen.contains(&screen.name);
             let wanted = resized || recoloured || (turning && !sheet.asked);
@@ -257,14 +258,13 @@ impl Work {
     /// The picture on every screen, cut for each, taking over from whatever
     /// was there before it. Drawn while that lasts, and then left alone.
     fn show_picture(&mut self, desk: &mut Desk, path: &Path) -> Result<(), String> {
-        let handing = handing_over(desk);
         let mut redraw = false;
         for screen in &mut desk.screens {
             let Some(sheet) = screen.sheet.as_mut().filter(|sheet| sheet.size != (0, 0)) else { continue };
             if std::mem::take(&mut sheet.resized) {
                 // Every pixel the screen has: a picture is sharp.
                 let pixels = sheet.pixels(screen.scale);
-                self.fit(sheet, pixels, &desk.compositor, handing.as_ref())?;
+                self.fit(sheet, pixels, &desk.compositor, desk.dmabuf.as_ref().filter(|_| desk.takes_plain))?;
                 redraw = true;
             }
         }
@@ -364,17 +364,11 @@ impl Work {
         // new one is drawn on as soon as it can be. A picture hung on it was
         // cut for the size it had, and goes with the size.
         sheet.asked = false;
+        // Check the driver's swapchain override only when fitting a canvas.
+        let dmabuf = dmabuf.filter(|_| std::env::var_os("CAE_BACKGROUND_SWAPCHAIN").is_none());
         let wayland = dmabuf.map(|dmabuf| card::Wayland { dmabuf, queue: &self.queue, surface: &sheet.surface });
         self.painter.size(sheet.canvas.as_mut().expect("just made"), pixels, wayland)
     }
-}
-
-/// Where frames can be handed to the compositor directly: where it has said
-/// it takes the plain kind, unless asked to use a swapchain regardless —
-/// `CAE_BACKGROUND_SWAPCHAIN=1`, for a driver that says it can and cannot.
-fn handing_over(desk: &Desk) -> Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1> {
-    let asked_not_to = std::env::var_os("CAE_BACKGROUND_SWAPCHAIN").is_some();
-    desk.dmabuf.clone().filter(|_| desk.takes_plain && !asked_not_to)
 }
 
 /// Keeps track of a frame that was drawn, or has to be tried again, and

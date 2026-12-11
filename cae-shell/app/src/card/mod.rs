@@ -398,8 +398,9 @@ impl Card {
         // before this returns, and the wait means nothing is still using them.
         unsafe {
             let commands = self.device.allocate_command_buffers(&asked).map_err(|error| error.to_string())?[0];
-            let fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|error| error.to_string())?;
+            let mut fence = vk::Fence::null();
             let ran = (|| {
+                fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None)?;
                 self.device.begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
                 work(commands);
                 self.device.end_command_buffer(commands)?;

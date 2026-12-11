@@ -112,9 +112,10 @@ impl Kit {
         }
 
         let scene = shader(device, SCENE)?;
-        let picture = shader(device, PICTURE)?;
+        let mut picture = vk::ShaderModule::null();
         let pass = self.spec.passes.presented;
         let made = (|| -> Result<(), String> {
+            picture = shader(device, PICTURE)?;
             let pipe = |layout, module, (vertex, fragment), feed, blend| Pipe { layout, module, vertex, fragment, feed, blend };
             let shape_vec4s = (size_of::<Shape>() / 16) as u32;
             self.backdrop = pipeline(&card, pass, &pipe(self.scene_layout, scene, (c"cover", c"backdrop"), Feed::Screen, false))?;

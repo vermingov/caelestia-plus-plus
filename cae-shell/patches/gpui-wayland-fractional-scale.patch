@@ -1,0 +1,48 @@
+Each GPUI window requests its own fractional scale object. Dropping the
+Rust handle leaves the Wayland object on the connection, so opening and
+closing panels accumulates proxies for the life of the shell. Create the
+object after the renderer succeeds and destroy it with its surface.
+
+--- a/crates/gpui_linux/src/linux/wayland/window.rs
++++ b/crates/gpui_linux/src/linux/wayland/window.rs
+@@ -106,6 +106,7 @@
+     /// Child surfaces mapped to whether they block this window's input (dialogs
+     /// block, popups don't). Children are closed before this window closes.
+     children: FxHashMap<ObjectId, bool>,
++    fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+     pub surface: wl_surface::WlSurface,
+     app_id: Option<String>,
+     appearance: WindowAppearance,
+@@ -661,6 +662,10 @@
+             surface_state,
+             parent,
+             children: FxHashMap::default(),
++            fractional_scale: globals
++                .fractional_scale_manager
++                .as_ref()
++                .map(|manager| manager.get_fractional_scale(&surface, &globals.qh, surface.id())),
+             surface,
+             app_id: options.app_id,
+             blur: None,
+@@ -843,6 +848,10 @@
+         // decorations are gone. layer_surface has no dependencies.
+         state.surface_state.destroy();
+
++        if let Some(scale) = &state.fractional_scale {
++            scale.destroy();
++        }
++
+         // Viewport must be destroyed before the wl_surface.
+         // See https://wayland.app/protocols/viewporter#wp_viewport
+         if let Some(viewport) = &state.viewport {
+@@ -895,10 +904,6 @@
+             popup_grab,
+             target_output,
+         )?;
+-
+-        if let Some(fractional_scale_manager) = globals.fractional_scale_manager.as_ref() {
+-            fractional_scale_manager.get_fractional_scale(&surface, &globals.qh, surface.id());
+-        }
+
+         let viewport = globals
+             .viewporter
