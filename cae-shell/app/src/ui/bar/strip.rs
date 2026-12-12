@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use cae_core::media;
+use cae_core::{hypr, media};
 use gpui::{
     AnyElement, App, Context, IntoElement, MouseButton, Render, ScrollWheelEvent, Styled, Window, div, prelude::*,
     canvas, px, svg,
@@ -30,6 +30,8 @@ pub struct Strip {
     marker: Marker,
     pub(super) space: super::visualiser::Space,
     readings: readouts::Readings,
+    indicators: Indicators,
+    bell: readouts::Bell,
     icons: tray::Icons,
     hover: Hover,
     date: String,
@@ -42,36 +44,87 @@ pub struct Strip {
     covered: bool,
 }
 
+/// A terminal can retitle itself several times per second. Keep the last
+/// workspace and keyboard data so those events cost no layout or paint when
+/// the title is hidden. The feed itself always has the current title.
+#[derive(Default)]
+struct Indicators {
+    workspaces: Vec<hypr::Workspace>,
+    specials: Vec<hypr::Special>,
+    keyboard: hypr::Keyboard,
+}
+
+impl Indicators {
+    fn update(&mut self, state: &hypr::State) -> bool {
+        fn update<T: Clone + PartialEq>(last: &mut T, next: &T) -> bool {
+            if last == next {
+                return false;
+            }
+            last.clone_from(next);
+            true
+        }
+        let rows = update(&mut self.workspaces, &state.workspaces);
+        let specials = update(&mut self.specials, &state.specials);
+        let keys = update(&mut self.keyboard, &state.keyboard);
+        rows || specials || keys
+    }
+}
+
 impl Strip {
     pub fn new(output: String, feeds: &Feeds, cx: &mut Context<Self>) -> Strip {
         // Everything the strip draws, except the spectrum: that one repaints
         // at its own rate and has a view of its own for it.
-        cx.observe(&feeds.hypr, |strip: &mut Strip, hypr, cx| {
-            strip.covered = hypr.read(cx).value.fullscreen.contains(&strip.output);
-            strip.changed(cx);
+        let mut indicators = Indicators::default();
+        indicators.update(&feeds.hypr.read(cx).value);
+        cx.observe(&feeds.hypr, move |strip: &mut Strip, hypr, cx| {
+            let state = &hypr.read(cx).value;
+            let was_covered = strip.covered;
+            strip.covered = state.fullscreen.contains(&strip.output);
+            if strip.covered {
+                return;
+            }
+            if was_covered {
+                strip.readings = Self::visible_readings(&strip.feeds, cx);
+            }
+            let entries = &strip.feeds.settings.read(cx).value.layout.entries;
+            if strip.indicators.update(state) || was_covered || entries.iter().any(|entry| entry == "activeWindow") {
+                cx.notify();
+            }
         })
         .detach();
         cx.observe(&feeds.system, |strip: &mut Strip, _, cx| {
-            if !strip.covered && strip.readings != strip.visible_readings(cx) {
+            if strip.covered {
+                return;
+            }
+            let next = Self::visible_readings(&strip.feeds, cx);
+            if strip.readings != next {
+                strip.readings = next;
                 cx.notify();
             }
         })
         .detach();
         cx.observe(&feeds.services, |strip: &mut Strip, _, cx| strip.changed(cx)).detach();
         cx.observe(&feeds.tray, |strip: &mut Strip, _, cx| strip.tray_changed(cx)).detach();
-        cx.observe(&feeds.media, |strip: &mut Strip, _, cx| strip.changed(cx)).detach();
-        cx.observe(&feeds.settings, |strip: &mut Strip, _, cx| strip.tray_changed(cx)).detach();
-        // The text and progress of an individual toast never reach the bell.
-        let name = output.clone();
-        let badge = move |feed: &cae_core::notifs::Feed| {
-            (feed.centre == name, feed.dnd, feed.unseen.min(100))
-        };
-        let mut last = badge(&feeds.notifs.read(cx).value);
-        cx.observe(&feeds.notifs, move |strip: &mut Strip, feed, cx| {
-            let next = badge(&feed.read(cx).value);
-            if next != last {
-                last = next;
+        cx.observe(&feeds.media, |strip: &mut Strip, _, cx| {
+            if strip.feeds.settings.read(cx).value.layout.entries.iter().any(|entry| entry == "media") {
                 strip.changed(cx);
+            }
+        })
+        .detach();
+        cx.observe(&feeds.settings, |strip: &mut Strip, _, cx| {
+            strip.readings = Self::visible_readings(&strip.feeds, cx);
+            strip.tray_changed(cx);
+        })
+        .detach();
+        // The text and progress of an individual toast never reach the bell.
+        let bell = readouts::Bell::on(&feeds.notifs.read(cx).value, &output);
+        cx.observe(&feeds.notifs, |strip: &mut Strip, feed, cx| {
+            let next = readouts::Bell::on(&feed.read(cx).value, &strip.output);
+            if strip.bell != next {
+                strip.bell = next;
+                if strip.feeds.settings.read(cx).value.layout.entries.iter().any(|entry| entry == "statusIcons") {
+                    strip.changed(cx);
+                }
             }
         })
         .detach();
@@ -101,7 +154,9 @@ impl Strip {
             feeds: feeds.clone(),
             marker: Marker::default(),
             space: Default::default(),
-            readings: readouts::Readings::default(),
+            readings: Self::visible_readings(feeds, cx),
+            indicators,
+            bell,
             icons: tray::Icons::new(cx),
             hover,
             date,
@@ -117,8 +172,8 @@ impl Strip {
         }
     }
 
-    fn visible_readings(&self, cx: &App) -> readouts::Readings {
-        readouts::Readings::from_snapshot(&self.feeds.system.read(cx).value, &self.feeds.settings.read(cx).value.layout)
+    fn visible_readings(feeds: &Feeds, cx: &App) -> readouts::Readings {
+        readouts::Readings::from_snapshot(&feeds.system.read(cx).value, &feeds.settings.read(cx).value.layout)
     }
 
     fn tray_changed(&mut self, cx: &mut Context<Self>) {
@@ -127,9 +182,10 @@ impl Strip {
     }
 
     fn entry(&mut self, name: &str, window: &mut Window, cx: &App) -> Option<AnyElement> {
-        let hypr = &self.feeds.hypr.read(cx).value;
+        // GPUI tracks every entity read during render. Reading the full
+        // feed here would submit a frame even for a hidden window title.
+        let hypr = &self.indicators;
         let settings = &self.feeds.settings.read(cx).value;
-        let system = &self.feeds.system.read(cx).value;
         let services = &self.feeds.services.read(cx).value;
         let entries = &settings.layout.entries;
 
@@ -160,7 +216,7 @@ impl Strip {
                 workspaces::row(&shown, &settings.workspaces, &mut self.marker, window).into_any_element()
             }
             "specials" => specials(&hypr.specials)?,
-            "activeWindow" => active_window(&hypr.active, &self.hover),
+            "activeWindow" => active_window(&self.feeds.hypr.read(cx).value.active, &self.hover),
             "media" => now_playing(self.feeds.media.read(cx).value.as_ref(), &self.hover)?,
             "sysStats" => readouts::stats(&self.readings, &self.hover).into_any_element(),
             // The shield carries the wrench with it unless the config gives
@@ -183,9 +239,9 @@ impl Strip {
                     {...readouts::locks(&hypr.keyboard, &settings.layout.status)}
                     {...readouts::layout(&hypr.keyboard, &settings.layout.status)}
                     {readouts::status(
-                        system,
+                        &self.readings,
                         services,
-                        &self.feeds.notifs.read(cx).value,
+                        self.bell,
                         &settings.layout.status,
                         &self.output,
                         &self.hover,
@@ -203,7 +259,6 @@ impl Strip {
 impl Render for Strip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.space.reset();
-        self.readings = self.visible_readings(cx);
         self.icons.refresh(&self.feeds, window, cx);
         let entries = &self.feeds.settings.read(cx).value.layout.entries;
         let row: Vec<AnyElement> = entries.iter().filter_map(|name| self.entry(name, window, cx)).collect();
@@ -365,4 +420,30 @@ fn now_playing(playing: Option<&media::NowPlaying>, hover: &Hover) -> Option<Any
         </div>
     };
     Some(hover.opens(Kind::Media, pill).into_any_element())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_churn_leaves_workspace_and_keyboard_indicators_alone() {
+        let mut state = hypr::State::default();
+        let mut indicators = Indicators::default();
+        state.workspaces.push(hypr::Workspace { id: 1, focused: true, ..Default::default() });
+        assert!(indicators.update(&state));
+        for n in 0..100 {
+            state.active.title = format!("Building {n}%");
+            assert!(!indicators.update(&state));
+        }
+        state.keyboard.caps_lock = true;
+        state.specials.push(hypr::Special::default());
+        state.workspaces[0].windows = 2;
+        assert!(indicators.update(&state));
+        assert!(!indicators.update(&state));
+        state.keyboard.caps_lock = false;
+        assert!(indicators.update(&state));
+        state.specials.clear();
+        assert!(indicators.update(&state));
+    }
 }

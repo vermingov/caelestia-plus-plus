@@ -339,6 +339,11 @@ pub fn entries_with(bar_entries: Option<&serde_json::Value>, id: &str, enabled: 
 
 pub fn layout() -> Layout {
     let config = shell_file().map(json).unwrap_or(serde_json::Value::Null);
+    let prefs = prefs_file().map(json).unwrap_or(serde_json::Value::Null);
+    layout_from(&config, &prefs)
+}
+
+pub fn layout_from(config: &serde_json::Value, prefs: &serde_json::Value) -> Layout {
     let bar = config.get("bar");
 
     let mut entries: Vec<String> = entries_of(bar.and_then(|bar| bar.get("entries")))
@@ -346,7 +351,6 @@ pub fn layout() -> Layout {
         .filter_map(|(id, enabled)| enabled.then_some(id))
         .collect();
 
-    let prefs = prefs_file().map(json).unwrap_or(serde_json::Value::Null);
     let pref = |key: &str, default: bool| -> bool {
         prefs.get(key).and_then(serde_json::Value::as_bool).unwrap_or(default)
     };
@@ -378,7 +382,7 @@ pub fn layout() -> Layout {
 
     Layout {
         entries,
-        glass: glass(&config),
+        glass: glass(config),
         visualiser: Visualiser::read(bar, config.pointer("/services/visualiserBars")),
         reduce_motion: config.pointer("/appearance/reduceMotion").and_then(serde_json::Value::as_bool).unwrap_or(false),
         stats,
@@ -431,7 +435,11 @@ impl Default for BarConfig {
 }
 
 pub fn bar_config() -> BarConfig {
-    let config = config_dir().map(|dir| json(dir.join("shell.json"))).unwrap_or(serde_json::Value::Null);
+    let config = shell_file().map(json).unwrap_or(serde_json::Value::Null);
+    bar_config_from(&config)
+}
+
+pub fn bar_config_from(config: &serde_json::Value) -> BarConfig {
     let Some(workspaces) = config.get("bar").and_then(|bar| bar.get("workspaces")) else {
         return BarConfig::default();
     };
@@ -550,8 +558,11 @@ pub fn notifs_config() -> NotifsConfig {
 
 pub fn read() -> Logo {
     let prefs = prefs_file().map(json).unwrap_or(serde_json::Value::Null);
-    let config = config_dir().map(|dir| json(dir.join("shell.json"))).unwrap_or(serde_json::Value::Null);
+    let config = shell_file().map(json).unwrap_or(serde_json::Value::Null);
+    read_from(&config, &prefs)
+}
 
+pub fn read_from(config: &serde_json::Value, prefs: &serde_json::Value) -> Logo {
     let string = |value: &serde_json::Value, key: &str| -> String {
         value.get(key).and_then(serde_json::Value::as_str).unwrap_or_default().to_string()
     };

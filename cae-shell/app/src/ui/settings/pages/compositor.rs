@@ -78,7 +78,7 @@ impl CustomKeys {
             return;
         }
         let kind = KINDS[self.kind].0;
-        self.reach.store.update(cx, |store, _| store.run("bind added", move || hyprmod::add_bind(&keys, kind, &does)));
+        self.reach.store.update(cx, |store, _| store.action(move || hyprmod::add_bind(&keys, kind, &does)));
         self.keys.update(cx, |field, cx| field.set_text("", cx));
         self.does.update(cx, |field, cx| field.set_text("", cx));
         self.look(SETTLED, cx);
@@ -100,7 +100,7 @@ impl CustomKeys {
         }
         self.removing = None;
         self.binds.remove(index);
-        self.reach.store.update(cx, |store, _| store.run("bind removed", move || hyprmod::remove_bind(index)));
+        self.reach.store.update(cx, |store, _| store.action(move || hyprmod::remove_bind(index)));
         self.look(SETTLED, cx);
         cx.notify();
     }

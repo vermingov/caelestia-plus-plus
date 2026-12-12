@@ -27,11 +27,14 @@ pub struct Simple {
 
 impl Simple {
     pub fn new(says: Says, feeds: &Feeds, cx: &mut Context<Self>) -> Simple {
-        // Open for seconds, and saying what the bar is saying in more words,
-        // so it keeps up with the same feeds.
-        crate::ui::redraw_on(cx, &feeds.system);
-        crate::ui::redraw_on(cx, &feeds.services);
-        crate::ui::redraw_on(cx, &feeds.hypr);
+        // A terminal title or volume adjustment should leave unrelated
+        // panels alone. The calendar only changes at the next local date.
+        match says {
+            Says::Cpu | Says::Memory | Says::Gpu => crate::ui::redraw_on(cx, &feeds.system),
+            Says::Guards | Says::Features => crate::ui::redraw_on(cx, &feeds.services),
+            Says::Active => crate::ui::redraw_on(cx, &feeds.hypr),
+            Says::Clock => crate::ui::redraw_when(cx, &feeds.system, |_| clock::today()),
+        }
         Simple { says, feeds: feeds.clone() }
     }
 }
@@ -62,24 +65,26 @@ pub fn feature_name(id: &str) -> &str {
 
 impl Render for Simple {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let system = &self.feeds.system.read(cx).value;
-        let services = &self.feeds.services.read(cx).value;
-
         match self.says {
-            Says::Cpu => load("Processor", system.cpu, format!("{}% in use", system.cpu.round() as i64)),
-            Says::Gpu => rsx! {
-                <div base={column()}>
-                    {headline(gpu::monitored(system))}
-                    {...system.gpu.map(meter)}
-                    {detail(system.gpu.map_or_else(|| "Usage unavailable".to_string(), |busy| format!("{}% in use", busy.round() as i64)))}
-                    {...system.gpu_vram.map(|memory| detail(gpu::vram(memory)))}
-                </div>
-            },
-            Says::Memory => load(
-                "Memory",
-                system.memory,
-                format!("{:.1} of {:.1} GiB", system.memory_used_gb, system.memory_total_gb),
-            ),
+            Says::Cpu => {
+                let cpu = self.feeds.system.read(cx).value.cpu;
+                load("Processor", cpu, format!("{}% in use", cpu.round() as i64))
+            }
+            Says::Gpu => {
+                let system = &self.feeds.system.read(cx).value;
+                rsx! {
+                    <div base={column()}>
+                        {headline(gpu::monitored(system))}
+                        {...system.gpu.map(meter)}
+                        {detail(system.gpu.map_or_else(|| "Usage unavailable".to_string(), |busy| format!("{}% in use", busy.round() as i64)))}
+                        {...system.gpu_vram.map(|memory| detail(gpu::vram(memory)))}
+                    </div>
+                }
+            }
+            Says::Memory => {
+                let system = &self.feeds.system.read(cx).value;
+                load("Memory", system.memory, format!("{:.1} of {:.1} GiB", system.memory_used_gb, system.memory_total_gb))
+            }
             Says::Active => {
                 let active = &self.feeds.hypr.read(cx).value.active;
                 let name = if active.class.is_empty() { "Desktop" } else { active.class.as_str() };
@@ -92,7 +97,7 @@ impl Render for Simple {
                 }
             }
             Says::Guards => {
-                let guards = &services.guards;
+                let guards = &self.feeds.services.read(cx).value.guards;
                 let state = match (guards.connected, guards.pending) {
                     (false, _) => "Neither daemon is answering".to_string(),
                     (true, pending) if pending > 0 => format!("{pending} waiting on you"),
@@ -110,7 +115,7 @@ impl Render for Simple {
                 <div base={column()}>
                     {headline("Feature modes")}
                     <div base={list()} id="modes" class="overflow-y-scroll">
-                        {for feature in services.features.iter() {
+                        {for feature in self.feeds.services.read(cx).value.features.iter() {
                             <div base={entry("tune", feature_name(&feature.id).to_string(), feature.enabled)}>
                                 {trailing(if feature.enabled { "On" } else { "Off" })}
                             </div>

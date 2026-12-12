@@ -5,6 +5,7 @@
 //! names a `Source`, reads it here, and sets it here; this shows the new
 //! value at once and sees it written in the background, in order.
 
+use std::collections::HashSet;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -40,7 +41,8 @@ pub const fn knob(name: &'static str) -> Source {
 struct Job {
     /// Jobs with the same key replace one another while they wait. A stepper
     /// pressed six times is six jobs, and only where it ended up matters.
-    key: String,
+    /// An action such as adding a shortcut has no replacement key.
+    key: Option<String>,
     work: Box<dyn FnOnce() -> Result<(), String> + Send>,
     /// A file the bar reads was written, so the bar's settings are read again
     /// rather than left to notice a couple of seconds later.
@@ -48,8 +50,10 @@ struct Job {
 }
 
 struct Done {
+    count: usize,
     failure: Option<String>,
     bar: Option<feeds::Settings>,
+    saved: Option<config::Snapshot>,
 }
 
 /// How often the files are checked for somebody else's changes: the QML
@@ -78,19 +82,26 @@ impl Store {
 
         let feeds = feeds.clone();
         cx.spawn(async move |store, cx| {
+            let mut latest = None;
             while let Some(done) = done.next().await {
-                let landed = store.update(cx, |store: &mut Store, cx| {
-                    store.waiting = store.waiting.saturating_sub(1);
+                if done.saved.is_some() {
+                    latest = done.saved;
+                }
+                // Closing Settings releases the store. Still deliver the last
+                // saved layout to the bar and drain any remaining writes.
+                let _ = store.update(cx, |store: &mut Store, cx| {
+                    store.waiting -= done.count;
                     if let Some(failure) = done.failure {
                         store.failure = Some(failure.into());
-                        // What was shown was a hope. The file knows better.
-                        store.files = config::Snapshot::read();
+                        cx.notify();
                     }
-                    cx.notify();
+                    // Reconcile failed saves and external edits only after
+                    // the last pending job, even if it was a shortcut.
+                    if store.waiting == 0 && let Some(files) = latest.take() && files != store.files {
+                        store.files = files;
+                        cx.notify();
+                    }
                 });
-                if landed.is_err() {
-                    break;
-                }
                 if let Some(bar) = done.bar {
                     let _ = feeds.settings.update(cx, |feed, cx| {
                         if feed.value != bar {
@@ -120,12 +131,15 @@ impl Store {
                 if now == seen {
                     continue;
                 }
-                seen = now;
                 let files = cx.background_spawn(async { config::Snapshot::read() }).await;
                 let looked = store.update(cx, |store, cx| {
                     // Not while a change of our own is on its way to the
                     // file: what is on disk is older than what is shown.
-                    if store.waiting == 0 && store.files != files {
+                    if store.waiting != 0 {
+                        return;
+                    }
+                    seen = now;
+                    if store.files != files {
                         store.files = files;
                         cx.notify();
                     }
@@ -196,25 +210,28 @@ impl Store {
         match source {
             Source::File(key) => {
                 self.files.set(key, value.clone());
-                self.queue(format!("{:?} {}", key.file, key.path), true, move || config::write(key, value));
+                self.queue(Some(format!("{:?} {}", key.file, key.path)), true, move || config::write(key, value));
             }
             Source::Knob(name) => {
                 config::put(&mut self.knobs, name, value.clone());
                 // The helper takes a bare word, not JSON: `kitty`, not `"kitty"`.
                 let said = value.as_str().map_or_else(|| value.to_string(), str::to_string);
-                self.queue(format!("knob {name}"), false, move || hyprmod::set(name, &said));
+                self.queue(Some(format!("knob {name}")), false, move || hyprmod::set(name, &said));
             }
         }
         cx.notify();
     }
 
-    /// Something else to be done in its turn, after whatever is already
-    /// waiting: a keybind added, a monitor moved.
+    /// The latest value wins for a monitor, GPU preference or compositor option.
     pub fn run(&mut self, key: impl Into<String>, work: impl FnOnce() -> Result<(), String> + Send + 'static) {
-        self.queue(key.into(), false, work);
+        self.queue(Some(key.into()), false, work);
     }
 
-    fn queue(&mut self, key: String, rereads_bar: bool, work: impl FnOnce() -> Result<(), String> + Send + 'static) {
+    pub fn action(&mut self, work: impl FnOnce() -> Result<(), String> + Send + 'static) {
+        self.queue(None, false, work);
+    }
+
+    fn queue(&mut self, key: Option<String>, rereads_bar: bool, work: impl FnOnce() -> Result<(), String> + Send + 'static) {
         self.waiting += 1;
         if self.jobs.send(Job { key, work: Box::new(work), rereads_bar }).is_err() {
             self.waiting -= 1;
@@ -223,25 +240,107 @@ impl Store {
     }
 }
 
-/// Does the jobs one at a time, in the order they were asked for, until the
-/// window that asks for them has gone.
+/// The sender closes with the window. Keep processing everything it sent,
+/// even if the UI has already stopped listening for acknowledgements.
 fn work_through(queued: mpsc::Receiver<Job>, finished: UnboundedSender<Done>) {
     while let Ok(first) = queued.recv() {
         let mut batch = vec![first];
         batch.extend(queued.try_iter());
+        let count = batch.len();
+        if count > 1 {
+            // Walk backwards so each value is kept at its last position.
+            // An action can depend on all preceding values.
+            let mut seen = HashSet::new();
+            batch.reverse();
+            batch.retain_mut(|job| match job.key.take() {
+                Some(key) => seen.insert(key),
+                None => {
+                    seen.clear();
+                    true
+                }
+            });
+            batch.reverse();
+        }
 
-        // Whatever piled up behind the first is looked at together, so that
-        // a job another of the same key follows is skipped rather than done.
-        let superseded: Vec<bool> = (0..batch.len())
-            .map(|index| batch[index + 1..].iter().any(|later| later.key == batch[index].key))
-            .collect();
-
-        for (job, superseded) in batch.into_iter().zip(superseded) {
-            let failure = if superseded { None } else { (job.work)().err() };
-            let bar = job.rereads_bar.then(feeds::Settings::read);
-            if finished.unbounded_send(Done { failure, bar }).is_err() {
-                return;
+        let mut failure = None;
+        let mut changed = false;
+        for job in batch {
+            changed |= job.rereads_bar;
+            if let Err(message) = (job.work)() {
+                failure = Some(message);
             }
         }
+        let saved = (changed || failure.is_some()).then(config::Snapshot::read);
+        let bar = saved.as_ref().filter(|_| changed).map(feeds::Settings::from_files);
+        let _ = finished.unbounded_send(Done { count, failure, bar, saved });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn closing_settings_does_not_cancel_pending_batches() {
+        let (send, queued) = mpsc::channel::<Job>();
+        let (finished, done) = unbounded();
+        drop(done);
+        // Enqueue the next change during the first write. The worker must
+        // finish both even if nobody is waiting to redraw the window.
+        let (wrote, seen) = mpsc::channel();
+        let later = send.clone();
+        send.send(Job {
+            key: None,
+            rereads_bar: false,
+            work: Box::new(move || {
+                later.send(Job {
+                    key: None,
+                    rereads_bar: false,
+                    work: Box::new(move || { wrote.send(()).unwrap(); Ok(()) }),
+                }).unwrap();
+                Ok(())
+            }),
+        }).unwrap();
+        drop(send);
+        work_through(queued, finished);
+        assert!(seen.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_burst_keeps_the_final_values_and_every_shortcut_in_order() {
+        let (send, queued) = mpsc::channel();
+        let (finished, mut done) = unbounded();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut count = 0;
+        let mut add = |key: Option<&str>, n| {
+            let written = written.clone();
+            count += 1;
+            send.send(Job {
+                key: key.map(String::from),
+                rereads_bar: key.is_some(),
+                work: Box::new(move || {
+                    written.lock().unwrap().push(n);
+                    if n == 4 { Err("save failed".into()) } else { Ok(()) }
+                }),
+            }).unwrap();
+        };
+        add(Some("height"), 1);
+        add(Some("colour"), 2);
+        add(Some("height"), 3);
+        add(None, 4);
+        add(None, 5);
+        for n in 6..=1000 {
+            add(Some("height"), n);
+        }
+        drop(send);
+        work_through(queued, finished);
+        assert_eq!(*written.lock().unwrap(), [2, 3, 4, 5, 1000]);
+        let result = done.next().now_or_never().unwrap().unwrap();
+        assert_eq!(result.count, count);
+        assert_eq!(result.failure.as_deref(), Some("save failed"));
+        assert!(result.bar.is_some());
+        assert!(done.next().now_or_never().unwrap().is_none());
     }
 }

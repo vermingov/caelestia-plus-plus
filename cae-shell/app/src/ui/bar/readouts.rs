@@ -145,12 +145,24 @@ fn battery(battery: Option<&system::Battery>, profile: &str) -> (&'static str, T
     (glyph, tone)
 }
 
-/// The bell. It counts what has arrived since the notification centre was
-/// last open, not how long the history is.
-fn bell(feed: &notifs::Feed, output: &str) -> impl IntoElement {
-    let summary = notifs::Summary::of(feed);
-    let open = !summary.centre.is_empty() && summary.centre == output;
-    let tone = if open {
+/// Only the bell's visible state belongs to this bar. In particular,
+/// replacing a progress notification can leave every pixel unchanged.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct Bell {
+    open: bool,
+    dnd: bool,
+    unseen: usize,
+}
+
+impl Bell {
+    pub fn on(feed: &notifs::Feed, output: &str) -> Self {
+        let open = !feed.centre.is_empty() && feed.centre == output;
+        Bell { open, dnd: feed.dnd, unseen: if open { 0 } else { feed.unseen.min(100) } }
+    }
+}
+
+fn bell(summary: Bell, output: &str) -> impl IntoElement {
+    let tone = if summary.open {
         Tone::Lit
     } else if summary.dnd {
         Tone::Dim
@@ -161,21 +173,21 @@ fn bell(feed: &notifs::Feed, output: &str) -> impl IntoElement {
     rsx! {
         <div base={slot(tone)} id="bell" onClick={move |_, _, cx| actions::toggle_centre(cx, screen.clone())}>
             {glyph(if summary.dnd { "notifications_off" } else { "notifications" }, px(17.))}
-            {...(summary.unseen > 0 && !open).then(|| {
+            {...(summary.unseen > 0).then(|| {
                 badge(if summary.unseen > 99 { "99+".to_string() } else { summary.unseen.to_string() })
             })}
         </div>
     }
 }
 
-fn microphone(microphone: &Volume, hover: &Hover) -> impl IntoElement + use<> {
+fn microphone(muted: bool, hover: &Hover) -> impl IntoElement + use<> {
     let slot = rsx! {
         <div
-            base={slot(if microphone.muted { Tone::Lit } else { Tone::Plain })}
+            base={slot(if muted { Tone::Lit } else { Tone::Plain })}
             id="microphone"
             onClick={|_, _, cx| actions::mute_microphone(cx)}
         >
-            {glyph(if microphone.muted { "mic_off" } else { "mic" }, px(17.))}
+            {glyph(if muted { "mic_off" } else { "mic" }, px(17.))}
         </div>
     };
     hover.opens(Kind::Microphone, slot)
@@ -209,9 +221,9 @@ fn volume(volume: &Volume, hover: &Hover) -> impl IntoElement + use<> {
 
 /// The readouts, in the order the shell's own row has them.
 pub fn status(
-    snapshot: &system::Snapshot,
+    readings: &Readings,
     services: &services::Snapshot,
-    feed: &notifs::Feed,
+    summary: Bell,
     show: &logo::Status,
     output: &str,
     hover: &Hover,
@@ -221,15 +233,15 @@ pub fn status(
         (true, connected) if connected > 0 => ("bluetooth_connected", Tone::Lit),
         (true, _) => ("bluetooth", Tone::Plain),
     };
-    let (battery_glyph, battery_tone) = battery(snapshot.battery.as_ref(), &services.power.profile);
+    let (battery_glyph, battery_tone) = readings.battery.unwrap_or_else(|| battery(None, &services.power.profile));
 
     rsx! {
         <div base={section()}>
-            {bell(feed, output)}
-            {...snapshot.microphone.as_ref().filter(|_| show.show_microphone).map(|level| microphone(level, hover))}
-            {...snapshot.volume.as_ref().filter(|_| show.show_audio).map(|level| volume(level, hover))}
-            {...show.show_network.then(|| hover.opens(Kind::Network, rsx! {
-                <div base={slot(Tone::Plain)} id="network">{glyph(network_glyph(&snapshot.network), px(17.))}</div>
+            {bell(summary, output)}
+            {...readings.muted.map(|muted| microphone(muted, hover))}
+            {...readings.volume.as_ref().map(|level| volume(level, hover))}
+            {...readings.network.map(|name| hover.opens(Kind::Network, rsx! {
+                <div base={slot(Tone::Plain)} id="network">{glyph(name, px(17.))}</div>
             }))}
             {...show.show_bluetooth.then(|| hover.opens(Kind::Bluetooth, rsx! {
                 <div base={slot(bluetooth_tone)} id="bluetooth">{glyph(bluetooth_glyph, px(17.))}</div>
@@ -336,6 +348,24 @@ pub fn power() -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bell_tracks_the_visible_count_on_each_output() {
+        let mut feed = notifs::Feed { unseen: 99, ..Default::default() };
+        let exact = Bell::on(&feed, "left");
+        feed.unseen += 1;
+        let capped = Bell::on(&feed, "left");
+        assert_ne!(exact, capped);
+        feed.unseen += 1;
+        feed.centre = "right".into();
+        assert_eq!(capped, Bell::on(&feed, "left"));
+        let open = Bell::on(&feed, "right");
+        assert!(open.open);
+        feed.unseen = 0;
+        assert_eq!(open, Bell::on(&feed, "right"));
+        feed.dnd = true;
+        assert_ne!(open, Bell::on(&feed, "right"));
+    }
 
     #[test]
     fn only_a_visible_change_invalidates_the_bar() {

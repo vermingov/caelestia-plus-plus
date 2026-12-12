@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cae_core::{guards, hypr, logo, media, notifs, services, spectrum, system, tray, volume};
+use cae_core::{config, guards, hypr, logo, media, notifs, services, spectrum, system, tray, volume};
 use futures::{Stream, StreamExt};
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::{App, AppContext, Entity, Global};
@@ -19,7 +19,7 @@ pub struct Feed<T> {
     pub value: T,
 }
 
-/// The bar's own settings, which are three reads of the same two files.
+/// All three parts of the bar use the same snapshot of the two files.
 #[derive(Clone, PartialEq)]
 pub struct Settings {
     pub logo: logo::Logo,
@@ -29,7 +29,15 @@ pub struct Settings {
 
 impl Settings {
     pub fn read() -> Settings {
-        Settings { logo: logo::read(), workspaces: logo::bar_config(), layout: logo::layout() }
+        Self::from_files(&config::Snapshot::read())
+    }
+
+    pub fn from_files(files: &config::Snapshot) -> Settings {
+        Settings {
+            logo: logo::read_from(&files.shell, &files.prefs),
+            workspaces: logo::bar_config_from(&files.shell),
+            layout: logo::layout_from(&files.shell, &files.prefs),
+        }
     }
 }
 
@@ -372,6 +380,24 @@ fn watch_settings(tx: UnboundedSender<Settings>) {
 mod tests {
     use super::*;
     use futures::FutureExt;
+
+    #[test]
+    fn one_snapshot_sets_every_part_of_the_bar() {
+        let files = config::Snapshot {
+            shell: serde_json::json!({
+                "general": {"logo": "caelestia"},
+                "bar": {"workspaces": {"shown": 7}, "visualiser": {"mode": "ribbon"}},
+                "services": {"visualiserBars": 98}
+            }),
+            prefs: serde_json::json!({"barLogoShow": false, "barShowRam": false}),
+        };
+        let settings = Settings::from_files(&files);
+        assert!(!settings.logo.show);
+        assert_eq!(settings.workspaces.shown, 7);
+        assert!(!settings.layout.stats.ram);
+        assert_eq!(settings.layout.visualiser.mode, logo::VisualMode::Ribbon);
+        assert_eq!(settings.layout.visualiser.density, 98);
+    }
 
     #[test]
     fn an_unread_frame_is_replaced_without_queuing_another_wakeup() {
