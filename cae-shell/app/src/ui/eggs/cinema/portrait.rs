@@ -3,10 +3,8 @@
 //! It is `portrait.svg`, drawn over the proportions of the official portrait
 //! (Avi Ohayon, Israeli Government Press Office, CC BY-SA 3.0): gradients
 //! for the light across the face, soft shadows, eyes clipped to their lids.
-//! It does not move except as a whole, so it is rasterised here as the
-//! cinema starts, by the same resvg GPUI draws its own SVGs with, and the
-//! frames draw it as one picture, turned and scaled and rimmed with light by
-//! the shader.
+//! It is rasterised once when the cinema starts, using the same resvg
+//! GPUI draws its own SVGs with.
 
 use resvg::{tiny_skia, usvg};
 

@@ -1,18 +1,7 @@
-//! The other egg: five acts over a track, over the whole of one screen, and
-//! nobody asked for any of it.
-//!
-//! It began as two thousand lines of QML `Rectangle`s and came across into
-//! GPUI as the same flat shapes drawn with paths; it is drawn the way the
-//! background's helix is now, on the card directly from a thread of its own
-//! (`film`), as marks a shader works out a pixel at a time (`marks`,
-//! `film.wgsl`): strokes of light that glow, motes out of focus, a flag of
-//! real cloth, eyes with irises and lids, a night sky and fireworks. The
-//! picture over the desktop is seen through, and a press goes through it to
-//! whatever is underneath.
-//!
-//! Every act, every wobble and every shake is read off the time since the
-//! first frame went, which is also when the track starts: there is no state
-//! to get out of step with the music.
+//! Five acts timed from the first submitted frame, when the track starts.
+//! A click-through surface on the focused output is drawn directly on the
+//! card. The timeline, lights and particles are functions of elapsed time,
+//! so late frames never accumulate drift against the music.
 
 mod acts;
 mod film;
@@ -114,7 +103,7 @@ pub struct Stage {
     /// How many of those pixels one of the compositor's units is: sizes
     /// that are not a share of the screen are written in the latter.
     pub unit: f32,
-    /// The height everything in acts one, two and five is hung from.
+    /// The height of the opening star.
     pub middle_y: f32,
     /// Fades the picture in at the start and out at the end.
     pub reveal: f32,
@@ -157,8 +146,7 @@ fn shot(now: u128, width: f32, height: f32) -> (f32, (f32, f32)) {
         (FLAG, SKY - FLAG, 1.16, (-0.045, 0.01)),
         // The night: pulled back and lifted, to take in the sky.
         (SKY, FACE - SKY, 0.98, (0.02, 0.045)),
-        // The face: in, hard, and off the middle so it is not a portrait
-        // shot but a look at somebody.
+        // Move the falling eyes past the still portrait.
         (FACE, WAKE - FACE, 1.30, (-0.02, -0.02)),
         // The waking: the slowest of the five, still going at the end.
         (WAKE, TRACK - WAKE, 1.46, (0.015, 0.)),
@@ -209,7 +197,7 @@ impl Stage {
         (self.width, self.height)
     }
 
-    /// How bright the white between the acts is.
+    /// Intensity of the backlight at each cut.
     pub fn flash(&self) -> f32 {
         match last_cut(self.now) {
             Some(cut) if self.now < cut + 100 => 0.85 * out_quad(through(self.now, cut, 100)),
@@ -297,7 +285,7 @@ mod tests {
     #[test]
     fn a_jolt_dies_away_and_leaves_nothing_behind() {
         // The last, the clamps landing, with nothing after it to overlap.
-        let (at, _) = *acts::jolts().last().expect("jolts");
+        let (at, _) = acts::jolts().last().expect("jolts");
         assert_ne!(shake_at(at + 40), (0., 0.));
         assert_eq!(shake_at(at + 500), (0., 0.));
         assert_eq!(shake_at(0), (0., 0.));

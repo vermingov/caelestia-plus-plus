@@ -18,15 +18,12 @@ mod kind {
     pub const CLOTH: f32 = 4.;
     pub const SPRITE: f32 = 5.;
     pub const EYE: f32 = 6.;
-    pub const SKY: f32 = 7.;
-    pub const SKYLINE: f32 = 8.;
-    pub const RAYS: f32 = 9.;
-    pub const LENS: f32 = 10.;
+    pub const SCENE: f32 = 7.;
 }
 
 /// The most marks a frame holds. A burst of fireworks is the crowd; the
 /// busiest frame is well under this.
-pub const MOST: usize = 4096;
+pub const MOST: usize = 1024;
 
 /// One mark, as the shader reads it: six vectors of four.
 #[repr(C)]
@@ -219,29 +216,50 @@ impl Look {
 #[derive(Default)]
 pub struct Marks {
     pub list: Vec<Mark>,
+    screen: (f32, f32),
 }
 
 impl Marks {
     pub fn with_room() -> Marks {
-        Marks { list: Vec::with_capacity(MOST) }
+        Marks { list: Vec::with_capacity(MOST), ..Default::default() }
+    }
+
+    pub fn begin(&mut self, screen: (f32, f32)) {
+        self.list.clear();
+        self.screen = screen;
+    }
+
+    /// Reject rotated quads outside the viewport, including the two
+    /// antialiasing pixels added by the vertex shader on both axes.
+    fn push(&mut self, mark: Mark) {
+        let [x, y, ux, uy] = mark.at;
+        let [vx, vy, _, alpha] = mark.across;
+        let (w, h) = self.screen;
+        if alpha <= 0.001 || (mark.first[3] <= 0.001 && mark.second[3] <= 0.001 && mark.q[3] <= 0.001) {
+            return;
+        }
+        let dx = ux.abs() + vx.abs() + 3.;
+        let dy = uy.abs() + vy.abs() + 3.;
+        if x < -dx || x > w + dx || y < -dy || y > h + dy {
+            return;
+        }
+        debug_assert!(self.list.len() < MOST, "cinema instance buffer exhausted");
+        if self.list.len() < MOST {
+            self.list.push(mark);
+        }
     }
 
     /// A mark whose own square is `(x, y, w, h)` in the world, as `cam` sees
     /// it.
     fn placed(&mut self, cam: &Cam, (x, y, w, h): (f32, f32, f32, f32), kind: f32, alpha: f32, look: Look) {
-        if alpha <= 0.001 || self.list.len() >= MOST {
+        if alpha <= 0.001 || w <= 0. || h <= 0. {
             return;
         }
         let centre = cam.point((x + w / 2., y + h / 2.));
         let u = cam.vector((w / 2., 0.));
         let v = cam.vector((0., h / 2.));
         let Look { first, second, p, q } = look;
-        self.list.push(Mark { at: [centre.0, centre.1, u.0, u.1], across: [v.0, v.1, kind, alpha], first, second, p, q });
-    }
-
-    /// A mark over the whole screen, untouched by any camera.
-    fn cover(&mut self, (width, height): (f32, f32), kind: f32, alpha: f32, look: Look) {
-        self.placed(&Cam::STILL, (0., 0., width, height), kind, alpha, look);
+        self.push(Mark { at: [centre.0, centre.1, u.0, u.1], across: [v.0, v.1, kind, alpha], first, second, p, q });
     }
 
     pub fn rect(&mut self, cam: &Cam, rect: (f32, f32, f32, f32), fill: Fill, alpha: f32) {
@@ -273,15 +291,22 @@ impl Marks {
         }
         let reach = stroke.width + stroke.glow;
         let middle = ((from.0 + to.0) / 2., (from.1 + to.1) / 2.);
-        // The stroke's own square lies along it: turned to its direction
-        // about its middle.
-        let turn = dy.atan2(dx) / std::f32::consts::TAU;
-        let along = cam.turned(middle, turn);
+        // A unit tangent and its perpendicular give both axes directly.
+        // This is the hot path for hundreds of streaks per burst.
+        let (tx, ty) = (dx / length, dy / length);
+        let half = length * 0.5 + reach;
+        let (cx, cy) = cam.point(middle);
+        let u = cam.vector((tx * half, ty * half));
+        let v = cam.vector((-ty * reach, tx * reach));
         let scale = cam.scale();
-        let half = length / 2. + reach;
-        let p = [stroke.width * scale, stroke.glow * scale, stroke.drawn.0, stroke.drawn.1];
-        let q = [stroke.strength, stroke.solid, 0., 0.];
-        self.placed(&along, (middle.0 - half, middle.1 - reach, half * 2., reach * 2.), kind::STROKE, alpha, Look { first: stroke.tail, second: stroke.head, p, q });
+        self.push(Mark {
+            at: [cx, cy, u.0, u.1],
+            across: [v.0, v.1, kind::STROKE, alpha],
+            first: stroke.tail,
+            second: stroke.head,
+            p: [stroke.width * scale, stroke.glow * scale, stroke.drawn.0, stroke.drawn.1],
+            q: [stroke.strength, stroke.solid, 0., 0.],
+        });
     }
 
     /// A mote, `blur` out of focus from nought to one.
@@ -294,7 +319,7 @@ impl Marks {
     /// `height` of the flag's height, and the sheen `sheen` across it.
     pub fn cloth(&mut self, cam: &Cam, (x, y, w, h): (f32, f32, f32, f32), (cloth, blue): (Colour, Colour), (phase, height): (f32, f32), sheen: (f32, f32), alpha: f32) {
         // Room round the flag for the wave to carry it into.
-        let room = (0.02, height * 1.2);
+        let room = (0.06, 2. * (height + 0.05));
         let grown = (x - w * room.0 / 2., y - h * room.1 / 2., w * (1. + room.0), h * (1. + room.1));
         self.placed(cam, grown, kind::CLOTH, alpha, Look { first: cloth, second: blue, p: [phase, height, room.0, room.1], q: [sheen.0, sheen.1, 0., 0.] });
     }
@@ -309,30 +334,12 @@ impl Marks {
         self.placed(cam, (x, y, w, h), kind::EYE, alpha, Look { first: eye.iris, second: eye.skin, p, q: [eye.blink, eye.star, 0., 0.] });
     }
 
-    /// The night over the whole screen, deepest at the top, lit round
-    /// `light` = `(x, y, reach, strength)`.
-    pub fn sky(&mut self, screen: (f32, f32), (top, foot): (Colour, Colour), stars: f32, light: [f32; 4], alpha: f32) {
-        self.cover(screen, kind::SKY, alpha, Look { first: top, second: foot, p: [screen.1, stars, 0., 0.], q: light });
-    }
-
-    /// Towers along the foot of the screen, standing on `ground`, `tallest`
-    /// at the most, their roofs caught by `light` = `(x, strength)`.
-    pub fn skyline(&mut self, screen: (f32, f32), (towers, windows): (Colour, Colour), (ground, tallest): (f32, f32), light: (f32, f32), alpha: f32) {
-        let band = (0., ground - tallest - 8., screen.0, screen.1 - (ground - tallest - 8.));
-        self.placed(&Cam::STILL, band, kind::SKYLINE, alpha, Look { first: towers, second: windows, p: [ground, tallest, 0., 0.], q: [light.0, 0., 0., light.1] });
-    }
-
-    /// Beams about `centre`, `count` of them, turned `turn` full turns and
-    /// reaching `reach`.
-    pub fn rays(&mut self, screen: (f32, f32), centre: (f32, f32), (count, turn, reach): (f32, f32, f32), colour: Colour) {
-        let p = [centre.0, centre.1, turn * std::f32::consts::TAU, count];
-        self.cover(screen, kind::RAYS, 1., Look { q: [reach, 0., 0., 0.], ..Look::of(colour, p) });
-    }
-
-    /// The lens over everything: `darken` at the corners, `grain`, the bars
-    /// `bars` of the way in, a white `flash`; `roll` picks the grain.
-    pub fn lens(&mut self, screen: (f32, f32), (darken, grain, bars, flash): (f32, f32, f32, f32), roll: f32, alpha: f32) {
-        self.cover(screen, kind::LENS, alpha, Look { q: [roll, 0., 0., 0.], ..Look::of([0.; 4], [darken, grain, bars, flash]) });
+    /// One backdrop for all acts. Exposure, colour and water movement
+    /// change with the timeline. Only the visible area needs shading.
+    pub fn scene(&mut self, bars: f32, top: Colour, flash: Colour, light: [f32; 4], mood: [f32; 4], alpha: f32) {
+        let (width, height) = self.screen;
+        let look = Look { first: top, second: flash, p: mood, q: light };
+        self.placed(&Cam::STILL, (0., bars, width, height - 2. * bars), kind::SCENE, alpha, look);
     }
 }
 
@@ -362,6 +369,7 @@ mod tests {
     #[test]
     fn a_stroke_lies_along_itself() {
         let mut marks = Marks::default();
+        marks.begin((1920., 1080.));
         marks.stroke(&Cam::STILL, (0., 0.), (0., 100.), Stroke::light(hex(0xffffff, 1.), 2., 8., 1.), 1.);
         let mark = marks.list[0];
         assert!(close((mark.at[0], mark.at[1]), (0., 50.)), "centred on its middle");
@@ -371,8 +379,22 @@ mod tests {
     }
 
     #[test]
+    fn culling_counts_rotated_corners_and_soft_edges() {
+        let mut marks = Marks::with_room();
+        marks.begin((200., 100.));
+        let light = hex(0xffffff, 1.);
+        marks.glow(&Cam::STILL, (-20., 55.), 10., light, 1.);
+        marks.glow(&Cam::STILL, (100., 55.), 10., faded(light, 0.), 1.);
+        assert!(marks.list.is_empty());
+        marks.glow(&Cam::STILL, (-11., 55.), 10., light, 1.);
+        marks.stroke(&Cam::STILL, (-10., -10.), (20., 20.), Stroke::light(light, 1., 3., 1.), 1.);
+        assert_eq!(marks.list.len(), 2);
+    }
+
+    #[test]
     fn nothing_is_drawn_for_what_does_not_show() {
         let mut marks = Marks::default();
+        marks.begin((1920., 1080.));
         marks.rect(&Cam::STILL, (0., 0., 10., 10.), Fill::flat(hex(0xffffff, 1.)), 0.);
         assert!(marks.list.is_empty());
     }

@@ -21,10 +21,6 @@ use crate::desk::{self, Layer, Plan};
 /// like one.
 const NAMESPACE: &str = "caelestia-israelegg";
 
-/// How tall the portrait is painted, as a share of the screen: as tall as it
-/// is shown, and as much again as the camera pushes in on it.
-const PORTRAIT: f32 = 0.52 * 1.42;
-
 type Desk = desk::Desk<card::Canvas<()>>;
 
 /// Whether it is playing now: once at a time.
@@ -92,6 +88,7 @@ fn run(on: Option<String>) -> Result<(), String> {
     let vulkan = Vulkan::shared()?;
     let mut drawing: Option<(Rc<Card>, Kit)> = None;
     let mut marks = Marks::with_room();
+    let sparks = acts::Sparks::new();
     // When the first frame went: the picture, and the track, start with it.
     let mut started: Option<Instant> = None;
 
@@ -123,7 +120,8 @@ fn run(on: Option<String>) -> Result<(), String> {
             let canvas = sheet.canvas.as_mut().expect("just made");
             if drawing.is_none() {
                 let card = Card::for_surface(vulkan, canvas.surface, desk.gpu)?;
-                let picture = portrait::paint((pixels.1 as f32 * PORTRAIT) as u32).ok_or("the portrait could not be painted")?;
+                let height = acts::portrait_height(pixels.0 as f32, pixels.1 as f32);
+                let picture = portrait::paint((height as u32).clamp(1, 960)).ok_or("the portrait could not be painted")?;
                 drawing = Some((card.clone(), Kit::new(&card, &picture)?));
             }
             let (card, kit) = drawing.as_ref().expect("just made");
@@ -139,8 +137,7 @@ fn run(on: Option<String>) -> Result<(), String> {
             let (width, height) = canvas.size();
             let unit = width as f32 / sheet.size.0.max(1) as f32;
             let stage = Stage::at(now, (width as f32, height as f32), unit);
-            marks.list.clear();
-            acts::lay(&stage, &mut marks);
+            acts::lay(&stage, &mut marks, &sparks);
             let film = Film { size: [width as f32, height as f32], time: now as f32 / 1000., linearise: if card.encodes { 1. } else { 0. } };
             let count = marks.list.len() as u32;
             let surface = &sheet.surface;

@@ -1,5 +1,5 @@
 //! What the cinema draws with, made on the card as it starts: one pipeline
-//! for every kind of mark, and the portrait bound for it to sample.
+//! for every kind of mark, sampling the portrait and waterfront.
 
 use std::rc::Rc;
 
@@ -33,6 +33,7 @@ pub struct Kit {
     set: vk::DescriptorSet,
     /// Last, so that it goes after the set that reads it.
     portrait: Picture,
+    coast: Picture,
 }
 
 impl Kit {
@@ -48,6 +49,8 @@ impl Kit {
             sampler: vk::Sampler::null(),
             set: vk::DescriptorSet::null(),
             portrait: card.picture(portrait)?,
+            coast: card.picture(&image::load_from_memory(include_bytes!("coast.jpg"))
+                .map_err(|error| error.to_string())?.into_rgba8())?,
         };
         // Whatever is made before something fails is destroyed by the kit's
         // `Drop`: destroying a null handle is allowed and does nothing.
@@ -63,7 +66,7 @@ impl Kit {
         // each call.
         unsafe {
             let sizes = [
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 1 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 2 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 1 },
             ];
             self.pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(failed)?;
@@ -73,7 +76,7 @@ impl Kit {
                 .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                 .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE);
             self.sampler = device.create_sampler(&smooth, None).map_err(failed)?;
-            let bindings = [(0, vk::DescriptorType::SAMPLED_IMAGE), (1, vk::DescriptorType::SAMPLER)].map(|(binding, kind)| {
+            let bindings = [(0, vk::DescriptorType::SAMPLED_IMAGE), (1, vk::DescriptorType::SAMPLER), (2, vk::DescriptorType::SAMPLED_IMAGE)].map(|(binding, kind)| {
                 vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(kind).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT)
             });
             self.set_layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).map_err(failed)?;
@@ -87,9 +90,11 @@ impl Kit {
             self.set = device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&set_layouts)).map_err(failed)?[0];
             let picture = [vk::DescriptorImageInfo::default().image_view(self.portrait.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let sampler = [vk::DescriptorImageInfo::default().sampler(self.sampler)];
+            let coast = [vk::DescriptorImageInfo::default().image_view(self.coast.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let writes = [
                 vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&picture),
                 vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(1).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&sampler),
+                vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&coast),
             ];
             device.update_descriptor_sets(&writes, &[]);
         }

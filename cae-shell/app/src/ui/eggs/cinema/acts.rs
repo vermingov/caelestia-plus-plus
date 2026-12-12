@@ -2,8 +2,8 @@
 //!
 //! One: a star drawn in light, a stroke at a time, that bursts and hangs
 //! there. Two: the flag on its pole, waving. Three: night over a city, and
-//! fireworks. Four: the portrait rising under a rain of eyes. Five: a face
-//! asleep, and what wakes it.
+//! fireworks. Four: the still portrait surrounded by watching eyes.
+//! Five: a sleeping eye opens in extreme close-up.
 //!
 //! Everything is a reading off the clock: where a thing is, how much of it
 //! shows, and how it is turned, are worked out afresh for every frame from
@@ -15,7 +15,7 @@ use super::marks::{Cam, Colour, Eye, Fill, Marks, Stroke, faded, hex};
 use super::{FACE, FLAG, SKY, Stage, WAKE, in_cubic, in_out_quad, in_out_sine, out_back, out_cubic, through};
 
 // The colours, once, by what they are rather than what they are made of.
-const NIGHT: Colour = hex(0x040a1f, 1.);
+const NIGHT: Colour = hex(0x020817, 1.);
 const INK: Colour = hex(0xf4f7ff, 1.);
 const BLUE: Colour = hex(0x3d6bff, 1.);
 const PALE_BLUE: Colour = hex(0x9db6ff, 1.);
@@ -23,24 +23,45 @@ const HAZE: Colour = hex(0x4d79ff, 1.);
 const FLAG_BLUE: Colour = hex(0x0038b8, 1.);
 const CLOTH: Colour = hex(0xf6f8fb, 1.);
 const GOLD: Colour = hex(0xf2c95c, 1.);
-const IRIS: Colour = hex(0x2e6bd6, 1.);
-const SKIN: Colour = hex(0xe6bf9b, 1.);
-const BRIGHT_STEEL: Colour = hex(0xf2f6ff, 1.);
-const DULL_STEEL: Colour = hex(0x6f7c93, 1.);
+const IRIS: Colour = hex(0x419dc8, 1.);
+const SKIN: Colour = hex(0xd19474, 1.);
 
 /// The fireworks: when each bursts after the night begins, where, as shares
 /// of the screen, in what, and how big. The last is the finale.
 const BURSTS: [(u128, (f32, f32), Colour, f32); 6] = [
     (560, (0.30, 0.30), BLUE, 1.0),
-    (900, (0.69, 0.24), INK, 1.1),
+    (900, (0.69, 0.31), INK, 1.1),
     (1260, (0.50, 0.38), GOLD, 0.9),
-    (1620, (0.21, 0.21), INK, 0.95),
+    (1620, (0.21, 0.30), INK, 0.95),
     (1960, (0.79, 0.33), BLUE, 1.0),
-    (2280, (0.52, 0.18), PALE_BLUE, 1.35),
+    (2280, (0.52, 0.30), PALE_BLUE, 1.35),
 ];
 
-/// When, after the waking begins, the pupils start to turn into stars:
-/// once the eyes have been open long enough to be looking about.
+/// Each shell has a fixed set of velocities. Project its sphere once
+/// per playback, then animate just the shared drag and fall each frame.
+pub struct Sparks {
+    paths: [Vec<(f32, f32)>; BURSTS.len()],
+}
+
+impl Sparks {
+    pub fn new() -> Self {
+        let paths = std::array::from_fn(|index| {
+            let count = if BURSTS[index].3 > 1.2 { 120 } else { 84 };
+            let salt = index as u32 * 13;
+            (0..count).map(|spark| {
+                let turn = spark as f32 / count as f32 + (wander(spark, salt + 7) - 0.5) * 0.02;
+                let (dy, dx) = (turn * TAU).sin_cos();
+                let z = 2. * wander(spark, salt + 8) - 1.;
+                let speed = (1. - z * z).sqrt() * (0.9 + 0.2 * wander(spark, salt + 10));
+                (dx * speed, dy * speed)
+            }).collect()
+        });
+        Self { paths }
+    }
+}
+
+/// When, after the waking begins, the pupil starts to turn into a star,
+/// once the eye has been open long enough to look around.
 const STARS: u128 = 2450;
 
 /// How long a rocket climbs before it bursts, and how long a burst lasts.
@@ -49,27 +70,38 @@ const BURNS: f32 = 1.8;
 
 /// Everything that shakes the picture, and how hard: each burst, by its
 /// size, and the clamps landing, which is the one that is meant to be felt.
-pub fn jolts() -> Vec<(u128, f32)> {
-    let mut all: Vec<(u128, f32)> = BURSTS.iter().map(|&(at, _, _, size)| (SKY + at, 1.5 + size * 1.5)).collect();
-    all.push((WAKE + 1480, 9.));
-    all
+pub fn jolts() -> impl Iterator<Item = (u128, f32)> {
+    BURSTS.iter().map(|&(at, _, _, size)| (SKY + at, 0.8 + size))
+        .chain(std::iter::once((WAKE + 1480, 4.5)))
 }
 
-pub fn lay(stage: &Stage, marks: &mut Marks) {
+pub fn lay(stage: &Stage, marks: &mut Marks, sparks: &Sparks) {
+    marks.begin(stage.screen());
     let dim = stage.reveal * stage.fading;
-    // The dark over the desktop, which the whole picture sits in. Still: a
-    // wash that moved with the camera would show its edges.
-    marks.rect(&Cam::STILL, (0., 0., stage.width, stage.height), Fill::flat(NIGHT), 0.66 * dim);
-    night(stage, marks);
-    rays(stage, marks);
+    if dim <= 0.001 {
+        return;
+    }
+    let bars = (stage.height * 0.064 * stage.reveal).round();
+    let now = stage.now;
+    let city = showing(now, (FLAG - 360, WAKE), 1400, 550);
+    let focus = showing(now, (SKY - 480, FACE), 780, 550);
+    let (colour, light) = if (SKY..FACE + 550).contains(&now) { burst_light(stage) } else { (INK, [0.; 4]) };
+    let mood = [city, focus, stage.flash(), stage.pulse];
+    marks.scene(bars, NIGHT, colour, light, mood, dim);
     motes(stage, marks);
     flag(stage, marks);
     star(stage, marks);
-    fireworks(stage, marks);
+    fireworks(stage, marks, sparks);
     eye_rain(stage, marks);
     portrait(stage, marks);
     awakening(stage, marks);
-    marks.lens(stage.screen(), (0.55 * dim, 0.085 * dim, stage.reveal, stage.flash()), (stage.now / 33) as f32, stage.fading);
+
+    // Keep the mattes in front of particles without shading the entire
+    // display again. Rounded to physical pixels to keep the horizon stable.
+    let black = Fill::flat(hex(0x000000, 1.));
+    for top in [0., stage.height - bars] {
+        marks.rect(&Cam::STILL, (0., top, stage.width, bars), black, dim);
+    }
 }
 
 /// How much of an act shows: up over `rise` from its start, down over `fall`
@@ -124,7 +156,7 @@ fn motes(stage: &Stage, marks: &mut Marks) {
     const PLANES: [(usize, u128, f32, f32, f32, f32); 3] =
         [(40, 12_000, 0.6, 0.32, 5., 0.3), (26, 7_600, 1.0, 0.58, 14., 0.05), (12, 4_800, 3.4, 0.32, 26., 0.9)];
     // The night has stars of its own.
-    let quiet = 1. - 0.65 * showing(stage.now, (SKY, FACE), 300, 150);
+    let quiet = 1. - 0.88 * showing(stage.now, (SKY, FACE), 300, 150);
     let dim = stage.reveal * stage.fading * quiet;
     for (plane, &(count, period, size, strength, wobble, blur)) in PLANES.iter().enumerate() {
         let clock = round(stage.now, period);
@@ -136,28 +168,11 @@ fn motes(stage: &Stage, marks: &mut Marks) {
             let x = lane * stage.width + (at * 12.6 + drift * 9.).sin() * wobble * stage.unit;
             let y = stage.height * (1.1 - at * 1.2);
             let radius = (1.4 + (index % 3) as f32 * 0.9) * size * stage.unit;
-            let colour = if index % 4 == 0 { hex(0x7d9bff, 1.) } else { INK };
+            let colour = if index % 4 == 0 { GOLD } else { PALE_BLUE };
             let alpha = (at * PI).sin() * 0.9 * strength * dim;
             marks.mote(&stage.cam, (x, y), radius, faded(colour, alpha), blur);
         }
     }
-}
-
-/// Two fans of light turning against each other behind the star, the flag,
-/// the face.
-fn rays(stage: &Stage, marks: &mut Marks) {
-    let now = stage.now;
-    let hidden = showing(now, (SKY, FACE), 150, 150);
-    let strength = stage.reveal * stage.fading * (1. - hidden) * if now >= FACE { 0.2 } else { 0.14 };
-    if strength <= 0.001 {
-        return;
-    }
-    let y = if now >= FACE { stage.middle_y + (stage.height * 0.42 - stage.middle_y) * in_out_quad(through(now, FACE, 800)) } else { stage.middle_y };
-    let centre = stage.cam.point((stage.width / 2., y));
-    let reach = stage.width.min(stage.height) * 0.8 * stage.cam.scale();
-    let light = hex(0xdce6ff, 1.);
-    marks.rays(stage.screen(), centre, (8., round(now, 40_000), reach), faded(light, strength));
-    marks.rays(stage.screen(), centre, (6., -round(now, 61_000), reach * 0.75), faded(light, strength * 0.6));
 }
 
 // -- Act one: the star -----------------------------------------------------
@@ -172,13 +187,12 @@ fn hexagram((cx, cy): (f32, f32), width: f32) -> [[(f32, f32); 3]; 2] {
 
 fn star(stage: &Stage, marks: &mut Marks) {
     let now = stage.now;
-    let alpha = stage.reveal * stage.fading * showing(now, (0, FLAG), 0, 120);
+    let alpha = stage.reveal * stage.fading * showing(now, (0, FLAG), 0, 320);
     if alpha <= 0.001 {
         return;
     }
-    let width = stage.width.min(stage.height) * 0.5;
+    let width = stage.width.min(stage.height) * 0.58;
     let centre = (stage.width / 2., stage.middle_y);
-    marks.glow(&stage.cam, centre, width * 1.15, faded(BLUE, 0.32 * alpha * (0.45 + stage.pulse * 0.35)), 2.2);
 
     let arrive = out_back(through(now, 0, 1500), 1.4);
     let scale = (0.62 + 0.38 * arrive) * (0.97 + stage.pulse * 0.04);
@@ -188,8 +202,8 @@ fn star(stage: &Stage, marks: &mut Marks) {
     // Drawn on, a side at a time, both triangles at once.
     let drawing = in_out_sine(through(now, 220, 1050));
     let hot = 0.5 + stage.pulse * 0.15;
-    let core = Stroke { width: width * 0.01, glow: width * 0.03, strength: hot, solid: 0.7, ..Stroke::light(INK, 0., 0., 0.) };
-    let haze = Stroke { width: width * 0.012, glow: width * 0.09, strength: 0.16 + stage.pulse * 0.08, ..Stroke::light(BLUE, 0., 0., 0.) };
+    let core = Stroke { width: width * 0.023, glow: width * 0.022, strength: hot, solid: 1., ..Stroke::light(INK, 0., 0., 0.) };
+    let haze = Stroke { width: width * 0.02, glow: width * 0.073, strength: 0.16 + stage.pulse * 0.08, ..Stroke::light(BLUE, 0., 0., 0.) };
     for corners in hexagram(centre, width) {
         for side in 0..3 {
             let share = (drawing * 3. - side as f32).clamp(0., 1.);
@@ -209,11 +223,11 @@ fn star(stage: &Stage, marks: &mut Marks) {
     // Whole: a burst of light, a ring thrown out, and a streak across the
     // lens, the way a bright light flares in an anamorphic one.
     const WHOLE: u128 = 1270;
-    if now >= WHOLE {
+    if (WHOLE..WHOLE + 1400).contains(&now) {
         let burst = out_cubic(through(now, WHOLE, 1500));
         let flare = 1. - through(now, WHOLE, 1400);
         marks.glow(&stage.cam, centre, width * (0.8 + burst * 0.6), faded(INK, flare * 0.45 * alpha), 3.);
-        let ring = width * (0.55 + burst * 1.6);
+        let ring = width * (0.4 + burst * 0.47);
         let edge = (4. - 3. * burst).max(1.2) * stage.unit;
         marks.oval(&stage.cam, centre, (ring, ring), Fill::flat(faded(INK, 0.)).edged(faded(INK, (1. - burst) * 0.7), edge), alpha);
         let across = stage.cam.point(centre).1;
@@ -232,70 +246,56 @@ fn flag(stage: &Stage, marks: &mut Marks) {
         return;
     }
     let unit = stage.unit;
-    let width = stage.width * 0.46;
+    let width = (stage.width * 0.65).min(stage.height * 0.72);
     let height = width * 8. / 11.;
     // Off the left edge until its act, then swept in past the mark and back.
-    let from = -width * 1.6 - width / 2.;
-    let to = stage.width / 2. - width / 2.;
-    let x = from + (to - from) * out_back(through(now, FLAG, 900), 1.1);
+    let from = -width * 1.2;
+    let to = stage.width * 0.53 - width / 2.;
+    let x = from + (to - from) * out_cubic(through(now, FLAG, 1050));
     let lifted = in_out_quad(through(now, FACE, 800));
-    let middle_y = stage.middle_y + (stage.height * 0.25 - stage.middle_y) * lifted;
-    let scale = 1. - 0.58 * lifted;
+    let middle_y = stage.height * (0.48 - 0.165 * lifted);
+    let scale = 1. - 0.695 * lifted;
     let y = middle_y - height / 2.;
-    let hoist = (x, y + height / 2.);
-    let cam = stage.cam.about((x + width / 2., middle_y), 0., scale, scale).turned(hoist, sway(now, 1400, 2.5) / 360.);
 
-    // Light behind it, and its shadow thrown down and away.
-    marks.glow(&cam, (x + width / 2., y + height / 2.), width * 0.8, faded(hex(0xbcd0ff, 1.), 0.25 * alpha), 2.);
-    marks.rect(&cam, (x + width * 0.03, y + height * 0.09, width, height), Fill::flat(hex(0x000000, 0.45)).rounded(8. * unit).blurred(24. * unit), alpha);
+    let cam = stage.cam.about((x + width / 2., middle_y), 0., scale, scale);
 
     // The pole, its shine, and the gilded knob on top.
     let pole_w = (width * 0.016).max(4. * unit);
     let pole_x = x - pole_w - width * 0.012;
-    let pole = (pole_x, y - height * 0.14, pole_w, height * 1.4);
+    let pole = (pole_x, y - height * 0.052, pole_w, stage.height * 1.5 / scale);
     marks.rect(&cam, pole, Fill::down(hex(0xf1f4f9, 1.), hex(0x8a93a3, 1.)).rounded(pole_w / 2.), alpha);
     marks.rect(&cam, (pole_x + pole_w * 0.2, pole.1 + pole_w, pole_w * 0.25, pole.3 - pole_w * 2.), Fill::flat(hex(0xffffff, 0.55)).rounded(pole_w * 0.12), alpha);
-    let knob = pole_w * 1.4;
+    let knob = pole_w * 1.12;
     let knob_at = (pole_x + pole_w / 2., pole.1 - knob * 0.5);
     marks.oval(&cam, knob_at, (knob, knob), Fill::down(hex(0xfbe9a6, 1.), hex(0xa8822a, 1.)), alpha);
     marks.glow(&cam, (knob_at.0 - knob * 0.3, knob_at.1 - knob * 0.35), knob * 0.7, faded(INK, 0.7 * alpha), 5.);
 
-    // The cloth, waving; and a band of light crossing it, over and over, in
-    // its own act only.
-    let phase = now as f32 / 1000. * 3.4;
-    let sheen = match now {
-        now if now < SKY && (now - FLAG) % 2800 < 1900 => (-0.4 + 1.9 * in_out_quad(((now - FLAG) % 2800) as f32 / 1900.), 0.3),
-        _ => (0., 0.),
-    };
-    marks.cloth(&cam, (x, y, width, height), (CLOTH, FLAG_BLUE), (phase, 0.055), sheen, alpha);
+    for offset in [0.027, 0.973] {
+        let cy = y + offset * height;
+        let ring = (pole_x - pole_w * 0.16, cy - pole_w * 0.35, x - pole_x + pole_w, pole_w * 0.7);
+        marks.rect(&cam, ring, Fill::down(hex(0xffdf98, 1.), hex(0x6b4828, 1.)).rounded(pole_w * 0.2), alpha);
+    }
+    let time = now as f32 * 0.001;
+    let phase = time * 3.65 + 0.36 * (time * 2.1).sin();
+    let gust = 0.064 + 0.014 * (time * 1.9).sin();
+    marks.cloth(&cam, (x, y, width, height), (CLOTH, FLAG_BLUE), (phase, gust), (time.sin(), 0.16), alpha);
 }
 
 // -- Act three: the night --------------------------------------------------
 
 /// Where the light of the latest burst is on the screen, how far it reaches
 /// and how bright it still is.
-fn burst_light(stage: &Stage) -> [f32; 4] {
+fn burst_light(stage: &Stage) -> (Colour, [f32; 4]) {
     let since_night = stage.now.saturating_sub(SKY);
     let latest = BURSTS.iter().rev().find(|(at, ..)| since_night >= *at);
-    let Some(&(at, (fx, fy), _, size)) = latest else { return [0.; 4] };
+    let Some(&(at, (fx, fy), colour, size)) = latest else { return (INK, [0.; 4]) };
     let since = (since_night - at) as f32 / 1000.;
     let at = stage.cam.point((stage.width * fx, stage.height * fy));
     let reach = stage.width.min(stage.height) * 0.7 * size * stage.cam.scale();
-    [at.0, at.1, reach, (-since * 2.2).exp() * size]
+    (colour, [at.0, at.1, reach, (-since * 2.2).exp() * size])
 }
 
-fn night(stage: &Stage, marks: &mut Marks) {
-    let presence = stage.fading * showing(stage.now, (SKY, FACE), 260, 120);
-    if presence <= 0.001 {
-        return;
-    }
-    let light = burst_light(stage);
-    marks.sky(stage.screen(), (hex(0x01030d, 1.), hex(0x0f1842, 1.)), 0.22, light, presence);
-    let (ground, tallest) = (stage.height, stage.height * 0.2);
-    marks.skyline(stage.screen(), (hex(0x03060f, 1.), hex(0xffc978, 1.)), (ground, tallest), (light[0], light[3]), presence);
-}
-
-fn fireworks(stage: &Stage, marks: &mut Marks) {
+fn fireworks(stage: &Stage, marks: &mut Marks, sparks: &Sparks) {
     if stage.now < SKY {
         return;
     }
@@ -313,7 +313,7 @@ fn fireworks(stage: &Stage, marks: &mut Marks) {
         if since_night < at {
             rocket(stage, marks, centre, through(since_night, launch, CLIMB), presence);
         } else {
-            burst(stage, marks, index, centre, (since_night - at) as f32 / 1000., (colour, size), presence);
+            burst(stage, marks, &sparks.paths[index], centre, (since_night - at) as f32 / 1000., (colour, size), presence);
         }
     }
 }
@@ -322,13 +322,14 @@ fn fireworks(stage: &Stage, marks: &mut Marks) {
 /// sparks.
 fn rocket(stage: &Stage, marks: &mut Marks, centre: (f32, f32), progress: f32, presence: f32) {
     let unit = stage.unit;
-    let from = (centre.0 - stage.width * 0.02, stage.height * 1.02);
+    let centre = stage.cam.point(centre);
+    let from = (centre.0 - stage.width * 0.02, stage.height * 0.739);
     let climb = out_cubic(progress);
     let head = between(from, centre, climb);
     let behind = between(from, centre, (climb - 0.09).max(0.));
     let trail = Stroke { tail: faded(GOLD, 0.), head: INK, ..Stroke::light(INK, 1.6 * unit, 6. * unit, 0.9) };
-    marks.stroke(&stage.cam, behind, head, trail, presence);
-    marks.glow(&stage.cam, head, 11. * unit, faded(INK, 0.8 * presence), 3.);
+    marks.stroke(&Cam::STILL, behind, head, trail, presence);
+    marks.glow(&Cam::STILL, head, 11. * unit, faded(INK, 0.8 * presence), 3.);
     for spark in 0..5 {
         let back = climb - 0.05 - spark as f32 * 0.045;
         if back <= 0. {
@@ -337,45 +338,54 @@ fn rocket(stage: &Stage, marks: &mut Marks, centre: (f32, f32), progress: f32, p
         let at = between(from, centre, back);
         let fallen = (spark as f32 + 1.) * 5. * unit * progress;
         let across = (wander(spark, 5) - 0.5) * 8. * unit;
-        marks.mote(&stage.cam, (at.0 + across, at.1 + fallen), 1.5 * unit, faded(GOLD, 0.7 * (1. - back / climb.max(0.01)) * presence), 0.15);
+        marks.mote(&Cam::STILL, (at.0 + across, at.1 + fallen), 1.5 * unit, faded(GOLD, 0.7 * (1. - back / climb.max(0.01)) * presence), 0.15);
     }
 }
 
 /// One burst, `since` seconds after it went: a flash, and sparks thrown out
 /// in every direction, dragged by the air, pulled down, fading — each drawn
 /// as the streak it makes in the time a frame is open.
-fn burst(stage: &Stage, marks: &mut Marks, index: usize, centre: (f32, f32), since: f32, (colour, size): (Colour, f32), presence: f32) {
+fn burst(stage: &Stage, marks: &mut Marks, paths: &[(f32, f32)], centre: (f32, f32), since: f32, (colour, size): (Colour, f32), presence: f32) {
     if since > BURNS {
         return;
     }
     let unit = stage.unit;
     let reach = stage.width.min(stage.height) * 0.24 * size;
     let finale = size > 1.2;
-    let sparks = if finale { 120 } else { 84 };
-    let fade = (1. - since / BURNS).powf(1.4);
+    let fade = (1. - since / BURNS).powf(1.12);
 
     let flash = (1. - since / 0.35).max(0.);
     marks.glow(&stage.cam, centre, reach * 0.75, faded(blend(colour, INK, 0.4), flash * 0.5 * presence), 2.2);
 
     const DRAG: f32 = 2.4;
     let gravity = stage.height * 0.16;
-    let spark_at = |direction: (f32, f32), speed: f32, t: f32| {
-        let out = reach * speed * (1. - (-DRAG * t).exp());
-        (centre.0 + direction.0 * out, centre.1 + direction.1 * out + 0.5 * gravity * t * t)
-    };
-    let salt = index as u32 * 13;
-    for spark in 0..sparks {
-        let angle = (spark as f32 / sparks as f32 + (wander(spark, salt + 7) - 0.5) * 0.02) * TAU;
-        let direction = (angle.cos(), angle.sin());
-        let speed = 0.78 + 0.35 * wander(spark, salt + 8);
-        let head = spark_at(direction, speed, since);
-        let tail = spark_at(direction, speed, (since - 0.08).max(0.));
-        let twinkle = if finale { 0.55 + 0.45 * (since * 38. + spark as f32 * 1.7).sin() } else { 1. };
-        let hot = blend(INK, colour, (since / 0.3).min(1.));
-        let streak = Stroke { tail: faded(colour, 0.15), head: hot, ..Stroke::light(hot, 1.3 * unit * (1. - since / BURNS * 0.4), 6. * unit, 0.9) };
+    // Three trail lengths share the same drag and gravity.
+    let travel = |t: f32| (reach * (1. - (-DRAG * t).exp()), 0.5 * gravity * t * t);
+    let tip = travel(since);
+    let tails = [0.092, 0.16, 0.22].map(|exposure| travel((since - exposure).max(0.)));
+    let hot = blend(INK, colour, (since / 0.3).min(1.));
+    let copper = blend(GOLD, hex(0xfb7931, 1.), (since / BURNS).min(1.));
+    let white = blend(hot, INK, 0.6);
+    let radius = unit * (1. - since / BURNS * 0.6);
+    for (spark, &(dx, dy)) in paths.iter().enumerate() {
+        let position = |(out, fall): (f32, f32)| (centre.0 + dx * out, centre.1 + dy * out + fall);
+        let head = position(tip);
+        let tail = position(tails[spark % tails.len()]);
+        let twinkle = if finale || spark % 3 == 0 { 0.78 + 0.22 * (since * 38. + spark as f32 * 1.7).sin() } else { 1. };
+        let ember = match spark % 7 {
+            0 | 1 => copper,
+            2 => white,
+            _ => hot,
+        };
+        let width = if spark % 3 == 0 { 1.9 } else { 1.3 };
+        let streak = Stroke {
+            tail: faded(ember, 0.025),
+            head: ember,
+            ..Stroke::light(ember, width * radius, 4.8 * unit, 0.95)
+        };
         marks.stroke(&stage.cam, tail, head, streak, fade * twinkle * presence);
         // Gold crackles as it dies.
-        if colour == GOLD && since > 1.0 && wander(spark, salt + 9 + (since * 20.) as u32) > 0.7 {
+        if colour == GOLD && since > 1.0 && wander(spark, 9 + (since * 20.) as u32) > 0.7 {
             marks.glow(&stage.cam, head, 5. * unit, faded(INK, 0.8 * fade * presence), 4.);
         }
     }
@@ -383,24 +393,23 @@ fn burst(stage: &Stage, marks: &mut Marks, index: usize, centre: (f32, f32), sin
 
 // -- Act four: the face ----------------------------------------------------
 
+pub fn portrait_height(width: f32, height: f32) -> f32 {
+    (height * 0.60).min(width)
+}
+
 fn portrait(stage: &Stage, marks: &mut Marks) {
     let now = stage.now;
     let alpha = stage.fading * showing(now, (FACE, WAKE), 600, 600);
     if alpha <= 0.001 {
         return;
     }
-    let height = stage.height * 0.52;
+    // A fixed still. The light, cloth and falling eyes carry the motion.
+    let height = portrait_height(stage.width, stage.height);
     let width = height * 0.8;
-    let rise = if now < WAKE { out_back(through(now, FACE, 900), 1.2) } else { 1. - out_back(through(now, WAKE, 900), 1.2) };
-    let x = stage.width / 2. - width / 2.;
-    let y = stage.height - height * rise;
-    let foot = (stage.width / 2., y + height);
-    let scale = 1. + stage.pulse * 0.03;
-    let cam = stage.cam.turned(foot, sway(now, 1100, 2.5) / 360.).about(foot, 0., scale, scale);
-
-    // A light behind, as a stage has, and the rim it catches.
-    marks.glow(&stage.cam, (stage.width / 2., y + height * 0.45), height * 0.9, faded(HAZE, 0.45 * alpha), 1.8);
-    marks.portrait(&cam, (x, y, width, height), faded(hex(0xa9c4ff, 1.), 0.45), (2., -2.), alpha);
+    let x = (stage.width - width) * 0.5;
+    let y = stage.height * 0.96 - height;
+    marks.glow(&Cam::STILL, (stage.width * 0.5, y + height * 0.38), height * 0.54, faded(HAZE, 0.26 * alpha), 2.);
+    marks.portrait(&Cam::STILL, (x, y, width, height), faded(hex(0xa9c4ff, 1.), 0.45), (2., -2.), alpha);
 }
 
 /// Eyes falling past, every one of them watching the middle of the screen.
@@ -440,95 +449,34 @@ fn eye_rain(stage: &Stage, marks: &mut Marks) {
 
 fn awakening(stage: &Stage, marks: &mut Marks) {
     let now = stage.now;
-    if now < WAKE {
-        return;
-    }
-    let alpha = stage.reveal * stage.fading * through(now, WAKE, 600);
+    let alpha = stage.fading * through(now, WAKE, 600);
     if alpha <= 0.001 {
         return;
     }
-    let unit = stage.unit;
     let since = now - WAKE;
-    let width = stage.width.min(stage.height) * 0.46;
-    let height = width * 1.18;
-    let (x, y) = (stage.width / 2. - width / 2., stage.middle_y - height / 2.);
-    let eye_w = width * 0.3;
-    let eye_h = width * 0.2;
-
-    // The clamps come down, the lids are forced, the head snaps.
+    let w = (stage.width * 0.56).min(stage.height * 0.98);
+    let h = w * 0.54;
+    let socket = ((stage.width - w) * 0.5, (stage.height - h) * 0.5, w, h);
     let grip = in_cubic(through(now, WAKE + 1100, 380));
-    let open = out_back(through(now, WAKE + 1620, 620), 1.8);
-    let awake = since >= 2240;
-    // The head snapping back as the lids give: a hard jerk and three
-    // smaller ones. Nought until the moment it starts.
-    let tremble = match since.saturating_sub(1620) {
-        at if since < 1620 || at == 0 => 0.,
-        at if at < 90 => 1.6 * (at as f32 / 90.),
-        at if at < 210 => 1.6 - 3.2 * ((at - 90) as f32 / 120.),
-        at if at < 320 => -1.6 + 2.3 * ((at - 210) as f32 / 110.),
-        at if at < 480 => 0.7 - 0.7 * ((at - 320) as f32 / 160.),
-        _ => 0.,
-    };
-    let quiver = if awake { sway(now, 120, 0.5) } else { 0. };
-    let scale = 1.1 - 0.1 * out_cubic(through(now, WAKE, 900));
-    let foot = (stage.width / 2., y + height);
-    let cam = stage.cam.turned(foot, (tremble + quiver) / 360.).about(foot, 0., scale, scale);
-
-    marks.glow(&stage.cam, (stage.width / 2., stage.middle_y), width * 1.1, faded(HAZE, 0.35 * alpha), 2.);
-    marks.oval(&cam, (stage.width / 2., y + height * 1.02), (width * 0.42, height * 0.07), Fill::flat(hex(0x000000, 0.45)).blurred(18. * unit), alpha);
-    for (side, lit) in [(-1., 0xf0cba6), (1., 0xd9a67c)] {
-        let ear = (stage.width / 2. + side * width * 0.49, y + height * 0.46);
-        marks.oval(&cam, ear, (width * 0.075, height * 0.085), Fill::down(hex(lit, 1.), hex(0xc99268, 1.)).edged(hex(0xa9805a, 1.), 2. * unit), alpha);
-    }
-    // The head, lit from above, a shine on the brow and colour in the cheeks.
-    let head = Fill::down(hex(0xf2d2b0, 1.), hex(0xd2a07a, 1.)).rounded(width * 0.45).edged(hex(0xa9805a, 1.), 2. * unit);
-    marks.rect(&cam, (x, y, width, height), head, alpha);
-    // Its form: turned away from the light down one side.
-    marks.oval(&cam, (x + width * 0.3, y + height * 0.62), (width * 0.34, height * 0.42), Fill::flat(hex(0x6b3d24, 0.2)).blurred(width * 0.12), alpha);
-    marks.glow(&cam, (x + width * 0.4, y + height * 0.2), width * 0.32, faded(INK, 0.14 * alpha), 2.5);
-    for cheek in [0.22, 0.78] {
-        marks.glow(&cam, (x + width * cheek, y + height * 0.63), width * 0.15, faded(hex(0xff6b6b, 1.), 0.16 * alpha), 2.);
-    }
-
-    let brow_y = y + height * 0.33 - height * 0.045 * open;
-    for brow in [0.19, 0.53] {
-        let thick = (eye_h * 0.17).max(3. * unit);
-        marks.rect(&cam, (x + width * brow, brow_y, eye_w * 0.9, thick), Fill::down(hex(0x5a4632, 1.), hex(0x3d2f22, 1.)).rounded(thick / 2.), alpha);
-    }
-
-    let look = if awake { looking(since - 2240) } else { 0. };
-    // Awake, and then something else: the pupils turn into stars, and catch
-    // the light as they finish.
+    let open = out_back(through(now, WAKE + 1620, 620), 1.15);
     let star = in_out_sine(through(now, WAKE + STARS, 750));
-    let gleam = if since >= STARS + 750 { 1. - through(now, WAKE + STARS + 750, 700) } else { 0. };
-    for eye in [0.18, 0.52] {
-        let socket = (x + width * eye, y + height * 0.42 - eye_h / 2., eye_w, eye_h);
-        let seen = Eye { iris: IRIS, skin: SKIN, open: open.max(0.04), look: (look, 0.), blink: 0., star, in_face: true };
-        marks.eye(&cam, socket, seen, alpha);
-        if gleam > 0. {
-            let centre = (socket.0 + eye_w / 2. + look * eye_w * 0.19, socket.1 + eye_h / 2.);
-            marks.glow(&cam, centre, eye_w * 0.7, faded(PALE_BLUE, 0.55 * gleam * alpha), 3.);
-        }
-        clamps(marks, &cam, socket, (grip, open), stage.height, unit, alpha);
+    let gaze = looking(since.saturating_sub(2240));
+    let eye = Eye {
+        iris: IRIS, skin: SKIN, open, look: (gaze * 0.65, gaze.abs() * -0.15), blink: 0., star, in_face: true,
+    };
+    let cam = &stage.cam;
+    marks.eye(cam, socket, eye, alpha);
+    if grip > 0. {
+        clamps(marks, cam, socket, grip, open, stage.height, alpha);
     }
-
-    let nose_w = (width * 0.05).max(3. * unit);
-    marks.oval(&cam, (x + width / 2., y + height * 0.66), (nose_w * 1.4, nose_w * 0.5), Fill::flat(hex(0x7a4a2b, 0.35)).blurred(3. * unit), alpha);
-    marks.rect(&cam, (x + width / 2. - nose_w / 2., y + height * 0.5, nose_w, height * 0.16), Fill::down(hex(0xecc39e, 1.), hex(0xc7976d, 1.)).rounded(nose_w / 2.), alpha);
-    let mouth_w = width * (0.2 + open.min(1.) * 0.12);
-    let mouth_h = (height * 0.06 * open.min(1.)).max(4. * unit);
-    let mouth = Fill::down(hex(0x5a1e22, 1.), hex(0x2e0c0f, 1.)).rounded(mouth_w.min(mouth_h) / 2.).edged(hex(0x9a5048, 1.), 1.5 * unit);
-    marks.rect(&cam, (x + width / 2. - mouth_w / 2., y + height * 0.72, mouth_w, mouth_h), mouth, alpha);
-
-    // Still asleep, until the lids come up.
-    let asleep = (1. - open * 3.).max(0.) * alpha;
-    if asleep > 0. {
-        let clock = round(since, 2400);
-        for snore in 0..3usize {
-            let at = (clock + snore as f32 / 3.) % 1.;
-            let size = width * (0.08 + snore as f32 * 0.03);
-            let place = (x + width * 0.7 + at * width * 0.14, y + height * 0.14 - at * height * 0.24);
-            letter_z(marks, &cam, place, size, (at * PI).sin() * asleep);
+    if since < 1620 {
+        for offset in [0, 360, 720] {
+            let at = through(since, offset, 900);
+            if at > 0. && at < 1. {
+                let x = socket.0 + w * (0.77 + 0.06 * at + 0.02 * (at * TAU).sin());
+                let y = socket.1 + h * (0.38 - 0.32 * at);
+                letter_z(marks, cam, (x, y), h * (0.048 + 0.055 * at), (at * PI).sin() * alpha);
+            }
         }
     }
 }
@@ -557,22 +505,37 @@ fn looking(since: u128) -> f32 {
     }
 }
 
-/// The rod holding one eye open, and its two jaws, down from somewhere above
-/// the screen: `grip` of the way down, the lids `open` between them.
-fn clamps(marks: &mut Marks, cam: &Cam, (x, y, w, h): (f32, f32, f32, f32), (grip, open): (f32, f32), screen: f32, unit: f32, alpha: f32) {
-    let slit = (h * open.min(1.)).max(h * 0.05);
-    let mid = (x + w / 2., y + h / 2.);
-    let claw_h = (h * 0.16).max(4. * unit);
-    let down = (1. - grip) * screen;
-    let shaft_w = (h * 0.11).max(3. * unit);
-    let claw_w = w * 0.95;
-    let top = mid.1 - slit / 2. - claw_h - down;
-    let shaft = (mid.0 - shaft_w / 2., top - screen, shaft_w, screen + claw_h * 0.5);
-    marks.rect(cam, shaft, Fill::flat(DULL_STEEL).rounded(shaft_w * 0.3), alpha);
-    marks.rect(cam, (shaft.0 + shaft_w * 0.18, shaft.1, shaft_w * 0.22, shaft.3), Fill::flat(faded(BRIGHT_STEEL, 0.7)), alpha);
-    for at in [top, mid.1 + slit / 2. - down] {
-        let jaw = Fill::down(BRIGHT_STEEL, DULL_STEEL).rounded(claw_h / 2.).edged(hex(0x2f3644, 0.6), 1. * unit);
-        marks.rect(cam, (mid.0 - claw_w / 2., at, claw_w, claw_h), jaw, alpha);
+/// The two jaws approach from opposite sides, meeting at the seam in
+/// film.wgsl. All dimensions follow the eye even on a portrait output.
+fn clamps(marks: &mut Marks, cam: &Cam, (x, y, w, h): (f32, f32, f32, f32), grip: f32, open: f32, screen: f32, alpha: f32) {
+    let cx = x + w * 0.5;
+    let seam = y + h * 0.54;
+    let width = w * 0.265;
+    let height = h * 0.052;
+    let shaft = height * 0.57;
+    let dark = hex(0x101924, 1.);
+    let steel = Fill::down(hex(0xdce9f8, 1.), hex(0x394756, 1.)).rounded(height * 0.45).edged(dark, height * 0.07);
+    let brass = Fill::down(hex(0xffe6a3, 1.), hex(0x82421a, 1.)).edged(dark, height * 0.04);
+    for (side, travel) in [(-1., 0.36), (1., 0.275)] {
+        let cy = seam + side * (h * travel * open + height * 0.6 + (1. - grip) * screen * 0.65);
+        let end = if side < 0. { cy - screen } else { cy };
+        for sign in [-1., 1.] {
+            let pin = cx + sign * width * 0.39;
+            marks.rect(cam, (pin - shaft * 0.5, end, shaft, screen), Fill::flat(dark), alpha);
+            marks.rect(cam, (pin - shaft * 0.31, end, shaft * 0.55, screen), Fill::flat(hex(0x526576, 1.)), alpha);
+            marks.rect(cam, (pin - shaft * 0.3, end, shaft * 0.12, screen), Fill::flat(hex(0xe4f0ff, 1.)), alpha);
+        }
+        let left = cx - width * 0.5;
+        let shadow = Fill::flat(hex(0x060b16, 0.55)).rounded(height * 0.5).blurred(height * 0.46);
+        marks.rect(cam, (left, cy - height * 0.31, width, height), shadow, alpha);
+        marks.rect(cam, (left, cy - height * 0.5, width, height), steel, alpha);
+        marks.rect(cam, (left + 0.03 * width, cy - height * 0.26, width * 0.94, height * 0.08), Fill::flat(INK), alpha);
+        marks.rect(cam, (cx - 0.32 * width, cy + height * 0.04, width * 0.64, height * 0.21), Fill::flat(dark).rounded(height * 0.1), alpha);
+        for sign in [-1., 1.] {
+            let pin = (cx + sign * width * 0.39, cy);
+            marks.oval(cam, pin, (height * 0.28, height * 0.28), brass, alpha);
+            marks.oval(cam, pin, (height * 0.1, height * 0.1), Fill::flat(dark), alpha);
+        }
     }
 }
 
@@ -583,16 +546,25 @@ mod tests {
     fn frame(now: u128) -> Vec<super::super::marks::Mark> {
         let stage = Stage::at(now, (1920., 1080.), 1.);
         let mut marks = Marks::with_room();
-        lay(&stage, &mut marks);
+        lay(&stage, &mut marks, &Sparks::new());
         marks.list
     }
 
     #[test]
     fn every_act_has_something_in_it_and_no_frame_overflows() {
-        for now in (0..super::super::OVER).step_by(97) {
-            let marks = frame(now);
-            assert!(marks.len() < super::super::marks::MOST, "{} marks at {now} ms", marks.len());
+        let mut marks = Marks::with_room();
+        let sparks = Sparks::new();
+        for screen in [(1920., 1080.), (1080., 1920.), (3440., 1440.)] {
+            for now in (0..super::super::OVER).step_by(17) {
+                lay(&Stage::at(now, screen, 1.5), &mut marks, &sparks);
+                assert!(marks.list.len() < super::super::marks::MOST, "{} marks at {now} ms", marks.list.len());
+                for m in &marks.list {
+                    assert!([m.at, m.across, m.first, m.second, m.p, m.q].into_iter().flatten().all(f32::is_finite), "at {now} ms on {screen:?}");
+                }
+            }
         }
+        assert!(frame(0).is_empty());
+        assert!(frame(super::super::OVER - 1).is_empty());
         // The busiest moment: the finale bursting over the city.
         let busiest = frame(SKY + 2400).len();
         assert!(busiest > 300, "the finale has its sparks: {busiest}");
@@ -605,8 +577,7 @@ mod tests {
     fn every_burst_has_climbed_before_it_goes_and_is_seen_before_the_cut() {
         for (at, ..) in BURSTS {
             assert!(at >= CLIMB, "a rocket would have to leave before the night began");
-            // The last is still burning at the cut, which the flash covers;
-            // each has had a good look before it.
+            // The last is still burning when we cut away.
             assert!(SKY + at + 300 < FACE, "a burst that goes at {at} is cut before it is seen");
         }
     }
