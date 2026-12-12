@@ -149,6 +149,7 @@ pub fn sections(page: &Page) -> Option<&'static [Section]> {
         Page::Dashboard => DASHBOARD,
         Page::BarWorkspaces => BAR_WORKSPACES,
         Page::BarStatus => BAR_STATUS,
+        Page::Visualiser => VISUALISER,
         Page::Launcher => LAUNCHER,
         Page::Sidebar => SIDEBAR,
         Page::Services => SERVICES,
@@ -374,6 +375,25 @@ const SIDEBAR: &[Section] = &[Section {
     ],
 }];
 
+pub const VISUALISER: &[Section] = &[Section {
+    title: "",
+    items: &[
+        choice("Placement", shell("bar.visualiser.placement"), 0, &[
+            ("Free space", Pick::Word("free")), ("Full bar", Pick::Word("full")),
+        ]),
+        choice("Colour", shell("bar.visualiser.colour"), 0, &[
+            ("Accent", Pick::Word("accent")), ("Blend", Pick::Word("blend")), ("White", Pick::Word("white")),
+        ]),
+        stepper("Visualiser bars", shell("services.visualiserBars"), 60., (10., 120., 2.), "")
+            .noted("Detail on each side of the centre"),
+        stepper("Height", shell("bar.visualiser.height"), 65., (20., 90., 5.), "%"),
+        stepper("Opacity", shell("bar.visualiser.opacity"), 60., (10., 100., 5.), "%"),
+        choice("Refresh rate", shell("bar.visualiser.refresh"), 1, &[
+            ("Eco", Pick::Word("eco")), ("Balanced", Pick::Word("balanced")), ("Smooth", Pick::Word("smooth")),
+        ]).noted("8, 15 or 30 frames per second during playback"),
+    ],
+}];
+
 const SERVICES: &[Section] = &[
     Section {
         title: "",
@@ -411,7 +431,7 @@ const SERVICES: &[Section] = &[
     Section {
         title: "Tuning",
         items: &[
-            stepper("Visualiser bars", shell("services.visualiserBars"), 60., (10., 120., 2.), ""),
+            Item::Leads { glyph: "graphic_eq", to: || Page::Visualiser, says: |_| "Style, colour and refresh rate".to_string() },
             switch("Scheme from the wallpaper", shell("services.smartScheme"), true)
                 .noted("Match light or dark mode and palette style to the wallpaper"),
             GPU_MONITOR,
@@ -711,6 +731,7 @@ const LISTED: &[Page] = &[
     Page::Dashboard,
     Page::BarWorkspaces,
     Page::BarStatus,
+    Page::Visualiser,
     Page::Launcher,
     Page::Sidebar,
     Page::Services,
@@ -766,6 +787,15 @@ mod tests {
         assert_eq!(switch_default("bar.status.showMicrophone"), status.show_microphone);
         assert_eq!(switch_default("bar.status.showKbLayout"), status.show_kb_layout);
         assert_eq!(switch_default("bar.status.showLockStatus"), status.show_lock_status);
+    }
+
+    #[test]
+    fn spectrum_defaults_match_the_bar() {
+        let options = cae_core::logo::Visualiser::read(None, None);
+        assert_eq!(stepper_default("services.visualiserBars"), options.density as f64);
+        assert_eq!(stepper_default("bar.visualiser.height"), f64::from(options.height));
+        assert_eq!(stepper_default("bar.visualiser.opacity"), f64::from(options.opacity));
+        assert_eq!(options.fps, 15);
     }
 
     #[test]

@@ -59,6 +59,7 @@ pub enum Page {
     Bar,
     BarWorkspaces,
     BarStatus,
+    Visualiser,
     Launcher,
     Dashboard,
     Sidebar,
@@ -104,6 +105,7 @@ impl Page {
             Page::Bar => "Bar",
             Page::BarWorkspaces => "Workspaces",
             Page::BarStatus => "Status icons",
+            Page::Visualiser => "Sound visualiser",
             Page::Launcher => "Launcher",
             Page::Dashboard => "Dashboard",
             Page::Sidebar => "Sidebar",
@@ -136,7 +138,7 @@ impl Page {
             Page::OpensWith(_) | Page::AllApps | Page::AppGpus => Page::Apps,
             Page::App { .. } => Page::AllApps,
             Page::Bar | Page::Launcher | Page::Dashboard | Page::Sidebar => Page::Panels,
-            Page::BarWorkspaces | Page::BarStatus => Page::Bar,
+            Page::BarWorkspaces | Page::BarStatus | Page::Visualiser => Page::Bar,
             Page::Notifications => Page::Services,
             Page::WindowLooks | Page::Gaps | Page::Input | Page::LaunchedApps | Page::Keys => Page::Compositor,
             Page::CustomKeys | Page::Monitors | Page::AllOptions => Page::Compositor,
@@ -155,6 +157,9 @@ impl Page {
 
     /// The page a word on a command line means: `cae-shell settings audio`.
     fn named(word: &str) -> Option<Page> {
+        if matches!(word, "visualiser" | "visualizer") {
+            return Some(Page::Visualiser);
+        }
         let word = if word == "appearance" { "look" } else { word };
         frame::ROOTS.iter().flat_map(|group| group.iter()).find(|root| root.word == word).map(|root| root.page.clone())
     }

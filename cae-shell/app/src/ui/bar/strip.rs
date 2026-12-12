@@ -10,7 +10,7 @@ use std::time::Duration;
 use cae_core::media;
 use gpui::{
     AnyElement, App, Context, IntoElement, MouseButton, Render, ScrollWheelEvent, Styled, Window, div, prelude::*,
-    px, svg,
+    canvas, px, svg,
 };
 
 use super::pieces::{Tone, pill, section, slot};
@@ -28,6 +28,7 @@ pub struct Strip {
     output: String,
     feeds: Feeds,
     marker: Marker,
+    pub(super) space: super::visualiser::Space,
     readings: readouts::Readings,
     icons: tray::Icons,
     hover: Hover,
@@ -44,7 +45,7 @@ pub struct Strip {
 impl Strip {
     pub fn new(output: String, feeds: &Feeds, cx: &mut Context<Self>) -> Strip {
         // Everything the strip draws, except the spectrum: that one repaints
-        // fifteen times a second and has a view of its own for it.
+        // at its own rate and has a view of its own for it.
         cx.observe(&feeds.hypr, |strip: &mut Strip, hypr, cx| {
             strip.covered = hypr.read(cx).value.fullscreen.contains(&strip.output);
             strip.changed(cx);
@@ -99,6 +100,7 @@ impl Strip {
             output,
             feeds: feeds.clone(),
             marker: Marker::default(),
+            space: Default::default(),
             readings: readouts::Readings::default(),
             icons: tray::Icons::new(cx),
             hover,
@@ -132,7 +134,18 @@ impl Strip {
         let entries = &settings.layout.entries;
 
         Some(match name {
-            "spacer" => rsx! { <div class="flex-1 min-w-[0px]" /> }.into_any_element(),
+            "spacer" => {
+                let space = self.space.clone();
+                rsx! {
+                    <div class="relative flex-1 min-w-[0px] h-full">
+                        <canvas
+                            class="absolute size-full"
+                            prepaint={move |bounds, _, _| space.include(bounds)}
+                            paint={|_, _, _, _| ()}
+                        />
+                    </div>
+                }.into_any_element()
+            }
             "logo" => logo(&settings.logo)?,
             "workspaces" => {
                 // With per-monitor workspaces on, each bar shows only what
@@ -189,6 +202,7 @@ impl Strip {
 
 impl Render for Strip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.space.reset();
         self.readings = self.visible_readings(cx);
         self.icons.refresh(&self.feeds, window, cx);
         let entries = &self.feeds.settings.read(cx).value.layout.entries;

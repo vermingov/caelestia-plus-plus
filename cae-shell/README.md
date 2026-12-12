@@ -163,6 +163,21 @@ Run `cae migrate` to apply the change later. From this directory,
 `python3 glass_rules.py --undo` restores the saved rules if they have
 not been edited since the migration.
 
+Open **Panels → Bar → Sound visualiser** or run `cae-shell settings visualiser`.
+The gallery shows the same sample in each style. The bar follows the default
+audio output and fades away in silence. Choose **Bars**, **Wave**, **Mirror**,
+**Dots**, **Ribbon** or **Classic** and adjust colour, height and opacity.
+
+**Free space** uses the widest open stretch between bar items. **Full bar**
+places the spectrum behind the controls at half the selected opacity. The
+shell also uses this quieter presentation when no spacer is wide enough.
+**Visualiser bars** controls detail on each side, limited by available width.
+The existing `services.visualiserBars` value still applies.
+
+**Eco**, **Balanced** and **Smooth** target 8, 15 and 30 updates per second
+during playback. The shell skips repeated frames and uses one audio stream
+across displays. Turn off **Show on bar** to stop capture.
+
 Choose **GPU to monitor** under **Services**, **Panels → Bar** or
 **Panels → Dashboard**. The bar and dashboard share the choice.
 **Auto** prefers an awake GPU with a usage counter. Select a model to

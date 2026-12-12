@@ -1,22 +1,15 @@
 //! The audio visualiser's numbers.
 //!
-//! The shell gets these from a compiled cava provider. There is no `cava`
-//! binary on this machine and a Tauri app has no Quickshell plugin to borrow,
-//! so the bar does the whole thing itself: record the default sink's monitor
-//! with `pw-record`, window it, transform it, and fold the result into the
-//! handful of bars a 38px strip can actually show.
-//!
-//! The arithmetic is deliberately plain. An FFT of 1024 points at 45 frames a
-//! second is a few hundred microseconds of work, and a dependency that pulls
-//! in a linear algebra stack to do it would cost more to build than it saves
-//! to run.
+//! One passive sink monitor and one analyser feed every visible bar.
+//! Measure 28 logarithmic frequency bands at the audio window rate. The
+//! front end chooses how many columns to draw from those measurements.
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::process::{ChildStdout, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::children;
@@ -27,23 +20,16 @@ use crate::children;
 const WINDOW: usize = 1024;
 const RATE: f32 = 44_100.0;
 
-/// How many bars the bar draws. Enough to read as a spectrum, few enough that
-/// each one is still a few pixels wide.
+/// Frequency samples, independent of the width and style of each output.
 pub const BARS: usize = 28;
+pub type Bands = [u8; BARS];
 
 /// Anything below this is silence as far as the visualiser is concerned, and
 /// silence is what lets it stop working entirely.
 const FLOOR: f32 = 0.0016;
 
-/// The most frames a second the front end is given.
-///
-/// The analyser produces one per 1024 samples, which is 43 a second, and each
-/// one is an IPC message and a repaint of every band. Past about thirty the
-/// difference is not visible and the cost is: this alone is most of what the
-/// visualiser charges for being on.
-/// Fifteen is where the bars still read as motion rather than as a slideshow,
-/// and each frame past it is a full repaint of a full-width layer surface.
-const MAX_FPS: u64 = 15;
+/// Default repaint ceiling. A held note can cost much less.
+const DEFAULT_FPS: u8 = 15;
 
 /// Rises fast, falls slowly: a spectrum that decays at the rate it attacks
 /// reads as flickering rather than as sound.
@@ -137,18 +123,20 @@ fn fft(real: &mut [f32], imaginary: &mut [f32]) {
     let mut span = 1;
     while span < n {
         let step = span << 1;
-        for group in 0..span {
-            let (sin, cos) = factors[factor + group];
-            let mut index = group;
-            while index < n {
-                let pair = index + span;
-                let re = cos * real[pair] - sin * imaginary[pair];
-                let im = cos * imaginary[pair] + sin * real[pair];
-                real[pair] = real[index] - re;
-                imaginary[pair] = imaginary[index] - im;
-                real[index] += re;
-                imaginary[index] += im;
-                index += step;
+        // Walk contiguous butterfly pairs, so each pass streams through
+        // both arrays once rather than jumping a whole span at a time.
+        let weights = &factors[factor..factor + span];
+        for (re, im) in real.chunks_exact_mut(step).zip(imaginary.chunks_exact_mut(step)) {
+            let (lo_r, hi_r) = re.split_at_mut(span);
+            let (lo_i, hi_i) = im.split_at_mut(span);
+            for group in 0..span {
+                let (sin, cos) = weights[group];
+                let r = cos * hi_r[group] - sin * hi_i[group];
+                let i = cos * hi_i[group] + sin * hi_r[group];
+                hi_r[group] = lo_r[group] - r;
+                hi_i[group] = lo_i[group] - i;
+                lo_r[group] += r;
+                lo_i[group] += i;
             }
         }
         factor += span;
@@ -160,24 +148,23 @@ fn fft(real: &mut [f32], imaginary: &mut [f32]) {
 ///
 /// Logarithmic, because hearing is: a linear split gives twenty bars of treble
 /// nobody can hear and one bar containing every note anybody is playing.
-fn band_edges() -> Vec<usize> {
-    const LOW: f32 = 40.0;
-    const HIGH: f32 = 12_000.0;
-    let bins = WINDOW / 2;
-
-    (0..=BARS)
-        .map(|bar| {
-            let fraction = bar as f32 / BARS as f32;
-            let frequency = LOW * (HIGH / LOW).powf(fraction);
-            ((frequency / (RATE / WINDOW as f32)) as usize).min(bins - 1)
-        })
-        .collect()
+fn band_edges() -> [usize; BARS + 1] {
+    // A pure logarithmic scale maps the first few bands to the very
+    // same FFT bin. Offset the low end to give every band at least one
+    // bin, skipping DC. Keep logarithmic spacing through the treble.
+    let high = 12_000.0 / (RATE / WINDOW as f32);
+    std::array::from_fn(|bar| {
+        let fraction = bar as f32 / BARS as f32;
+        (8. * ((high + 7.) / 8.).powf(fraction) - 7.).round() as usize
+    })
 }
 
 /// Turns one window of samples into one frame of bars.
 struct Analyser {
     window: Vec<f32>,
-    edges: Vec<usize>,
+    edges: [usize; BARS + 1],
+    real: [f32; WINDOW],
+    imaginary: [f32; WINDOW],
     levels: [f32; BARS],
     /// What each band has been reaching lately.
     ///
@@ -200,26 +187,33 @@ impl Analyser {
                 0.5 - 0.5 * phase.cos()
             })
             .collect();
-        Analyser { window, edges: band_edges(), levels: [0.0; BARS], loudest: [LEAST; BARS] }
+        Analyser {
+            window,
+            edges: band_edges(),
+            real: [0.; WINDOW],
+            imaginary: [0.; WINDOW],
+            levels: [0.; BARS],
+            loudest: [LEAST; BARS],
+        }
     }
 
     fn frame(&mut self, samples: &[f32]) -> [f32; BARS] {
-        let mut real: Vec<f32> = samples
-            .iter()
-            .zip(&self.window)
-            .map(|(sample, window)| sample * window)
-            .collect();
-        let mut imaginary = vec![0.0; WINDOW];
-        fft(&mut real, &mut imaginary);
+        for ((out, sample), weight) in self.real.iter_mut().zip(samples).zip(&self.window) {
+            *out = sample * weight;
+        }
+        self.imaginary.fill(0.);
+        fft(&mut self.real, &mut self.imaginary);
 
         let mut heard = [0.0f32; BARS];
         for bar in 0..BARS {
-            let (from, to) = (self.edges[bar], self.edges[bar + 1].max(self.edges[bar] + 1));
-            let mut peak = 0.0f32;
+            let (from, to) = (self.edges[bar], self.edges[bar + 1]);
+            // Magnitude is monotonic. Only the loudest bin needs a root.
+            let mut power = 0.0f32;
             for bin in from..to.min(WINDOW / 2) {
-                let magnitude = (real[bin] * real[bin] + imaginary[bin] * imaginary[bin]).sqrt();
-                peak = peak.max(magnitude);
+                let (re, im) = (self.real[bin], self.imaginary[bin]);
+                power = power.max(re * re + im * im);
             }
+            let peak = power.sqrt();
 
             // Decibels, then normalised: amplitude is a ratio, and a linear
             // bar of a ratio is a bar that only ever moves at the very top.
@@ -237,7 +231,9 @@ impl Analyser {
             let rate = if heard[bar] > self.loudest[bar] { LOUDER } else { QUIETER };
             self.loudest[bar] += (heard[bar] - self.loudest[bar]) * rate;
             self.loudest[bar] = self.loudest[bar].max(LEAST);
-            heard[bar] = (heard[bar] / self.loudest[bar]).clamp(0.0, 1.0);
+            // Leave headroom for transients. Normalising exclusively
+            // against a band's recent peak pins steady chords at 100%.
+            heard[bar] = (heard[bar] / (0.32 + 0.68 * self.loudest[bar])).min(1.0);
         }
 
         // Across, then through time. The ends lean on the one neighbour they
@@ -256,15 +252,21 @@ impl Analyser {
         }
         self.levels
     }
+
+    /// The envelope of a silent window is known without an FFT. Keep the
+    /// adaptive gain in step too, so the next note starts at the same level.
+    fn release(&mut self) -> [f32; BARS] {
+        for (reference, level) in self.loudest.iter_mut().zip(&mut self.levels) {
+            *reference = (*reference - *reference * QUIETER).max(LEAST);
+            *level -= *level * DECAY;
+        }
+        self.levels
+    }
 }
 
-/// Quantises a frame to bytes.
-///
-/// The levels cross an IPC boundary as JSON thirty times a second, and a
-/// float spells out as nine characters where a byte spells out as three. At
-/// 16px tall there are not 256 distinguishable heights, let alone 2^24.
-fn quantise(bars: [f32; BARS]) -> Vec<u8> {
-    bars.iter().map(|level| (level.clamp(0.0, 1.0) * 255.0) as u8).collect()
+/// The analyser, mailbox and renderer all use the same fixed-size frame.
+fn quantise(bars: [f32; BARS]) -> Bands {
+    bars.map(|level| (level.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
 /// The recorder, ready to start.
@@ -313,6 +315,7 @@ pub struct Wanted(Arc<Want>);
 
 struct Want {
     on: AtomicBool,
+    fps: AtomicU8,
     /// Written to when `on` changes, so a thread asleep on the recorder's
     /// pipe hears of it without waiting for the next sound.
     bell: UnixStream,
@@ -326,13 +329,18 @@ impl Wanted {
         // Rung from the thread that draws, which must never wait on it: a
         // bell that is full has been rung already.
         let _ = bell.set_nonblocking(true);
-        Wanted(Arc::new(Want { on: AtomicBool::new(on), bell, heard }))
+        Wanted(Arc::new(Want { on: AtomicBool::new(on), fps: AtomicU8::new(DEFAULT_FPS), bell, heard }))
     }
 
     pub fn set(&self, on: bool) {
         if self.0.on.swap(on, Ordering::SeqCst) != on {
             let _ = (&self.0.bell).write(&[1]);
         }
+    }
+
+    /// Changing pace leaves the capture stream and envelope intact.
+    pub fn set_fps(&self, fps: u8) {
+        self.0.fps.store(fps.clamp(1, 30), Ordering::Relaxed);
     }
 
     fn is(&self) -> bool {
@@ -458,18 +466,19 @@ struct Feed {
     /// Whether the bars are up, which is whether anything on screen can move.
     showing: bool,
     /// The last frame handed over.
-    shown: Vec<u8>,
-    last_sent: Option<Instant>,
+    shown: Bands,
+    fps: u8,
+    next_frame: Option<Instant>,
 }
 
 impl Feed {
     fn new() -> Feed {
-        Feed { analyser: Analyser::new(), showing: false, shown: Vec::new(), last_sent: None }
+        Feed { analyser: Analyser::new(), showing: false, shown: [0; BARS], fps: DEFAULT_FPS, next_frame: None }
     }
 
     /// The frame this window is worth, if it is worth one: the bars, and
     /// whether they are live.
-    fn window(&mut self, samples: &[f32]) -> Option<(Vec<u8>, bool)> {
+    fn window(&mut self, samples: &[f32]) -> Option<(Bands, bool)> {
         let peak = samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
 
         // Silence with the bars already down. Something else can keep the
@@ -479,22 +488,26 @@ impl Feed {
             return None;
         }
 
-        let bars = self.analyser.frame(samples);
+        let bars = if peak < FLOOR { self.analyser.release() } else { self.analyser.frame(samples) };
         if peak < FLOOR && bars.iter().all(|level| *level < 0.01) {
             // One last frame to put the bars down, then nothing until
             // something plays again.
             self.showing = false;
-            self.shown.clear();
-            return Some((vec![0; BARS], false));
+            self.shown = [0; BARS];
+            self.next_frame = None;
+            return Some((self.shown, false));
         }
         self.showing = true;
 
-        // Analysed every window regardless — the smoothing depends on it —
-        // but only handed over at the rate anybody can see.
-        let interval = Duration::from_millis(1000 / MAX_FPS);
-        if self.last_sent.is_some_and(|sent| sent.elapsed() < interval) {
+        // Keep a steady cadence even when the audio windows and requested
+        // refresh rate don't divide evenly. Never queue catch-up repaints.
+        let now = Instant::now();
+        if self.next_frame.is_some_and(|due| now < due) {
             return None;
         }
+        let interval = Duration::from_secs_f64(1. / f64::from(self.fps));
+        let next = self.next_frame.unwrap_or(now) + interval;
+        self.next_frame = Some(if next <= now { now + interval } else { next });
 
         // A held note quantises to the bytes it had a frame ago, and a frame
         // that draws the same picture is a whole-surface repaint for nothing.
@@ -502,8 +515,7 @@ impl Feed {
         if frame == self.shown {
             return None;
         }
-        self.last_sent = Some(Instant::now());
-        self.shown.clone_from(&frame);
+        self.shown = frame;
         Some((frame, true))
     }
 }
@@ -515,7 +527,7 @@ impl Feed {
 /// drained to nothing, nothing is emitted until sound returns, so a quiet
 /// desktop costs one sleeping process and no repaints at all. And while the
 /// bars are not wanted there is not even the process.
-pub fn watch(wanted: &Wanted, mut on_frame: impl FnMut(Vec<u8>, bool)) {
+pub fn watch(wanted: &Wanted, mut on_frame: impl FnMut(Bands, bool)) {
     loop {
         wanted.wait();
         let Ok(mut recorder) = recorder().spawn() else {
@@ -544,6 +556,7 @@ pub fn watch(wanted: &Wanted, mut on_frame: impl FnMut(Vec<u8>, bool)) {
                 ended @ (Next::Unwanted | Next::Closed) => break ended,
             }
 
+            feed.fps = wanted.0.fps.load(Ordering::Relaxed);
             if let Some((bars, live)) = feed.window(&samples) {
                 on_frame(bars, live);
             }
@@ -552,7 +565,7 @@ pub fn watch(wanted: &Wanted, mut on_frame: impl FnMut(Vec<u8>, bool)) {
         // Down, so that whatever shows them next starts from nothing rather
         // than from the chord that was playing when they went.
         if feed.showing {
-            on_frame(vec![0; BARS], false);
+            on_frame([0; BARS], false);
         }
         let _ = recorder.kill();
         let _ = recorder.wait();
@@ -666,8 +679,14 @@ mod tests {
             bars = analyser.frame(&window);
         }
 
-        let high = bars[BARS - 4..].iter().cloned().fold(0.0f32, f32::max);
-        let low = bars[..4].iter().cloned().fold(0.0f32, f32::max);
+        // Check the bins containing the tones. The last four bands now
+        // start above 7 kHz and should be quiet in this sample.
+        let at = |hz: f32| {
+            let bin = (hz * WINDOW as f32 / RATE).round() as usize;
+            bars[analyser.edges.partition_point(|edge| *edge <= bin) - 1]
+        };
+        let (low, high) = (at(110.), at(6000.));
+        assert!(bars[BARS - 4..].iter().all(|level| *level < 0.1));
         assert!(low > 0.5, "the loud note only reaches {low}");
         assert!(high > 0.3, "the faint note is left at {high} while the loud one is at {low}");
     }
@@ -693,6 +712,34 @@ mod tests {
             .map(|near| bars[*near])
             .fold(0.0f32, f32::max);
         assert!(beside > loudest * 0.15, "the neighbours of a loud band sit at {beside} against {loudest}");
+    }
+
+    #[test]
+    fn quiet_tail_tracks_zero_input_without_transforming() {
+        let mut next = Analyser::new();
+        let mut expected = Analyser::new();
+        let tone = tone();
+        for _ in 0..50 {
+            next.frame(&tone);
+            expected.frame(&tone);
+        }
+        for _ in 0..60 {
+            assert_eq!(next.release(), expected.frame(&[0.; WINDOW]));
+            assert_eq!(next.loudest, expected.loudest);
+        }
+        assert_eq!(next.frame(&tone), expected.frame(&tone));
+    }
+
+    #[test]
+    fn subfloor_hum_cannot_keep_a_surface_awake() {
+        let mut feed = Feed::new();
+        let tone = tone();
+        assert!(feed.window(&tone).unwrap().1);
+        for _ in 0..80 {
+            feed.window(&[FLOOR * 0.95; WINDOW]);
+        }
+        assert!(!feed.showing);
+        assert!(feed.window(&tone).unwrap().1);
     }
 
     #[test]
@@ -723,9 +770,10 @@ mod tests {
     #[test]
     fn bands_rise_and_never_run_backwards() {
         let edges = band_edges();
-        assert_eq!(edges.len(), BARS + 1);
+        assert_eq!(edges[0], 1);
+        assert!(edges[BARS] <= WINDOW / 2);
         for pair in edges.windows(2) {
-            assert!(pair[1] >= pair[0], "band edges went backwards: {pair:?}");
+            assert!(pair[1] > pair[0], "band has no bins: {pair:?}");
         }
     }
 
@@ -738,7 +786,7 @@ mod tests {
         assert!(matches!(feed.window(&tone()), Some((_, true))), "sound was not shown");
 
         let silence = vec![0.0; WINDOW];
-        let downs: Vec<Vec<u8>> = (0..400)
+        let downs: Vec<Bands> = (0..400)
             .filter_map(|_| feed.window(&silence))
             .filter(|(_, live)| !live)
             .map(|(bars, _)| bars)
@@ -767,9 +815,9 @@ mod tests {
         // The rate limit is about time, not about content: lift it, so what
         // is left is only whether the frame differs. The first of these may
         // or may not be sent, depending on how long the loop above took.
-        feed.last_sent = None;
+        feed.next_frame = None;
         feed.window(&tone);
-        feed.last_sent = None;
+        feed.next_frame = None;
         assert!(feed.window(&tone).is_none(), "an identical frame was sent again");
     }
 }

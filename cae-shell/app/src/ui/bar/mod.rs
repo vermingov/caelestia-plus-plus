@@ -1,7 +1,7 @@
 //! The bar: one layer surface per output, fifty pixels tall.
 //!
 //! Three things are stacked in it. The pill's face, which never changes; the
-//! spectrum, which changes fifteen times a second while music plays; and the
+//! spectrum, which changes only when sound does; and the
 //! strip of readouts on top, which changes about once a second. The last two
 //! are views of their own and are embedded cached, so a frame of the spectrum
 //! is a repaint of the spectrum and not a second layout of every pill.
@@ -11,7 +11,7 @@ mod pieces;
 mod readouts;
 mod strip;
 mod tray;
-mod visualiser;
+pub(super) mod visualiser;
 mod workspaces;
 
 use gpui::{
@@ -45,11 +45,9 @@ impl Bar {
         // The entry list decides whether the spectrum is drawn at all, and
         // that can change while the bar is up.
         crate::ui::redraw_on(cx, &feeds.settings);
-        Bar {
-            visualiser: cx.new(|cx| Visualiser::new(output.clone(), feeds, cx)),
-            strip: cx.new(|cx| Strip::new(output, feeds, cx)),
-            feeds: feeds.clone(),
-        }
+        let strip = cx.new(|cx| Strip::new(output.clone(), feeds, cx));
+        let visualiser = cx.new(|cx| Visualiser::new(output, feeds, &strip, cx));
+        Bar { visualiser, strip, feeds: feeds.clone() }
     }
 }
 

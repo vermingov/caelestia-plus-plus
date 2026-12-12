@@ -36,7 +36,7 @@ impl Settings {
 /// One frame of the visualiser.
 #[derive(Clone, Default)]
 pub struct Spectrum {
-    pub bars: Vec<u8>,
+    pub bars: spectrum::Bands,
     pub live: bool,
 }
 

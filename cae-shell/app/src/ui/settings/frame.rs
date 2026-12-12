@@ -62,7 +62,7 @@ pub const ROOTS: &[&[Root]] = &[
     ],
     &[
         root(Page::Apps, "apps", "apps", "default terminal file manager favourite hidden launcher graphics cards gpu"),
-        root(Page::Services, "build", "services", "notifications toasts lyrics volume brightness visualiser gpu"),
+        root(Page::Services, "build", "services", "notifications toasts lyrics volume brightness gpu"),
         root(Page::Region, "schedule", "region", "celsius fahrenheit temperature clock 12 24 hour"),
         root(Page::Updates, "update", "updates", "release version upgrade"),
         root(Page::Checkup, "troubleshoot", "scan", "system check health diagnose repair fix missing packages broken"),
@@ -514,6 +514,7 @@ fn build(page: &Page, reach: &Reach, window: &mut Window, cx: &mut Context<Frame
         Page::AllOptions => cx.new(|cx| pages::compositor::Options::new(reach, window, cx)).into(),
         Page::Checkup => cx.new(pages::checkup::Checkup::new).into(),
         Page::About => cx.new(pages::about::About::new).into(),
+        Page::Visualiser => cx.new(|cx| pages::bar::Visualiser::new(reach, window, cx)).into(),
         Page::Bar => cx.new(|cx| pages::bar::Bar::new(reach, window, cx)).into(),
         // A page with no sections is one nobody has written, which is a
         // mistake to find in a test and not a reason to take the bar down.
@@ -536,7 +537,7 @@ struct Found {
 const MOST_FOUND: usize = 14;
 
 fn find(query: &str) -> Vec<Found> {
-    let query = query.trim().to_lowercase();
+    let query = query.trim().to_lowercase().replace("visualizer", "visualiser");
     let says = |text: &str| text.to_lowercase().contains(&query);
 
     let pages = ROOTS.iter().flat_map(|group| group.iter()).filter(|root| says(&root.page.title()) || says(root.also));
@@ -549,7 +550,10 @@ fn find(query: &str) -> Vec<Found> {
         ("palette", Page::Colours),
         ("volume_up", Page::AppVolumes),
         ("apps", Page::AllApps),
-    ]).filter(|(_, page)| says(&page.title())).map(|(symbol, page)| Found {
+    ]).filter(|(_, page)| {
+        says(&page.title()) || (*page == Page::Visualiser && (says("audio spectrum") || says("visualiser mode")
+            || cae_core::logo::VisualMode::ALL.iter().any(|mode| says(mode.name()))))
+    }).map(|(symbol, page)| Found {
         glyph: Some(symbol),
         label: page.title(),
         place: page.parent().map(|p| p.title()).unwrap_or_default(),
@@ -674,6 +678,9 @@ mod tests {
         for (_, page) in schema::destinations().chain([("wallpaper", Page::Wallpapers), ("palette", Page::Colours)]) {
             assert_eq!(find(&page.title()).first().map(|hit| &hit.page), Some(&page));
         }
+        assert_eq!(find("visualizer")[0].page, Page::Visualiser);
+        assert_eq!(find("visualiser mode")[0].page, Page::Visualiser);
+        assert_eq!(find("ribbon")[0].page, Page::Visualiser);
         assert_eq!(find("  GlAss TiNt ")[0].page, Page::Look);
         assert!(find("unlikely missing setting").is_empty());
     }

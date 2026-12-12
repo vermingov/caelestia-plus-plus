@@ -343,6 +343,7 @@ mod tests {
             entries: vec!["sysStats".into()],
             glass: logo::Glass::Balanced,
             reduce_motion: false,
+            visualiser: logo::Visualiser::read(None, None),
             stats: logo::Stats::default(),
             status: logo::Status::default(),
         };
