@@ -8,12 +8,11 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// The formats the wallpaper command accepts.
-pub const WALLPAPER_EXTENSIONS: [&str; 7] = ["jpg", "jpeg", "png", "webp", "tif", "tiff", "gif"];
+#[path = "../../shared/wallpaper_files.rs"]
+pub mod wallpapers;
 
 pub fn is_wallpaper(path: &Path) -> bool {
-    let Some(extension) = path.extension().and_then(|e| e.to_str()) else { return false };
-    path.is_file() && WALLPAPER_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+    wallpapers::supported(path) && path.is_file()
 }
 
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {

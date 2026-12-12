@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use gpui::{
     AnyView, App, AppContext, Bounds, Context, Entity, FontWeight, IntoElement, Pixels, Render, ScrollWheelEvent, Size, Styled,
-    Task, WeakEntity, Window, canvas, div, point, prelude::*, px,
+    WeakEntity, Window, canvas, div, point, prelude::*, px,
 };
 
 use super::forecast::Forecast;
@@ -13,7 +13,7 @@ use crate::ease::{Curve, Tween};
 use crate::feeds::Feeds;
 use crate::theme;
 use crate::ui::glyph::glyph;
-use crate::ui::{pointer, rsx};
+use crate::ui::{drawer::Hover, pointer, rsx};
 
 pub const WIDTH: Pixels = px(900.);
 pub const HEIGHT: Pixels = px(448.);
@@ -31,9 +31,6 @@ const TAB_MARKER: Size<Pixels> = Size { width: px(156.), height: px(34.) };
 const ENTER: Duration = Duration::from_millis(260);
 const LEAVE: Duration = Duration::from_millis(170);
 const SLIDE: Duration = Duration::from_millis(180);
-/// Crossing from the edge of the screen onto the pane takes the pointer off
-/// both for a moment, and that must not count as leaving.
-const GRACE: Duration = Duration::from_millis(260);
 /// How long one that the pointer has not reached yet waits for it: it was
 /// opened by reaching for the edge, and the hand may have moved on.
 const UNCLAIMED: Duration = Duration::from_millis(1400);
@@ -46,9 +43,8 @@ pub struct Units {
 }
 
 impl Units {
-    fn read() -> Units {
-        let shell = cae_core::config::read(cae_core::config::File::Shell);
-        let flag = |path: &str| cae_core::config::lookup(&shell, path).and_then(serde_json::Value::as_bool).unwrap_or(false);
+    fn from_shell(shell: &serde_json::Value) -> Units {
+        let flag = |path| cae_core::config::flag(shell, path, false);
         Units { fahrenheit: flag("services.useFahrenheit"), twelve_hour: flag("services.useTwelveHourClock") }
     }
 
@@ -74,14 +70,13 @@ pub struct Pane {
     tab: Tab,
     /// The pages that have been looked at since it opened, kept so that going
     /// back to one is going back to it as it was left.
-    pages: Vec<(Tab, AnyView)>,
-    /// Whether the pointer decides when it goes: true for one opened by
-    /// reaching for it, and for one opened by a key once it has been touched.
-    follows_pointer: bool,
-    closing: Option<Task<()>>,
+    home: Option<Entity<home::Home>>,
+    media: Option<Entity<media::Media>>,
+    performance: Option<Entity<performance::Performance>>,
+    weather: Option<Entity<weather::Weather>>,
+    hover: Hover,
     shown: Tween,
     marker: Tween,
-    leaving: bool,
 }
 
 impl Pane {
@@ -96,44 +91,51 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Pane {
-        let mut shown = Tween::still(0.);
-        shown.go(1., ENTER, Curve::Arrive);
+        let shown = Tween::arrive(ENTER);
         let at = tabs.iter().position(|known| *known == tab).unwrap_or(0) as f32;
         let mut pane = Pane {
-            reach: Reach { feeds: feeds.clone(), forecast, units: Units::read() },
+            reach: Reach { feeds: feeds.clone(), forecast, units: Units::from_shell(feeds.shell(cx)) },
             dashboards,
             tabs,
             tab,
-            pages: Vec::new(),
-            follows_pointer: by_hover,
-            closing: None,
+            home: None,
+            media: None,
+            performance: None,
+            weather: None,
+            hover: Hover::new(by_hover),
             shown,
             marker: Tween::still(at),
-            leaving: false,
         };
         if by_hover {
-            pane.close_after(UNCLAIMED, window, cx);
+            pane.hover.close_after(UNCLAIMED, window, cx, Self::leave);
         }
         pane
     }
 
     fn page(&mut self, cx: &mut Context<Self>) -> AnyView {
-        if let Some((_, page)) = self.pages.iter().find(|(tab, _)| *tab == self.tab) {
-            return page.clone();
+        let reach = &self.reach;
+        match self.tab {
+            Tab::Home => self.home.get_or_insert_with(|| cx.new(|cx| home::Home::new(reach, cx))).clone().into(),
+            Tab::Media => self.media.get_or_insert_with(|| cx.new(|cx| media::Media::new(reach, cx))).clone().into(),
+            Tab::Performance => self.performance.get_or_insert_with(|| cx.new(|cx| performance::Performance::new(reach, cx))).clone().into(),
+            Tab::Weather => self.weather.get_or_insert_with(|| cx.new(|cx| weather::Weather::new(reach, cx))).clone().into(),
         }
-        let page: AnyView = match self.tab {
-            Tab::Home => cx.new(|cx| home::Home::new(&self.reach, cx)).into(),
-            Tab::Media => cx.new(|cx| media::Media::new(&self.reach, cx)).into(),
-            Tab::Performance => cx.new(|cx| performance::Performance::new(&self.reach, cx)).into(),
-            Tab::Weather => cx.new(|cx| weather::Weather::new(&self.reach, cx)).into(),
-        };
-        self.pages.push((self.tab, page.clone()));
-        page
     }
 
     fn turn_to(&mut self, tab: Tab, cx: &mut Context<Self>) {
         let Some(at) = self.tabs.iter().position(|known| *known == tab) else { return };
         if tab != self.tab {
+            // Retain selections and graphs while another page is open, but
+            // only run the selected page's timers.
+            if let Some(home) = &self.home {
+                home.update(cx, |page, cx| page.set_visible(tab == Tab::Home, cx));
+            }
+            if let Some(media) = &self.media {
+                media.update(cx, |page, cx| page.set_visible(tab == Tab::Media, cx));
+            }
+            if let Some(performance) = &self.performance {
+                performance.update(cx, |page, cx| page.set_visible(tab == Tab::Performance, cx));
+            }
             self.tab = tab;
             self.marker.go(at as f32, SLIDE, Curve::Settle);
             cx.notify();
@@ -146,39 +148,13 @@ impl Pane {
         self.turn_to(self.tabs[to], cx);
     }
 
-    fn hovered(&mut self, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if hovered {
-            // Touched, so from here on it goes when the pointer does,
-            // however it came.
-            (self.follows_pointer, self.closing) = (true, None);
-        } else if self.follows_pointer {
-            self.close_after(GRACE, window, cx);
-        }
-    }
-
-    fn close_after(&mut self, wait: Duration, window: &mut Window, cx: &mut Context<Self>) {
-        self.closing = Some(cx.spawn_in(window, async move |pane, cx| {
-            cx.background_executor().timer(wait).await;
-            let _ = pane.update_in(cx, |pane, window, cx| pane.leave(window, cx));
-        }));
-    }
-
     /// Plays the exit, and only then goes.
     pub fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.leaving, true) {
-            return;
-        }
-        self.shown.go(0., LEAVE, Curve::In);
-        cx.notify();
-        let (dashboards, tab) = (self.dashboards.clone(), self.tab);
-        cx.spawn_in(window, async move |_, cx| {
-            cx.background_executor().timer(LEAVE).await;
-            let _ = cx.update(|window, cx| {
-                window.remove_window();
-                let _ = dashboards.update(cx, |dashboards, _| dashboards.gone(tab));
-            });
-        })
-        .detach();
+        let tab = self.tab;
+        crate::ui::surface::dismiss(window, cx, &mut self.shown, LEAVE, &self.dashboards, move |dashboards| {
+            dashboards.tab = tab;
+            &mut dashboards.open
+        });
     }
 }
 
@@ -195,10 +171,11 @@ fn reach(window: &Window) {
 
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !(self.shown.done() && self.marker.done()) {
+        let (shown, settled) = self.shown.sample();
+        let (marker, selected) = self.marker.sample();
+        if !settled || !selected {
             window.request_animation_frame();
         }
-        let (shown, marker) = (self.shown.value(), self.marker.value());
         let page = self.page(cx);
         let several = self.tabs.len() > 1;
         let tab_width = WIDTH / self.tabs.len().max(1) as f32;
@@ -251,7 +228,7 @@ impl Render for Pane {
                     top={px(BAR)}
                     w={WIDTH}
                     h={HEIGHT}
-                    onHover={cx.listener(|pane, hovered: &bool, window, cx| pane.hovered(*hovered, window, cx))}
+                    onHover={cx.listener(|pane, hovered: &bool, window, cx| pane.hover.changed(*hovered, window, cx, Self::leave))}
                 >
                     <div
                         id="glass"

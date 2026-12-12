@@ -6,25 +6,17 @@
 //! Nothing runs until the exact commands have been on screen and somebody
 //! has pressed the button under them.
 
-use std::time::Duration;
+mod running;
 
+use running::Running;
 use cae_core::checkup::{self, Fix, Report, Row, Status};
-use futures::StreamExt;
-use futures::channel::mpsc::unbounded;
-use gpui::{AppContext, Context, Div, FontWeight, IntoElement, Render, SharedString, Styled, Window, div, prelude::*, px};
+use gpui::{AppContext, ClipboardItem, Context, Div, FontWeight, IntoElement, Render, SharedString, Styled, Window, div, prelude::*, px};
 
+use super::super::frame::Reach;
 use super::super::rows::{button, group, nothing, page, rule, section_title};
 use crate::theme;
 use crate::ui::glyph::glyph;
 use crate::ui::rsx;
-
-/// How much of a fix's output is kept on screen. Enough to see what it is
-/// doing and where it stopped; the rest is on the clipboard.
-const SHOWN_LINES: usize = 16;
-
-/// A fix with no reachable password prompt hangs for ever. Long installs are
-/// fine, an unanswerable prompt is not.
-const GIVE_UP_AFTER: Duration = Duration::from_secs(600);
 
 /// A fix that has been described and is waiting for a yes.
 struct Staged {
@@ -32,160 +24,141 @@ struct Staged {
     fix: Fix,
 }
 
-/// A fix that is running, or has just finished.
-struct Running {
-    what: SharedString,
-    root: bool,
-    /// The wrapper process, so a stuck fix can be stopped.
-    pid: Option<u32>,
-    log: Vec<String>,
-    /// What it exited with, once it has.
-    ended: Option<i32>,
-    stopped: bool,
+/// Limit the confirmation to items the startup prompt actually listed.
+struct Offer {
+    packages: Vec<String>,
+    halves: Vec<String>,
 }
 
-/// A fix somebody has already been offered somewhere else — the startup
-/// prompt — and wants to see the whole of. Left here for the page to pick up
-/// when it opens, so that the prompt does not have to describe it twice.
-#[derive(Default)]
-pub struct Waiting(pub Option<(SharedString, Fix)>);
-
-impl gpui::Global for Waiting {}
-
-/// Leaves a fix for the page to stage the moment it opens.
-pub fn hand_over(what: impl Into<SharedString>, fix: Fix, cx: &mut gpui::App) {
-    cx.set_global(Waiting(Some((what.into(), fix))));
+impl Offer {
+    fn remaining(mut self, report: &Report) -> Option<Staged> {
+        self.packages.retain(|name| report.packages().any(|pkg| pkg == name));
+        let outdated = report.outdated_halves();
+        self.halves.retain(|dir| outdated.contains(dir));
+        let fix = checkup::everything(&self.packages, &self.halves, &cae_core::about::checkout())?;
+        Some(Staged { what: "Install and update what the machine is missing".into(), fix })
+    }
 }
 
 pub struct Checkup {
+    reach: Reach,
     /// None while the first scan is still out.
     report: Option<Report>,
     scanning: bool,
     at: SharedString,
+    offer: Option<Offer>,
     staged: Option<Staged>,
     running: Option<Running>,
 }
 
 impl Checkup {
-    pub fn new(cx: &mut Context<Self>) -> Checkup {
-        let handed = cx.default_global::<Waiting>().0.take();
-        let staged = handed.map(|(what, fix)| Staged { what, fix });
-        let mut page = Checkup { report: None, scanning: false, at: SharedString::default(), staged, running: None };
+    pub fn new(reach: &Reach, cx: &mut Context<Self>) -> Checkup {
+        let mut page = Checkup {
+            reach: reach.clone(), report: None, scanning: false, at: SharedString::default(),
+            offer: None, staged: None, running: None,
+        };
         page.scan(cx);
         page
     }
 
+    pub fn offer(&mut self, packages: Vec<String>, halves: Vec<String>, cx: &mut Context<Self>) {
+        self.offer = Some(Offer { packages, halves });
+        self.scan(cx);
+    }
+
+    fn busy(&self) -> bool {
+        self.scanning || self.running.as_ref().is_some_and(|run| run.ended.is_none())
+    }
+
     fn scan(&mut self, cx: &mut Context<Self>) {
-        if self.scanning {
+        if self.busy() {
             return;
         }
+        self.staged = None;
         self.scanning = true;
         cx.notify();
         cx.spawn(async move |page, cx| {
+            // Opening the page schedules this task before the prompt hands
+            // over its offer. Take it when the probe actually starts.
+            let Ok(offer) = page.update(cx, |page: &mut Checkup, _| page.offer.take()) else { return };
             let report = cx.background_spawn(async { checkup::scan(checkup::Pace::Asked) }).await;
             let _ = page.update(cx, |page: &mut Checkup, cx| {
-                page.at = crate::clock::now().1.into();
-                page.report = Some(report);
                 page.scanning = false;
+                // A later offer needs fresh results. Fold any requests that
+                // arrived during this scan into one follow-up.
+                if page.offer.is_some() {
+                    page.scan(cx);
+                    return;
+                }
+                page.at = crate::clock::now().1.into();
+                page.staged = offer.and_then(|offer| offer.remaining(&report));
+                page.report = Some(report);
                 cx.notify();
             });
         })
         .detach();
     }
 
+    fn stage_row(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(row) = self.report.as_ref().and_then(|report| report.row(id))
+            && let Some(fix) = &row.fix
+        {
+            self.stage(row.name.clone(), fix.clone(), cx);
+        }
+    }
+
+    fn stage_packages(&mut self, cx: &mut Context<Self>) {
+        if let Some(report) = &self.report
+            && let Some(fix) = checkup::install_all(&report.missing_packages())
+        {
+            self.stage("Install everything missing", fix, cx);
+        }
+    }
+
     /// Describes a fix and waits. Nothing has run yet at this point.
     fn stage(&mut self, what: impl Into<SharedString>, fix: Fix, cx: &mut Context<Self>) {
-        if self.running.as_ref().is_some_and(|running| running.ended.is_none()) {
+        if self.busy() {
             return;
+        }
+        if fix.updates_the_shell {
+            self.reach.store.update(cx, super::super::store::Store::request_compositor);
         }
         self.staged = Some(Staged { what: what.into(), fix });
         cx.notify();
     }
 
     fn confirm(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
         let Some(staged) = self.staged.take() else { return };
         // The updater is a program of its own, with its own window: it is
         // not a line of shell to be streamed into a card.
         if staged.fix.updates_the_shell {
             cx.notify();
-            return cx.background_spawn(async { cae_core::session::run(&["cae".to_string()]) }).detach();
+            return super::updates::launch(&self.reach, cx);
         }
-        self.running = Some(Running { what: staged.what, root: staged.fix.root, pid: None, log: Vec::new(), ended: None, stopped: false });
+        self.running = Some(Running::start(staged, cx));
         cx.notify();
-
-        let (lines, mut heard) = unbounded::<String>();
-        let (pids, mut pid_heard) = unbounded::<u32>();
-        cx.spawn(async move |page, cx| {
-            while let Some(pid) = pid_heard.next().await {
-                let _ = page.update(cx, |page: &mut Checkup, _| {
-                    if let Some(running) = &mut page.running {
-                        running.pid = Some(pid);
-                    }
-                });
-            }
-        })
-        .detach();
-        cx.spawn(async move |page, cx| {
-            while let Some(line) = heard.next().await {
-                let _ = page.update(cx, |page: &mut Checkup, cx| {
-                    if let Some(running) = &mut page.running {
-                        running.log.push(line);
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
-
-        let fix = staged.fix;
-        cx.spawn(async move |page, cx| {
-            let code = cx
-                .background_spawn(async move {
-                    checkup::run(&fix, |pid| drop(pids.unbounded_send(pid)), |line| drop(lines.unbounded_send(line)))
-                })
-                .await;
-            let _ = page.update(cx, |page: &mut Checkup, cx| {
-                if let Some(running) = &mut page.running {
-                    running.ended = Some(code);
-                }
-                // Whatever it did, the answer is what the machine says now.
-                page.scan(cx);
-            });
-        })
-        .detach();
-
-        cx.spawn(async move |page, cx| {
-            cx.background_executor().timer(GIVE_UP_AFTER).await;
-            let _ = page.update(cx, |page: &mut Checkup, cx| page.stop(cx));
-        })
-        .detach();
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
-        let Some(running) = &mut self.running else { return };
-        if running.ended.is_some() {
-            return;
-        }
-        running.stopped = true;
-        let pid = running.pid;
-        cx.notify();
-        if let Some(pid) = pid {
-            cx.background_spawn(async move { checkup::stop(pid) }).detach();
+        if let Some(running) = &self.running {
+            running.stop(cx);
         }
     }
 
     fn put_away(&mut self, cx: &mut Context<Self>) {
+        if self.running.as_ref().is_some_and(|run| run.ended.is_none()) {
+            return;
+        }
         self.running = None;
         cx.notify();
     }
 
     fn copy_log(&mut self, cx: &mut Context<Self>) {
         let Some(running) = &self.running else { return };
-        let text = running.log.join("\n");
-        cx.background_spawn(async move {
-            let _ = std::process::Command::new("wl-copy").arg(text).status();
-        })
-        .detach();
+        cx.write_to_clipboard(ClipboardItem::new_string(running.text()));
     }
 }
 
@@ -227,23 +200,31 @@ fn commands(fix: &Fix) -> Div {
     }
 }
 
+fn headline(issues: &[Row], notes: usize, passed: usize) -> SharedString {
+    let problems = issues.len();
+    let checks = problems + notes + passed;
+    if matches!(issues, [issue] if issue.id == "probe") {
+        "Scan incomplete".into()
+    } else if problems > 0 {
+        let needs = if problems == 1 { "needs" } else { "need" };
+        format!("{problems} of {checks} checks {needs} attention").into()
+    } else if notes > 0 {
+        format!("{passed} checks passed · {notes} {}", if notes == 1 { "note" } else { "notes" }).into()
+    } else {
+        format!("All {checks} checks pass").into()
+    }
+}
+
 impl Render for Checkup {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let report = &self.report;
-        let problems = report.as_ref().map_or(0, Report::problems);
-        let checks = report.as_ref().map_or(0, |report| report.rows.len());
-        let missing = report.as_ref().map(Report::missing_packages).unwrap_or_default();
+        let (issues, notes, passed) = report.as_ref().map(Report::sections).unwrap_or_default();
+        let problems = issues.len();
+        let missing = report.as_ref().map_or(0, |report| report.packages().count());
         let needs_agent = report.as_ref().is_some_and(Report::polkit_missing);
-        let says: SharedString = if self.scanning && report.is_none() {
-            "Scanning system…".into()
-        } else if problems > 0 {
-            let needs = if problems == 1 { "needs" } else { "need" };
-            format!("{problems} of {checks} checks {needs} attention").into()
-        } else {
-            format!("All {checks} checks pass").into()
-        };
-        let bundle = checkup::install_all(&missing);
-        let busy = self.running.as_ref().is_some_and(|running| running.ended.is_none());
+        let says = if self.scanning { "Scanning system…".into() } else { headline(issues, notes.len(), passed.len()) };
+        let busy = self.busy();
+        let sections = [("Needs attention", issues), ("Information", notes), ("Passed", passed)];
 
         rsx! {
             <div base={page()}>
@@ -257,26 +238,24 @@ impl Render for Checkup {
                             <div text_size={px(11.5)} text_color={theme::text_faint()}>{format!("Last scan at {}", self.at)}</div>
                         })}
                     </div>
-                    {...bundle.map(|bundle| {
-                        let count = missing.len();
-                        rsx! {
-                            <div
-                                base={button("download", format!("Install {count} missing"), true)}
-                                id="install-all"
-                                onClick={cx.listener(move |page, _, _, cx| page.stage("Install everything missing", bundle.clone(), cx))}
-                            />
-                        }
+                    {...(missing > 0).then(|| rsx! {
+                        <div
+                            base={button("download", format!("Install {missing} missing"), true)}
+                            id="install-all"
+                            when={(busy, |button| button.opacity(0.45))}
+                            onClick={cx.listener(|page, _, _, cx| page.stage_packages(cx))}
+                        />
                     })}
                     <div
                         base={button("refresh", "Scan again", false)}
                         id="scan"
-                        when={(self.scanning, |button| button.opacity(0.5))}
+                        when={(busy, |button| button.opacity(0.45))}
                         onClick={cx.listener(|page, _, _, cx| page.scan(cx))}
                     />
                 </div>
 
                 {...self.staged.as_ref().map(|staged| {
-                    let fix = staged.fix.clone();
+                    let fix = &staged.fix;
                     rsx! {
                         <div class="flex flex-col flex-none gap-[12px] p-[15px] mb-[10px]" rounded={theme::RADIUS} bg={theme::glass_tile()}>
                             <div text_size={px(13.5)} text_color={theme::text()}>{staged.what.clone()}</div>
@@ -310,9 +289,8 @@ impl Render for Checkup {
                 })}
 
                 {...self.running.as_ref().map(|running| {
-                    let shown: Vec<String> = running.log.iter().rev().take(SHOWN_LINES).rev().cloned().collect();
-                    let hidden = running.log.len().saturating_sub(shown.len());
-                    let (symbol, headline): (_, SharedString) = match (running.stopped, running.ended) {
+                    let (stopped, hidden, shown) = running.tail();
+                    let (symbol, headline): (_, SharedString) = match (stopped, running.ended) {
                         (true, _) => ("block", format!("{} — stopped", running.what).into()),
                         (_, None) => ("pending", running.what.clone()),
                         (_, Some(0)) => ("task_alt", format!("{} — done", running.what).into()),
@@ -335,7 +313,7 @@ impl Render for Checkup {
                             })}
                             {...(!shown.is_empty()).then(|| rsx! {
                                 <div class="flex flex-col flex-none gap-[2px] p-[11px]" rounded={px(11.)} bg={theme::glass_well()}>
-                                    {for line in shown.into_iter() {
+                                    {for line in shown {
                                         <div text_size={px(12.)} line_height={px(17.)} text_color={theme::text_dim()} font_features={theme::tabular()}>
                                             {line}
                                         </div>
@@ -355,50 +333,63 @@ impl Render for Checkup {
                     }
                 })}
 
-                {...report.as_ref().map(|report| {
-                    let (wrong, well): (Vec<&Row>, Vec<&Row>) = report.rows.iter().partition(|row| row.status != Status::Ok);
-                    let (any_wrong, any_well) = (!wrong.is_empty(), !well.is_empty());
-                    rsx! {
-                        <div class="flex flex-col flex-none">
-                            {...any_wrong.then(|| section_title("Needs attention", true))}
-                            {...any_wrong.then(|| rsx! {
-                                <div base={group()}>
-                                    {for (index, row) in wrong.into_iter().enumerate() {
-                                        <div class="flex flex-col flex-none" key={index}>
-                                            {...(index > 0).then(rule)}
-                                            {finding(row, row.fix.clone().map(|fix| {
-                                                let what: SharedString = row.name.clone().into();
-                                                rsx! {
-                                                    <div
-                                                        base={button("build", fix.label.clone(), false)}
-                                                        id={SharedString::from(row.id.clone())}
-                                                        when={(busy, |button| button.opacity(0.45))}
-                                                        onClick={cx.listener(move |page, _, _, cx| page.stage(what.clone(), fix.clone(), cx))}
-                                                    />
-                                                }
-                                            }))}
-                                        </div>
-                                    }}
+                {for (section, (title, rows)) in sections.into_iter().filter(|(_, rows)| !rows.is_empty()).enumerate() {
+                    <div class="flex flex-col flex-none" key={section}>
+                        {section_title(title, section == 0)}
+                        <div base={group()}>
+                            {for (index, row) in rows.iter().enumerate() {
+                                <div class="flex flex-col flex-none" key={index}>
+                                    {...(index > 0).then(rule)}
+                                    {finding(row, row.fix.as_ref().map(|fix| {
+                                        let id = SharedString::from(&row.id);
+                                        rsx! {
+                                            <div
+                                                base={button("build", fix.label.clone(), false)}
+                                                id={id.clone()}
+                                                when={(busy, |button| button.opacity(0.45))}
+                                                onClick={cx.listener(move |page, _, _, cx| page.stage_row(&id, cx))}
+                                            />
+                                        }
+                                    }))}
                                 </div>
-                            })}
-
-                            {...any_well.then(|| section_title("Passed", !any_wrong))}
-                            {...any_well.then(|| rsx! {
-                                <div base={group()}>
-                                    {for (index, row) in well.into_iter().enumerate() {
-                                        <div class="flex flex-col flex-none" key={index}>
-                                            {...(index > 0).then(rule)}
-                                            {finding(row, None::<Div>)}
-                                        </div>
-                                    }}
-                                </div>
-                            })}
+                            }}
                         </div>
-                    }
-                })}
+                    </div>
+                }}
 
                 {...(report.is_none() && !self.scanning).then(|| nothing("troubleshoot", "No results yet"))}
             </div>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_probe_is_not_a_completed_check() {
+        let issue = |id: &str| Row {
+            id: id.into(), name: String::new(), detail: String::new(),
+            status: Status::Fail, prompt: false, fix: None,
+        };
+        assert_eq!(headline(&[issue("probe")], 0, 0), SharedString::from("Scan incomplete"));
+        assert_eq!(headline(&[issue("clipboard")], 0, 9), SharedString::from("1 of 10 checks needs attention"));
+    }
+
+    #[test]
+    fn setup_only_offers_items_still_missing_from_the_original_list() {
+        let offer = || Offer { packages: vec!["kept".into(), "fixed".into()], halves: vec!["updated".into()] };
+        assert!(offer().remaining(&Report::default()).is_none());
+        let mut report = Report::default();
+        for name in ["kept", "new"] {
+            let fix = checkup::install_all(&[name.into()]).unwrap().of_package(name);
+            report.rows.push(Row {
+                id: name.into(), name: name.into(), detail: String::new(),
+                status: Status::Fail, prompt: true, fix: Some(fix),
+            });
+        }
+        let staged = offer().remaining(&report).unwrap();
+        assert_eq!(Some(staged.fix), checkup::everything(&["kept".into()], &[], &cae_core::about::checkout()));
     }
 }

@@ -9,13 +9,16 @@
 //! exceptional: a daemon that treated a vanished pid as an error would spend
 //! its life handling one.
 
-use std::collections::HashSet;
 use std::fs;
 
-/// The families whose sockets can carry traffic off this machine. Unix
-/// sockets are deliberately absent: they are the normal shape of desktop IPC,
-/// and redguard's reverse-shell test would fire on half the session bus.
-pub const NET_FAMILIES: [&str; 4] = ["tcp", "tcp6", "udp", "udp6"];
+/// (protocol, `/proc/net` table) pairs. Unix sockets belong to desktop IPC
+/// and must never trigger redguard's network check.
+pub const NET_FAMILIES: [(&str, &str); 4] = [
+    ("tcp", "tcp"),
+    ("tcp", "tcp6"),
+    ("udp", "udp"),
+    ("udp", "udp6"),
+];
 
 /// A process's executable, as `/proc/<pid>/exe` reports it.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,10 +34,8 @@ pub struct Exe {
 }
 
 pub fn exe(pid: u32) -> Option<Exe> {
-    let link = fs::read_link(format!("/proc/{pid}/exe"))
-        .ok()?
-        .to_string_lossy()
-        .into_owned();
+    let link = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let link = link.to_string_lossy();
     if link.is_empty() {
         return None;
     }
@@ -94,22 +95,20 @@ pub fn fd_link(pid: u32, fd: u32) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Every `(local port, socket inode)` the kernel lists for one family.
-pub fn net_sockets(family: &str) -> Vec<(u16, u64)> {
-    let Ok(text) = fs::read_to_string(format!("/proc/net/{family}")) else {
-        return Vec::new(); // IPv6 disabled, or a kernel without that protocol
-    };
-    text.lines().skip(1).filter_map(parse_net_row).collect()
-}
+/// One snapshot per family. Callers that need a single socket can stop
+/// parsing at the first match without building an intermediate list.
+pub struct NetTable(String);
 
-/// Every socket inode currently owned by a network protocol, which is how a
-/// descriptor is told apart from a pipe or a unix socket.
-pub fn net_socket_inodes() -> HashSet<u64> {
-    NET_FAMILIES
-        .iter()
-        .flat_map(|fam| net_sockets(fam))
-        .map(|(_, inode)| inode)
-        .collect()
+impl NetTable {
+    pub fn read(family: &str) -> Self {
+        // A disabled protocol (e.g. IPv6) has no table.
+        Self(fs::read_to_string(format!("/proc/net/{family}")).unwrap_or_default())
+    }
+
+    /// (local port, socket inode) in kernel order.
+    pub fn sockets(&self) -> impl Iterator<Item = (u16, u64)> + '_ {
+        self.0.lines().skip(1).filter_map(parse_net_row)
+    }
 }
 
 /// `/proc/net/*` rows are fixed-column: field 1 is `HEXADDR:HEXPORT` and
@@ -172,14 +171,16 @@ mod tests {
     #[test]
     fn finds_a_socket_we_just_opened() {
         use std::net::TcpListener;
+        use std::os::unix::io::AsRawFd;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        let (_, inode) = net_sockets("tcp")
-            .into_iter()
+        let (_, inode) = NetTable::read("tcp")
+            .sockets()
             .find(|&(p, _)| p == port)
             .expect("our listener is missing from /proc/net/tcp");
-        assert!(net_socket_inodes().contains(&inode));
+        let fd = fd_link(std::process::id(), listener.as_raw_fd() as u32).unwrap();
+        assert_eq!(socket_inode(&fd), Some(inode));
     }
 
     #[test]

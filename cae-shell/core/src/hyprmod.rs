@@ -1,19 +1,22 @@
-//! The compositor's settings, through the helper that owns them.
+//! Read compositor settings and send edits to the helper that owns them.
 //!
 //! `caelestia-tools hyprmod` edits the Hyprland config where it lies: the
 //! knobs in `variables.lua` in place, so the file keeps its comments, and
 //! everything else in a state file it turns into Lua. It also applies what it
-//! can without a reload. All of that stays its job. This only asks it, so
-//! that the QML settings and these can never disagree about what a knob is.
+//! can without a reload. Only the helper parses variables.lua. The saved
+//! overrides and the compositor's descriptions already come as JSON.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 const HELPER: &str = "caelestia-tools";
 
-fn ask(args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(HELPER).arg("hyprmod").args(args).output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+fn ask<T: serde::de::DeserializeOwned>(command: &str) -> Option<T> {
+    let output = std::process::Command::new(HELPER).args(["hyprmod", command]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
 }
 
 fn tell(args: &[&str]) -> Result<(), String> {
@@ -31,7 +34,7 @@ fn tell(args: &[&str]) -> Result<(), String> {
 /// The curated knobs by name, as an object. Nothing at all when the helper is
 /// not installed or the Hyprland config is not one it knows its way around.
 pub fn knobs() -> Value {
-    ask(&["dump"]).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(Value::Null)
+    ask("dump").unwrap_or(Value::Null)
 }
 
 pub fn set(key: &str, value: &str) -> Result<(), String> {
@@ -54,14 +57,23 @@ pub struct HyprOption {
 
 /// Every option the running compositor has: a few hundred of them.
 pub fn schema() -> Vec<HyprOption> {
-    ask(&["schema"]).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    // Match the helper's passthrough, including lossy labels and any
+    // usable descriptions returned alongside a nonzero exit status.
+    std::process::Command::new("hyprctl")
+        .arg("descriptions")
+        .output()
+        .ok()
+        .and_then(|out| serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).ok())
+        .unwrap_or_default()
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Bind {
     pub combo: String,
     pub kind: String,
     pub value: String,
+    #[serde(default)]
+    pub flags: Vec<String>,
 }
 
 /// What has been layered over the base config: option overrides, custom
@@ -79,7 +91,25 @@ pub struct Overrides {
 }
 
 pub fn overrides() -> Overrides {
-    ask(&["overrides"]).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    let path = crate::paths::home().join(".config/caelestia/hyprmod-overrides.json");
+    let Ok(bytes) = std::fs::read(path) else { return Overrides::default() };
+    saved_overrides(&bytes).or_else(|| ask("overrides")).unwrap_or_default()
+}
+
+/// Read ordinary files directly. Let the helper salvage the valid rows
+/// from an older or partially incompatible file using its own rules.
+fn saved_overrides(bytes: &[u8]) -> Option<Overrides> {
+    let state: Overrides = serde_json::from_slice(bytes).ok()?;
+    let scalar = |v: &Value| matches!(v, Value::Bool(_) | Value::Number(_) | Value::String(_));
+    if !state.options.values().all(scalar) {
+        return None;
+    }
+    for spec in state.monitors.values() {
+        if !spec.as_object()?.values().all(|v| scalar(v) && v != "") {
+            return None;
+        }
+    }
+    Some(state)
 }
 
 pub fn set_option(name: &str, value: &str) -> Result<(), String> {
@@ -94,8 +124,9 @@ pub fn add_bind(combo: &str, kind: &str, value: &str) -> Result<(), String> {
     tell(&["add-bind", combo, kind, value])
 }
 
-pub fn remove_bind(index: usize) -> Result<(), String> {
-    tell(&["del-bind", &index.to_string()])
+pub fn remove_bind(index: usize, expected: &Bind) -> Result<(), String> {
+    let row = serde_json::to_string(expected).map_err(|error| error.to_string())?;
+    tell(&["del-bind", &index.to_string(), &row])
 }
 
 /// `spec` is the monitor's mode, position and scale, as a JSON object.
@@ -130,6 +161,22 @@ mod tests {
                 .unwrap();
         assert_eq!(option.min, None);
         assert_eq!(option.description, "");
+    }
+
+    #[test]
+    fn only_ordinary_files_can_skip_normalization() {
+        let old = br#"{"binds":[{"combo":"SUPER + L","kind":"exec","value":"lock"}]}"#;
+        let saved = saved_overrides(old).unwrap();
+        assert!(saved.binds[0].flags.is_empty());
+        for bad in [
+            r#"{"binds":[{"combo":"SUPER + L","kind":"exec"}]}"#,
+            r#"{"options":{"bad":null}}"#,
+            r#"{"monitors":{"A":"auto"}}"#,
+            r#"{"monitors":{"A":{"mode":""}}}"#,
+            r#"{"primary":42}"#,
+        ] {
+            assert!(saved_overrides(bad.as_bytes()).is_none(), "{bad}");
+        }
     }
 
     #[test]

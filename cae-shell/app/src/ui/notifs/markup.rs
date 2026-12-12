@@ -9,6 +9,8 @@
 //! and `<a>` are honoured, `<br>` is a line break, and every other tag is
 //! dropped with its text kept.
 
+use gpui::SharedString;
+
 /// A stretch of a body that is all styled the same way.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Run {
@@ -18,7 +20,7 @@ pub struct Run {
     pub underline: bool,
     /// Where it leads, when it is a link of a kind a notification has any
     /// business containing. Empty otherwise.
-    pub href: String,
+    pub href: SharedString,
 }
 
 /// How deep in each kind of styling the text currently is. Counted rather
@@ -28,7 +30,7 @@ struct Style {
     bold: usize,
     italic: usize,
     underline: usize,
-    links: Vec<String>,
+    links: Vec<SharedString>,
 }
 
 /// One tag, as far as this cares about it.
@@ -88,9 +90,9 @@ fn decode(text: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         let after = &rest[at + 1..];
-        let named = after.find(';').filter(|&end| {
-            end > 0 && after[..end].chars().all(|c| c.is_ascii_alphanumeric() || c == '#')
-        });
+        // Stop at the next delimiter, even if a later entity has a semicolon.
+        let named = after.find(|c: char| !c.is_ascii_alphanumeric() && c != '#')
+            .filter(|&end| end > 0 && after.as_bytes()[end] == b';');
         match named.and_then(|end| entity(&after[..end]).map(|decoded| (decoded, end))) {
             Some((decoded, end)) => {
                 out.push(decoded);
@@ -106,22 +108,28 @@ fn decode(text: &str) -> String {
     out
 }
 
-/// The address an `<a>` points at, if it is one worth following: a web page
-/// or a mail address, and nothing that runs.
-fn link(attributes: &str) -> String {
-    let lower = attributes.to_ascii_lowercase();
-    let Some(at) = lower.find("href") else { return String::new() };
-    let Some(value) = attributes[at + 4..].trim_start().strip_prefix('=') else { return String::new() };
+/// Only web and mail links can be offered or opened.
+pub(super) fn allowed(address: &str) -> bool {
+    ["https://", "http://", "mailto:"].iter().any(|scheme| {
+        address.get(..scheme.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+    })
+}
+
+/// A single destination can span many styled runs. Share its storage.
+fn link(attributes: &str) -> SharedString {
+    let Some(at) = attributes.as_bytes().windows(4).position(|name| name.eq_ignore_ascii_case(b"href")) else {
+        return SharedString::default();
+    };
+    let Some(value) = attributes[at + 4..].trim_start().strip_prefix('=') else { return SharedString::default() };
     let value = value.trim_start();
 
     let address = match value.chars().next() {
         Some(quote @ ('"' | '\'')) => value[1..].split(quote).next().unwrap_or_default(),
         _ => value.split(|c: char| c.is_whitespace() || c == '>').next().unwrap_or_default(),
     };
-    let address = decode(address).trim().to_string();
-    let lower = address.to_ascii_lowercase();
-    let followable = ["https://", "http://", "mailto:"].iter().any(|scheme| lower.starts_with(scheme));
-    if followable { address } else { String::new() }
+    let decoded = decode(address);
+    let address = decoded.trim();
+    if allowed(address) { address.into() } else { SharedString::default() }
 }
 
 pub fn runs(body: &str) -> Vec<Run> {
@@ -139,17 +147,17 @@ pub fn runs(body: &str) -> Vec<Run> {
         }
     };
 
-    let mut rest = body;
-    let mut plain_until = 0;
-    while let Some(at) = rest[plain_until..].find('<').map(|at| at + plain_until) {
-        let Some(tag) = tag(&rest[at..]) else {
-            // An angle bracket that opens nothing is a character like any other.
-            plain_until = at + 1;
-            continue;
-        };
-        push(&rest[..at], &style);
-        rest = &rest[at + tag.length..];
-        plain_until = 0;
+    // Every '<' after the final '>' is literal. Do not search that tail
+    // again for each unfinished tag.
+    let complete = &body[..body.rfind('>').map_or(0, |i| i + 1)];
+    let mut start = 0;
+    for (at, _) in complete.match_indices('<') {
+        if at < start {
+            continue; // Inside an earlier tag's attributes.
+        }
+        let Some(tag) = tag(&complete[at..]) else { continue };
+        push(&body[start..at], &style);
+        start = at + tag.length;
 
         let depth = |count: &mut usize| *count = if tag.closing { count.saturating_sub(1) } else { *count + 1 };
         match tag.name.as_str() {
@@ -162,7 +170,7 @@ pub fn runs(body: &str) -> Vec<Run> {
             _ => {}
         }
     }
-    push(rest, &style);
+    push(&body[start..], &style);
     out
 }
 
@@ -219,6 +227,18 @@ mod tests {
     fn entities_are_decoded_and_cannot_smuggle_a_tag_in() {
         assert_eq!(plain("a &amp; b &lt;i&gt; &#39;q&#x27; &unknown;"), "a & b <i> 'q' &unknown;");
         assert!(!runs("&lt;b&gt;not bold&lt;/b&gt;")[0].bold);
+    }
+
+    #[test]
+    fn unfinished_tags_and_entities_stay_literal_without_hiding_complete_ones() {
+        let tail = "<a &".repeat(8192);
+        let found = runs(&format!("<i>β &amp; <b>text</b>{tail}&#x1f642;"));
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].text, "β & ");
+        assert!(found[1].bold && found[1].italic);
+        assert_eq!(found[2].text, format!("{tail}🙂"));
+        assert!(found[2].italic && !found[2].bold);
+        assert_eq!(plain("<b title='<i'>x</b> &&amp; <b"), "x && <b");
     }
 
     #[test]

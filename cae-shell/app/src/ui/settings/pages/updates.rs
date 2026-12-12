@@ -45,21 +45,18 @@ impl Updates {
         })
         .detach();
     }
+}
 
-    /// The updater, in a terminal: it rebuilds what the release needs and
-    /// may ask for a password, and both are things to be watched rather than
-    /// done behind a button.
-    fn update(&mut self, cx: &mut Context<Self>) {
-        let terminal = self.reach.store.read(cx).terminal();
-        cx.background_spawn(async move {
-            let run = "cae; printf '\\nEnter closes this window. '; read -r _";
-            // In a scope of its own: the update ends by restarting the shell,
-            // and a terminal that was part of the shell's service went with it.
-            let argv: Vec<&str> = terminal.iter().map(String::as_str).chain(["sh", "-c", run]).collect();
-            cae_core::children::launch("cae-update", &argv);
-        })
-        .detach();
-    }
+/// Both entry points need an interactive terminal in its own scope.
+/// The updater may ask for a password and restarts the shell's service.
+pub(super) fn launch(reach: &Reach, cx: &mut gpui::App) {
+    let terminal = reach.store.read(cx).terminal();
+    cx.background_spawn(async move {
+        let run = "cae; printf '\\nEnter closes this window. '; read -r _";
+        let argv: Vec<&str> = terminal.iter().map(String::as_str).chain(["sh", "-c", run]).collect();
+        cae_core::children::launch("cae-update", &argv);
+    })
+    .detach();
 }
 
 impl Render for Updates {
@@ -93,7 +90,7 @@ impl Render for Updates {
                     </div>
                     <div class="flex flex-wrap items-center gap-[8px]">
                         {...behind.then(|| rsx! {
-                            <div base={button("download", "Update and restart", true)} id="update" onClick={cx.listener(|page, _, _, cx| page.update(cx))} />
+                            <div base={button("download", "Update and restart", true)} id="update" onClick={cx.listener(|page, _, _, cx| launch(&page.reach, cx))} />
                         })}
                         <div
                             base={button("refresh", "Check again", false)}

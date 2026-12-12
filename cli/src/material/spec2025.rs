@@ -9,6 +9,8 @@
 //! Roles this file does not define fall through to `spec2021`; the dispatch
 //! lives in `spec`.
 
+use std::cell::Cell;
+
 use super::dynamic::{colour, ContrastCurve, DeltaConstraint, DynamicColor, ToneDeltaPair, TonePolarity};
 use super::hct::Hct;
 use super::math::clamp_double;
@@ -17,21 +19,32 @@ use super::scheme::DynamicScheme;
 use super::spec;
 use super::variant::Variant;
 
-/// The most saturated tone this palette reaches, searching upward from black.
+/// The most saturated tone this palette reaches, searching downward from white.
 fn t_max_c(palette: TonalPalette, lower: f64, upper: f64, chroma_multiplier: f64) -> f64 {
-    let answer = best_tone_for_chroma(palette.hue, palette.chroma * chroma_multiplier, 100.0, true);
+    let answer = best_tone_for_chroma(palette.hue, palette.chroma * chroma_multiplier, true);
     clamp_double(lower, upper, answer)
 }
 
 /// The same search from the other end, which lands on a darker tone of the
 /// same hue.
 fn t_min_c(palette: TonalPalette, lower: f64, upper: f64) -> f64 {
-    let answer = best_tone_for_chroma(palette.hue, palette.chroma, 0.0, false);
+    let answer = best_tone_for_chroma(palette.hue, palette.chroma, false);
     clamp_double(lower, upper, answer)
 }
 
-fn best_tone_for_chroma(hue: f64, chroma: f64, tone: f64, by_decreasing_tone: bool) -> f64 {
-    let mut tone = tone;
+fn best_tone_for_chroma(hue: f64, chroma: f64, by_decreasing_tone: bool) -> f64 {
+    // Several adjacent roles search the same palette with different bounds.
+    // The bounds are applied by the caller, so reuse only the raw answer.
+    type Inputs = (u64, u64, bool);
+    thread_local! {
+        static LAST: Cell<Option<(Inputs, f64)>> = const { Cell::new(None) };
+    }
+    let inputs = (hue.to_bits(), chroma.to_bits(), by_decreasing_tone);
+    if let Some((_, answer)) = LAST.get().filter(|(previous, _)| *previous == inputs) {
+        return answer;
+    }
+
+    let mut tone = if by_decreasing_tone { 100.0 } else { 0.0 };
     let mut answer = tone;
     let mut best = Hct::from_hct(hue, chroma, answer);
     while best.chroma() < chroma {
@@ -45,6 +58,7 @@ fn best_tone_for_chroma(hue: f64, chroma: f64, tone: f64, by_decreasing_tone: bo
             answer = tone;
         }
     }
+    LAST.set(Some((inputs, answer)));
     answer
 }
 
@@ -1014,7 +1028,7 @@ pub fn background() -> DynamicColor {
 
 pub fn on_background() -> DynamicColor {
     let mut colour = on_surface().renamed("onBackground");
-    colour.tone = std::rc::Rc::new(|s| {
+    colour.tone = Some(|s| {
         if s.platform.is_phone() {
             spec::on_surface(s).get_tone(s)
         } else {

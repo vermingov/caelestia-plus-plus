@@ -6,6 +6,7 @@
 //! settings, open for a minute a month.
 
 use serde::Deserialize;
+use serde_json::Value;
 
 /// One program's sound, on its way to a sink.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,7 +32,24 @@ struct Listed {
     #[serde(default)]
     volume: std::collections::BTreeMap<String, Channel>,
     #[serde(default)]
-    properties: std::collections::BTreeMap<String, serde_json::Value>,
+    properties: Properties,
+}
+
+// PipeWire supplies many device and routing properties. Decode only the
+// display fields, tolerating non-string values on individual streams.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Properties {
+    #[serde(rename = "application.name")]
+    app: Value,
+    #[serde(rename = "node.name")]
+    node: Value,
+    #[serde(rename = "application.process.binary")]
+    binary: Value,
+    #[serde(rename = "media.name")]
+    media: Value,
+    #[serde(rename = "application.icon_name")]
+    icon: Value,
 }
 
 #[derive(Deserialize)]
@@ -45,8 +63,11 @@ const PLACEHOLDERS: [&str; 4] = ["Playback", "AudioStream", "audio stream", "pla
 
 fn parse(listing: &str) -> Vec<Stream> {
     let listed: Vec<Listed> = serde_json::from_str(listing).unwrap_or_default();
+    let text = |value| match value {
+        Value::String(text) if !text.is_empty() => Some(text),
+        _ => None,
+    };
     let streams = listed.into_iter().map(|stream| {
-        let said = |key: &str| stream.properties.get(key).and_then(|value| value.as_str()).unwrap_or_default().to_string();
         // The loudest channel is the level: it is what is heard, and the
         // level that is set is set on all of them.
         let level = stream
@@ -55,22 +76,20 @@ fn parse(listing: &str) -> Vec<Stream> {
             .filter_map(|channel| channel.value_percent.trim_end_matches('%').trim().parse::<i64>().ok())
             .max()
             .unwrap_or(0);
-        let name = [said("application.name"), said("node.name"), said("application.process.binary")]
-            .into_iter()
-            .find(|name| !name.is_empty())
-            .unwrap_or_else(|| "Unknown".to_string());
-        let playing = Some(said("media.name")).filter(|playing| !PLACEHOLDERS.contains(&playing.as_str()) && *playing != name);
+        let Properties { app, node, binary, media, icon } = stream.properties;
+        let name = [app, node, binary].into_iter().find_map(text).unwrap_or_else(|| "Unknown".to_string());
+        let playing = text(media).filter(|playing| !PLACEHOLDERS.contains(&playing.as_str()) && *playing != name);
         Stream {
             index: stream.index,
             name,
             playing: playing.unwrap_or_default(),
-            icon: said("application.icon_name"),
+            icon: text(icon).unwrap_or_default(),
             level,
             muted: stream.mute,
         }
     });
     let mut streams: Vec<Stream> = streams.collect();
-    streams.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.index.cmp(&b.index)));
+    streams.sort_by_cached_key(|stream| (stream.name.to_lowercase(), stream.index));
     streams
 }
 
@@ -111,6 +130,17 @@ mod tests {
         assert_eq!(streams[0].icon, "fluxer-canary");
         assert_eq!(streams[2].playing, "", "a placeholder is not a title");
         assert!(streams[2].muted);
+    }
+
+    #[test]
+    fn metadata_fallbacks_and_case_insensitive_ties_are_stable() {
+        let streams = parse(r#"[
+            {"index":8,"properties":{"application.name":"","node.name":"MPV","media.name":"MPV","device.details":{"ignored":[1,2,3]}}},
+            {"index":2,"properties":{"application.name":false,"application.process.binary":"mpv"}},
+            {"index":9}
+        ]"#);
+        assert_eq!(streams.iter().map(|s| (s.index, s.name.as_str())).collect::<Vec<_>>(), [(2, "mpv"), (8, "MPV"), (9, "Unknown")]);
+        assert!(streams[1].playing.is_empty());
     }
 
     #[test]

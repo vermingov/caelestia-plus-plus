@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 
+import { whenPointerLeaves } from "../leaving.js";
 import { clear, pointer, setDnd, shutCentre } from "./api.js";
 import Group from "./Group.vue";
 
@@ -47,30 +48,15 @@ function toggle(appName) {
 // not already on it would never be seen. And "gone" is asked of the
 // compositor, because leaving this surface's input region is not an event
 // the page receives.
-let watching = null;
-
+let stopWatching;
 onMounted(() => {
-    let entered = false;
-    let misses = 0;
-    watching = setInterval(async () => {
-        const position = await pointer();
-        const box = root.value?.getBoundingClientRect();
-        if (!position || !box) return;
-
-        const [x, y] = position;
-        const slack = 14;
-        const inside =
-            x >= box.left - slack && x <= box.right + slack && y >= box.top - slack && y <= box.bottom + slack;
-        if (inside) {
-            entered = true;
-            misses = 0;
-        } else if (entered && ++misses >= 3) {
-            shutCentre();
-        }
-    }, 200);
+    stopWatching = whenPointerLeaves(
+        () => [root.value?.getBoundingClientRect()],
+        shutCentre,
+        { locate: pointer, every: 200, slack: 14, requireEntry: true, misses: 3 }
+    );
 });
-
-onBeforeUnmount(() => clearInterval(watching));
+onBeforeUnmount(() => stopWatching?.());
 </script>
 
 <template>

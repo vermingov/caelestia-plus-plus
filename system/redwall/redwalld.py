@@ -129,47 +129,52 @@ def parse_packet(payload: bytes):
         return None
     version = payload[0] >> 4
     if version == 4:
-        ihl = (payload[0] & 0x0F) * 4
+        offset = (payload[0] & 0x0F) * 4
         proto = payload[9]
         saddr = socket.inet_ntop(socket.AF_INET, payload[12:16])
         daddr = socket.inet_ntop(socket.AF_INET, payload[16:20])
-        l4 = payload[ihl:]
     elif version == 6:
         proto = payload[6]  # next header; good enough for bare TCP/UDP SYNs
         saddr = socket.inet_ntop(socket.AF_INET6, payload[8:24])
         daddr = socket.inet_ntop(socket.AF_INET6, payload[24:40])
-        l4 = payload[40:]
+        offset = 40
     else:
         return None
-    if proto not in IPPROTO or len(l4) < 4:
+    if proto not in IPPROTO or len(payload) < offset + 4:
         return None
-    sport, dport = struct.unpack("!HH", l4[:4])
+    sport, dport = struct.unpack_from("!HH", payload, offset)
     return IPPROTO[proto], saddr, sport, daddr, dport
 
 
 # --------------------------------------------------------------------------- #
 # Attribution: local port -> inode -> pid -> exe                               #
 # --------------------------------------------------------------------------- #
-def _inode_by_local_port(proto: str, sport: int) -> int | None:
-    for fam in (proto, proto + "6"):
+def _net_sockets(proto: str):
+    """Yield (local port, inode) in kernel order, IPv4 before IPv6."""
+    for family in (proto, proto + "6"):
         try:
-            lines = Path(f"/proc/net/{fam}").read_text().splitlines()[1:]
+            with Path(f"/proc/net/{family}").open() as table:
+                next(table, None)  # header
+                for line in table:
+                    fields = line.split()
+                    if len(fields) < 10:
+                        continue
+                    try:
+                        port = int(fields[1].rsplit(":", 1)[1], 16)
+                    except (ValueError, IndexError):
+                        continue
+                    yield port, fields[9]
         except OSError:
             continue
-        for line in lines:
-            f = line.split()
-            if len(f) < 10:
-                continue
-            local = f[1]  # HEXADDR:HEXPORT
+
+
+def _inode_by_local_port(proto: str, sport: int) -> int | None:
+    for port, inode in _net_sockets(proto):
+        if port == sport:
             try:
-                port = int(local.rsplit(":", 1)[1], 16)
-            except (ValueError, IndexError):
-                continue
-            if port == sport:
-                try:
-                    return int(f[9])
-                except ValueError:
-                    return None
+                return int(inode)
+            except ValueError:
+                return None
     return None
 
 
@@ -330,22 +335,8 @@ class Redwall:
                 continue
         if not inodes:
             return []
-        conns = []
-        for proto, fam in (("tcp", "tcp"), ("tcp", "tcp6"), ("udp", "udp"), ("udp", "udp6")):
-            try:
-                lines = Path(f"/proc/net/{fam}").read_text().splitlines()[1:]
-            except OSError:
-                continue
-            for line in lines:
-                f = line.split()
-                if len(f) < 10 or f[9] not in inodes:
-                    continue
-                try:
-                    lport = int(f[1].rsplit(":", 1)[1], 16)
-                except (ValueError, IndexError):
-                    continue
-                conns.append((proto, lport))
-        return conns
+        return [(proto, port) for proto in ("tcp", "udp")
+                for port, inode in _net_sockets(proto) if inode in inodes]
 
     def _cut_connections(self, exe: str) -> None:
         """Tear down an app's live connections so a deny bites immediately."""

@@ -12,6 +12,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+mod wu;
+
+const MAX_COLOURS: usize = 256;
 const WHITE_POINT_D65: [f64; 3] = [95.047, 100.0, 108.883];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -27,15 +30,6 @@ impl Lab {
     fn delta_e(&self, other: &Lab) -> f64 {
         let (dl, da, db) = (self.l - other.l, self.a - other.a, self.b - other.b);
         dl * dl + da * da + db * db
-    }
-}
-
-fn linearized(component: i32) -> f64 {
-    let normalized = component as f64 / 255.0;
-    if normalized <= 0.040449936 {
-        normalized / 12.92 * 100.0
-    } else {
-        ((normalized + 0.055) / 1.055).powf(2.4) * 100.0
     }
 }
 
@@ -56,9 +50,11 @@ fn argb_from_rgb(red: i32, green: i32, blue: i32) -> u32 {
 }
 
 fn lab_from_int(argb: u32) -> Lab {
-    let red = linearized(((argb & 0x00ff_0000) >> 16) as i32);
-    let green = linearized(((argb & 0x0000_ff00) >> 8) as i32);
-    let blue = linearized((argb & 0x0000_00ff) as i32);
+    // Each distinct colour uses three of the same 256 channel values.
+    static LINEAR: std::sync::OnceLock<[f64; 256]> = std::sync::OnceLock::new();
+    let linear = LINEAR.get_or_init(|| std::array::from_fn(|i| super::colour::linearized(i as i64)));
+    let [_, r, g, b] = argb.to_be_bytes();
+    let (red, green, blue) = (linear[r as usize], linear[g as usize], linear[b as usize]);
     let x = 0.41233895 * red + 0.35762064 * green + 0.18051042 * blue;
     let y = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
     let z = 0.01932141 * red + 0.11916382 * green + 0.95034478 * blue;
@@ -146,386 +142,71 @@ impl GlibcRand {
     }
 }
 
-// ---- Wu ------------------------------------------------------------------
-
-const INDEX_BITS: usize = 5;
-const INDEX_COUNT: usize = (1 << INDEX_BITS) + 1;
-const TOTAL_SIZE: usize = INDEX_COUNT * INDEX_COUNT * INDEX_COUNT;
-const MAX_COLOURS: usize = 256;
-
-#[derive(Clone, Copy, Default)]
-struct Box3 {
-    r0: usize,
-    r1: usize,
-    g0: usize,
-    g1: usize,
-    b0: usize,
-    b1: usize,
-    vol: i64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Direction {
-    Red,
-    Green,
-    Blue,
-}
-
-fn index_of(r: usize, g: usize, b: usize) -> usize {
-    (r << (INDEX_BITS * 2)) + (r << (INDEX_BITS + 1)) + (g << INDEX_BITS) + r + g + b
-}
-
-struct Moments {
-    weights: Vec<i64>,
-    r: Vec<i64>,
-    g: Vec<i64>,
-    b: Vec<i64>,
-    squared: Vec<f64>,
-}
-
-impl Moments {
-    /// A 32-cube histogram of the image, then turned into 3D prefix sums so
-    /// any box's totals are eight lookups rather than a scan.
-    fn build(pixels: &[u32]) -> Moments {
-        let mut m = Moments {
-            weights: vec![0; TOTAL_SIZE],
-            r: vec![0; TOTAL_SIZE],
-            g: vec![0; TOTAL_SIZE],
-            b: vec![0; TOTAL_SIZE],
-            squared: vec![0.0; TOTAL_SIZE],
-        };
-
-        for pixel in pixels {
-            let red = ((pixel & 0x00ff_0000) >> 16) as i64;
-            let green = ((pixel & 0x0000_ff00) >> 8) as i64;
-            let blue = (pixel & 0x0000_00ff) as i64;
-            let bits_to_remove = 8 - INDEX_BITS;
-            let index = index_of(
-                (red as usize >> bits_to_remove) + 1,
-                (green as usize >> bits_to_remove) + 1,
-                (blue as usize >> bits_to_remove) + 1,
-            );
-            m.weights[index] += 1;
-            m.r[index] += red;
-            m.g[index] += green;
-            m.b[index] += blue;
-            m.squared[index] += (red * red + green * green + blue * blue) as f64;
-        }
-
-        for r in 1..INDEX_COUNT {
-            let mut area = [0i64; INDEX_COUNT];
-            let mut area_r = [0i64; INDEX_COUNT];
-            let mut area_g = [0i64; INDEX_COUNT];
-            let mut area_b = [0i64; INDEX_COUNT];
-            let mut area_2 = [0f64; INDEX_COUNT];
-            for g in 1..INDEX_COUNT {
-                let (mut line, mut line_r, mut line_g, mut line_b) = (0i64, 0i64, 0i64, 0i64);
-                let mut line_2 = 0f64;
-                for b in 1..INDEX_COUNT {
-                    let index = index_of(r, g, b);
-                    line += m.weights[index];
-                    line_r += m.r[index];
-                    line_g += m.g[index];
-                    line_b += m.b[index];
-                    line_2 += m.squared[index];
-
-                    area[b] += line;
-                    area_r[b] += line_r;
-                    area_g[b] += line_g;
-                    area_b[b] += line_b;
-                    area_2[b] += line_2;
-
-                    let previous = index_of(r - 1, g, b);
-                    m.weights[index] = m.weights[previous] + area[b];
-                    m.r[index] = m.r[previous] + area_r[b];
-                    m.g[index] = m.g[previous] + area_g[b];
-                    m.b[index] = m.b[previous] + area_b[b];
-                    m.squared[index] = m.squared[previous] + area_2[b];
-                }
-            }
-        }
-        m
-    }
-}
-
-fn top(cube: &Box3, direction: Direction, position: usize, moment: &[i64]) -> i64 {
-    match direction {
-        Direction::Red => {
-            moment[index_of(position, cube.g1, cube.b1)] - moment[index_of(position, cube.g1, cube.b0)]
-                - moment[index_of(position, cube.g0, cube.b1)]
-                + moment[index_of(position, cube.g0, cube.b0)]
-        }
-        Direction::Green => {
-            moment[index_of(cube.r1, position, cube.b1)] - moment[index_of(cube.r1, position, cube.b0)]
-                - moment[index_of(cube.r0, position, cube.b1)]
-                + moment[index_of(cube.r0, position, cube.b0)]
-        }
-        Direction::Blue => {
-            moment[index_of(cube.r1, cube.g1, position)] - moment[index_of(cube.r1, cube.g0, position)]
-                - moment[index_of(cube.r0, cube.g1, position)]
-                + moment[index_of(cube.r0, cube.g0, position)]
-        }
-    }
-}
-
-fn bottom(cube: &Box3, direction: Direction, moment: &[i64]) -> i64 {
-    match direction {
-        Direction::Red => {
-            -moment[index_of(cube.r0, cube.g1, cube.b1)] + moment[index_of(cube.r0, cube.g1, cube.b0)]
-                + moment[index_of(cube.r0, cube.g0, cube.b1)]
-                - moment[index_of(cube.r0, cube.g0, cube.b0)]
-        }
-        Direction::Green => {
-            -moment[index_of(cube.r1, cube.g0, cube.b1)] + moment[index_of(cube.r1, cube.g0, cube.b0)]
-                + moment[index_of(cube.r0, cube.g0, cube.b1)]
-                - moment[index_of(cube.r0, cube.g0, cube.b0)]
-        }
-        Direction::Blue => {
-            -moment[index_of(cube.r1, cube.g1, cube.b0)] + moment[index_of(cube.r1, cube.g0, cube.b0)]
-                + moment[index_of(cube.r0, cube.g1, cube.b0)]
-                - moment[index_of(cube.r0, cube.g0, cube.b0)]
-        }
-    }
-}
-
-fn volume(cube: &Box3, moment: &[i64]) -> i64 {
-    moment[index_of(cube.r1, cube.g1, cube.b1)] - moment[index_of(cube.r1, cube.g1, cube.b0)]
-        - moment[index_of(cube.r1, cube.g0, cube.b1)]
-        + moment[index_of(cube.r1, cube.g0, cube.b0)]
-        - moment[index_of(cube.r0, cube.g1, cube.b1)]
-        + moment[index_of(cube.r0, cube.g1, cube.b0)]
-        + moment[index_of(cube.r0, cube.g0, cube.b1)]
-        - moment[index_of(cube.r0, cube.g0, cube.b0)]
-}
-
-fn variance(cube: &Box3, m: &Moments) -> f64 {
-    let dr = volume(cube, &m.r) as f64;
-    let dg = volume(cube, &m.g) as f64;
-    let db = volume(cube, &m.b) as f64;
-    let s = &m.squared;
-    let xx = s[index_of(cube.r1, cube.g1, cube.b1)] - s[index_of(cube.r1, cube.g1, cube.b0)]
-        - s[index_of(cube.r1, cube.g0, cube.b1)]
-        + s[index_of(cube.r1, cube.g0, cube.b0)]
-        - s[index_of(cube.r0, cube.g1, cube.b1)]
-        + s[index_of(cube.r0, cube.g1, cube.b0)]
-        + s[index_of(cube.r0, cube.g0, cube.b1)]
-        - s[index_of(cube.r0, cube.g0, cube.b0)];
-    let hypotenuse = dr * dr + dg * dg + db * db;
-    xx - hypotenuse / volume(cube, &m.weights) as f64
-}
-
-/// The cut position along one axis that splits the box into the two halves
-/// with the most separated means.
-#[allow(clippy::too_many_arguments)]
-fn maximize(
-    cube: &Box3,
-    direction: Direction,
-    first: usize,
-    last: usize,
-    cut: &mut i64,
-    whole_w: i64,
-    whole_r: i64,
-    whole_g: i64,
-    whole_b: i64,
-    m: &Moments,
-) -> f64 {
-    let bottom_r = bottom(cube, direction, &m.r);
-    let bottom_g = bottom(cube, direction, &m.g);
-    let bottom_b = bottom(cube, direction, &m.b);
-    let bottom_w = bottom(cube, direction, &m.weights);
-
-    let mut max = 0.0f64;
-    *cut = -1;
-
-    for i in first..last {
-        let mut half_r = bottom_r + top(cube, direction, i, &m.r);
-        let mut half_g = bottom_g + top(cube, direction, i, &m.g);
-        let mut half_b = bottom_b + top(cube, direction, i, &m.b);
-        let mut half_w = bottom_w + top(cube, direction, i, &m.weights);
-        if half_w == 0 {
-            continue;
-        }
-        let mut temp = (half_r as f64 * half_r as f64
-            + half_g as f64 * half_g as f64
-            + half_b as f64 * half_b as f64)
-            / half_w as f64;
-
-        half_r = whole_r - half_r;
-        half_g = whole_g - half_g;
-        half_b = whole_b - half_b;
-        half_w = whole_w - half_w;
-        if half_w == 0 {
-            continue;
-        }
-        temp += (half_r as f64 * half_r as f64
-            + half_g as f64 * half_g as f64
-            + half_b as f64 * half_b as f64)
-            / half_w as f64;
-
-        if temp > max {
-            max = temp;
-            *cut = i as i64;
-        }
-    }
-    max
-}
-
-fn cut(box1: &mut Box3, box2: &mut Box3, m: &Moments) -> bool {
-    let whole_r = volume(box1, &m.r);
-    let whole_g = volume(box1, &m.g);
-    let whole_b = volume(box1, &m.b);
-    let whole_w = volume(box1, &m.weights);
-
-    let (mut cut_r, mut cut_g, mut cut_b) = (0i64, 0i64, 0i64);
-    let max_r = maximize(box1, Direction::Red, box1.r0 + 1, box1.r1, &mut cut_r, whole_w, whole_r, whole_g, whole_b, m);
-    let max_g = maximize(box1, Direction::Green, box1.g0 + 1, box1.g1, &mut cut_g, whole_w, whole_r, whole_g, whole_b, m);
-    let max_b = maximize(box1, Direction::Blue, box1.b0 + 1, box1.b1, &mut cut_b, whole_w, whole_r, whole_g, whole_b, m);
-
-    let direction = if max_r >= max_g && max_r >= max_b {
-        if cut_r < 0 {
-            return false;
-        }
-        Direction::Red
-    } else if max_g >= max_r && max_g >= max_b {
-        Direction::Green
-    } else {
-        Direction::Blue
-    };
-
-    box2.r1 = box1.r1;
-    box2.g1 = box1.g1;
-    box2.b1 = box1.b1;
-
-    match direction {
-        Direction::Red => {
-            box1.r1 = cut_r as usize;
-            box2.r0 = cut_r as usize;
-            box2.g0 = box1.g0;
-            box2.b0 = box1.b0;
-        }
-        Direction::Green => {
-            box2.r0 = box1.r0;
-            box1.g1 = cut_g as usize;
-            box2.g0 = cut_g as usize;
-            box2.b0 = box1.b0;
-        }
-        Direction::Blue => {
-            box2.r0 = box1.r0;
-            box2.g0 = box1.g0;
-            box1.b1 = cut_b as usize;
-            box2.b0 = cut_b as usize;
-        }
-    }
-
-    box1.vol = ((box1.r1 - box1.r0) * (box1.g1 - box1.g0) * (box1.b1 - box1.b0)) as i64;
-    box2.vol = ((box2.r1 - box2.r0) * (box2.g1 - box2.g0) * (box2.b1 - box2.b0)) as i64;
-    true
-}
-
-/// Wu's algorithm: repeatedly split whichever box holds the most variance,
-/// then take each box's average colour.
-pub fn quantize_wu(pixels: &[u32], max_colours: usize) -> Vec<u32> {
-    if max_colours == 0 || max_colours > 256 || pixels.is_empty() {
-        return Vec::new();
-    }
-
-    let m = Moments::build(pixels);
-    let mut cubes = vec![Box3::default(); MAX_COLOURS];
-    cubes[0].r1 = INDEX_COUNT - 1;
-    cubes[0].g1 = INDEX_COUNT - 1;
-    cubes[0].b1 = INDEX_COUNT - 1;
-
-    let mut volume_variance = vec![0.0f64; MAX_COLOURS];
-    let mut max_colours = max_colours;
-    let mut next = 0usize;
-    let mut i = 1usize;
-    while i < max_colours {
-        let (left, right) = cubes.split_at_mut(i.max(next + 1));
-        let (a, b) = if next < i {
-            (&mut left[next], &mut right[0])
-        } else {
-            unreachable!("the box being split always comes before the new one")
-        };
-        if cut(a, b, &m) {
-            volume_variance[next] = if cubes[next].vol > 1 { variance(&cubes[next], &m) } else { 0.0 };
-            volume_variance[i] = if cubes[i].vol > 1 { variance(&cubes[i], &m) } else { 0.0 };
-        } else {
-            volume_variance[next] = 0.0;
-            i -= 1;
-        }
-
-        next = 0;
-        let mut temp = volume_variance[0];
-        for j in 1..=i {
-            if volume_variance[j] > temp {
-                temp = volume_variance[j];
-                next = j;
-            }
-        }
-        if temp <= 0.0 {
-            max_colours = i + 1;
-            break;
-        }
-        i += 1;
-    }
-
-    let mut out = Vec::new();
-    for cube in cubes.iter().take(max_colours) {
-        let weight = volume(cube, &m.weights);
-        if weight > 0 {
-            let red = (volume(cube, &m.r) / weight) as i32;
-            let green = (volume(cube, &m.g) / weight) as i32;
-            let blue = (volume(cube, &m.b) / weight) as i32;
-            out.push(argb_from_rgb(red, green, blue));
-        }
-    }
-    out
-}
-
-// ---- Wsmeans -------------------------------------------------------------
-
 const MAX_ITERATIONS: usize = 100;
-const MIN_DELTA_E: f64 = 3.0;
+// The reference truncates the improvement to an integer before comparing
+// it with 3, so a move needs at least four units of Lab distance.
+const MIN_IMPROVEMENT: f64 = 4.0;
+
+fn next_cluster(point: Lab, current: usize, clusters: &[Lab], distances: &[f64]) -> usize {
+    let previous = point.delta_e(&clusters[current]);
+    // Even an exact match cannot save four units below this squared distance.
+    if previous < MIN_IMPROVEMENT * MIN_IMPROVEMENT {
+        return current;
+    }
+
+    let mut best = previous;
+    let mut next = current;
+    for (j, (&between, cluster)) in distances.iter().zip(clusters).enumerate() {
+        // A centre at least twice as far from the current centre cannot win.
+        if between >= 4.0 * previous {
+            continue;
+        }
+        let distance = point.delta_e(cluster);
+        if distance < best {
+            best = distance;
+            next = j;
+        }
+    }
+    if next != current && previous.sqrt() - best.sqrt() >= MIN_IMPROVEMENT {
+        next
+    } else {
+        current
+    }
+}
 
 /// Weighted k-means in Lab, started from Wu's palette. Colours only move
 /// cluster when the move is big enough to see, which is what stops it
 /// oscillating between near-identical centres.
-pub fn quantize_wsmeans(
-    input_pixels: &[u32],
-    starting_clusters: &[u32],
-    max_colours: usize,
-) -> BTreeMap<u32, u32> {
-    if max_colours == 0 || input_pixels.is_empty() {
+fn quantize_wsmeans(input_pixels: &[u32], starting_clusters: &[u32]) -> BTreeMap<u32, u32> {
+    if starting_clusters.is_empty() || input_pixels.is_empty() {
         return BTreeMap::new();
     }
-    let max_colours = max_colours.min(256);
 
-    let mut pixel_to_count: HashMap<u32, i32> = HashMap::new();
-    let mut pixels: Vec<u32> = Vec::new();
-    let mut points: Vec<Lab> = Vec::new();
-    for pixel in input_pixels {
-        match pixel_to_count.get_mut(pixel) {
-            Some(count) => *count += 1,
-            None => {
-                pixels.push(*pixel);
-                points.push(lab_from_int(*pixel));
-                pixel_to_count.insert(*pixel, 1);
-            }
-        }
+    // Keep points in first-seen order for the seeded cluster assignments.
+    // Once indexed, every iteration can read populations without hashing.
+    let mut indices = HashMap::new();
+    let mut points = Vec::new();
+    let mut counts = Vec::new();
+    for &pixel in input_pixels {
+        let index = indices.entry(pixel).or_insert_with(|| {
+            // The input key is u32, so every distinct index fits in u32.
+            let index = points.len() as u32;
+            points.push(lab_from_int(pixel));
+            counts.push(0i32);
+            index
+        });
+        counts[*index as usize] += 1;
     }
+    drop(indices);
 
-    let mut cluster_count = max_colours.min(points.len());
-    if !starting_clusters.is_empty() {
-        cluster_count = cluster_count.min(starting_clusters.len());
-    }
-
+    let cluster_count = starting_clusters.len().min(points.len());
     let mut clusters: Vec<Lab> = starting_clusters.iter().map(|c| lab_from_int(*c)).collect();
 
     let mut rng = GlibcRand::new(42688);
     let mut cluster_indices: Vec<usize> =
         (0..points.len()).map(|_| (rng.next() as usize) % cluster_count).collect();
 
-    let mut pixel_count_sums = [0i32; 256];
+    let mut pixel_count_sums = [0i32; MAX_COLOURS];
     let mut distances = vec![vec![0.0f64; cluster_count]; cluster_count];
 
     for iteration in 0..MAX_ITERATIONS {
@@ -539,37 +220,11 @@ pub fn quantize_wsmeans(
         }
 
         let mut colour_moved = false;
-        for i in 0..points.len() {
-            let point = points[i];
-            let previous_cluster_index = cluster_indices[i];
-            let previous_distance = point.delta_e(&clusters[previous_cluster_index]);
-            let mut minimum_distance = previous_distance;
-            let mut new_cluster_index: i32 = -1;
-
-            for j in 0..cluster_count {
-                // Clusters further from the current one than twice the
-                // current distance cannot win, so they are never measured.
-                if distances[previous_cluster_index][j] >= 4.0 * previous_distance {
-                    continue;
-                }
-                let distance = point.delta_e(&clusters[j]);
-                if distance < minimum_distance {
-                    minimum_distance = distance;
-                    new_cluster_index = j as i32;
-                }
-            }
-            if new_cluster_index != -1 {
-                // The C++ calls a bare `abs` on a double with <cstdlib> in
-                // scope, which picks the *integer* overload and truncates the
-                // difference. So the threshold is really "four or more", not
-                // "more than three". Reproduced, not fixed: it decides which
-                // cluster a colour lands in.
-                let change = (minimum_distance.sqrt() - previous_distance.sqrt()).abs();
-                let change = change.trunc();
-                if change > MIN_DELTA_E {
-                    colour_moved = true;
-                    cluster_indices[i] = new_cluster_index as usize;
-                }
+        for (&point, index) in points.iter().zip(&mut cluster_indices) {
+            let next = next_cluster(point, *index, &clusters, &distances[*index]);
+            if next != *index {
+                colour_moved = true;
+                *index = next;
             }
         }
 
@@ -577,9 +232,9 @@ pub fn quantize_wsmeans(
             break;
         }
 
-        let mut sum_l = [0.0f64; 256];
-        let mut sum_a = [0.0f64; 256];
-        let mut sum_b = [0.0f64; 256];
+        let mut sum_l = [0.0f64; MAX_COLOURS];
+        let mut sum_a = [0.0f64; MAX_COLOURS];
+        let mut sum_b = [0.0f64; MAX_COLOURS];
         for sum in pixel_count_sums.iter_mut().take(cluster_count) {
             *sum = 0;
         }
@@ -587,7 +242,7 @@ pub fn quantize_wsmeans(
         for i in 0..points.len() {
             let index = cluster_indices[i];
             let point = points[i];
-            let count = pixel_to_count[&pixels[i]];
+            let count = counts[i];
             pixel_count_sums[index] += count;
             sum_l[index] += point.l * count as f64;
             sum_a[index] += point.a * count as f64;
@@ -609,20 +264,12 @@ pub fn quantize_wsmeans(
     }
 
     let mut colour_to_count: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut swatches: Vec<(u32, i32)> = Vec::new();
     for i in 0..cluster_count {
-        let colour = int_from_lab(clusters[i]);
         let count = pixel_count_sums[i];
-        if count == 0 {
-            continue;
+        if count > 0 {
+            let colour = int_from_lab(clusters[i]);
+            *colour_to_count.entry(colour).or_default() += count as u32;
         }
-        match swatches.iter_mut().find(|(argb, _)| *argb == colour) {
-            Some(swatch) => swatch.1 += count,
-            None => swatches.push((colour, count)),
-        }
-    }
-    for (colour, count) in swatches {
-        colour_to_count.insert(colour, count as u32);
     }
     colour_to_count
 }
@@ -630,9 +277,8 @@ pub fn quantize_wsmeans(
 /// The whole thing: an image's pixels to at most `max_colours` with a
 /// population each.
 pub fn quantize_celebi(pixels: &[u32], max_colours: usize) -> BTreeMap<u32, u32> {
-    let max_colours = max_colours.min(256);
-    let wu = quantize_wu(pixels, max_colours);
-    quantize_wsmeans(pixels, &wu, max_colours)
+    let seeds = wu::quantize(pixels, max_colours.min(MAX_COLOURS));
+    quantize_wsmeans(pixels, &seeds)
 }
 
 /// The pixels of a decoded image, in the order the quantizer wants them:
@@ -664,6 +310,23 @@ mod tests {
     }
 
     #[test]
+    fn a_move_requires_four_units_of_improvement() {
+        let choose = |current, candidate| {
+            let clusters = [current, candidate].map(|l| Lab {
+                l,
+                ..Lab::default()
+            });
+            let row = clusters.map(|other| clusters[0].delta_e(&other));
+            next_cluster(Lab::default(), 0, &clusters, &row)
+        };
+        assert_eq!(choose(4.0_f64.next_down(), 0.0), 0);
+        assert_eq!(choose(4.0, 0.0), 1);
+        assert_eq!(choose(4.0_f64.next_up(), 0.0), 1);
+        assert_eq!(choose(5.0, 1.125), 0);
+        assert_eq!(choose(5.0, 1.0), 1);
+    }
+
+    #[test]
     fn a_single_colour_quantises_to_itself() {
         let pixels = vec![0x0042_85f4u32; 500];
         let result = quantize_celebi(&pixels, 128);
@@ -671,6 +334,13 @@ mod tests {
         let (colour, count) = result.iter().next().unwrap();
         assert_eq!(*colour & 0x00ff_ffff, 0x0042_85f4);
         assert_eq!(*count, 500);
+    }
+
+    #[test]
+    fn interleaved_pixels_keep_their_populations() {
+        let (red, blue) = (0xffff0000, 0xff0000ff);
+        let result = quantize_celebi(&[red, blue, red, blue, red], 2);
+        assert_eq!(result, BTreeMap::from([(red, 3), (blue, 2)]));
     }
 
     #[test]

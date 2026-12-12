@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use cae_core::{hypr, logo};
 use gpui::{
-    App, FontWeight, IntoElement, ScrollWheelEvent, Styled, Window, div,
+    App, FontWeight, IntoElement, ScrollWheelEvent, SharedString, Styled, Window, div,
     prelude::*, px,
 };
 
@@ -70,48 +70,76 @@ impl Marker {
 /// One pip, as drawn.
 struct Pip {
     id: i64,
-    label: String,
+    label: SharedString,
     occupied: bool,
     focused: bool,
-    windows: i64,
+    count: Option<SharedString>,
 }
 
-/// The group of pips the focused workspace falls in: 1–5, then 6–10, and so
-/// on. A fixed group that pages, rather than a row whose length changes under
-/// the pointer every time a workspace empties.
-fn pips(workspaces: &[&hypr::Workspace], options: &logo::BarConfig) -> (Vec<Pip>, usize) {
-    let shown = options.shown.max(1);
-    let focused = workspaces.iter().find(|w| w.focused).map_or(1, |w| w.id);
-    let offset = (focused - 1).div_euclid(shown) * shown;
+const SLOTS: usize = logo::BarConfig::MAX_SHOWN as usize;
 
-    let pips = (0..shown)
-        .map(|index| {
-            let id = offset + index + 1;
-            let workspace = workspaces.iter().find(|w| w.id == id);
-            let windows = workspace.map_or(0, |w| w.windows);
-            let occupied = windows > 0;
-            let is_focused = id == focused;
+/// One page per strip. The strip resets it on configuration changes.
+/// Animation frames reuse the same labels and counts until the page changes.
+#[derive(Default)]
+pub(super) struct Page {
+    pips: Vec<Pip>,
+    focused: usize,
+    windows: [i64; SLOTS],
+}
 
-            // The config can put a character in place of the number: one for
-            // every pip, and separate ones for the occupied and focused.
+impl Page {
+    pub fn update(&mut self, workspaces: &[hypr::Workspace], output: &str, options: &logo::BarConfig) -> bool {
+        // A shell-generated output name may match no monitor. In that case
+        // keep the global workspace row, even with per-monitor paging on.
+        let local = options.per_monitor && workspaces.iter().any(|w| w.monitor == output);
+        let visible = workspaces.iter().filter(|w| !local || w.monitor == output);
+        let focused = visible.clone().find(|w| w.focused).map_or(1, |w| w.id);
+        let shown = options.shown.clamp(1, logo::BarConfig::MAX_SHOWN);
+        let slot = focused.wrapping_sub(1).rem_euclid(shown) as usize;
+        let first = focused.wrapping_sub(slot as i64);
+
+        // Walk backwards so the first entry still wins for duplicate ids.
+        let mut windows = [0; SLOTS];
+        for workspace in visible.rev() {
+            let index = workspace.id.wrapping_sub(first);
+            if (0..shown).contains(&index) {
+                windows[index as usize] = if options.show_windows {
+                    workspace.windows.max(0)
+                } else {
+                    i64::from(workspace.windows > 0)
+                };
+            }
+        }
+        if self.focused == slot && self.windows == windows
+            && self.pips.len() == shown as usize && self.pips[slot].id == focused
+        {
+            return false;
+        }
+        self.focused = slot;
+        self.windows = windows;
+        self.pips.clear();
+        self.pips.extend(windows[..shown as usize].iter().enumerate().map(|(index, &n)| {
+            let id = first.wrapping_add(index as i64);
+            let focused = index == slot;
+            let occupied = n > 0;
             let label = [
-                (is_focused, &options.active_label),
+                (focused, &options.active_label),
                 (occupied, &options.occupied_label),
                 (true, &options.label),
             ]
             .into_iter()
             .find(|(applies, label)| *applies && !label.is_empty())
-            .map_or_else(|| id.to_string(), |(_, label)| label.clone());
-
-            Pip { id, label, occupied, focused: is_focused, windows }
-        })
-        .collect();
-
-    (pips, (focused - 1 - offset).max(0) as usize)
+            .map_or_else(|| SharedString::from(id.to_string()), |(_, label)| SharedString::from(label));
+            let count = (options.show_windows && occupied).then(|| SharedString::from(n.to_string()));
+            Pip { id, label, occupied, focused, count }
+        }));
+        true
+    }
 }
 
-pub fn row(workspaces: &[&hypr::Workspace], options: &logo::BarConfig, marker: &mut Marker, window: &mut Window) -> impl IntoElement + use<> {
-    let (pips, focused) = pips(workspaces, options);
+pub fn row(page: &Page, options: &logo::BarConfig, marker: &mut Marker, window: &mut Window) -> impl IntoElement + use<> {
+    let pips = &page.pips;
+    let focused = page.focused;
     marker.step(focused, options.active_trail, ease::reduced(), Instant::now());
     if marker.flight.is_some() {
         window.request_animation_frame();
@@ -135,8 +163,6 @@ pub fn row(workspaces: &[&hypr::Workspace], options: &logo::BarConfig, marker: &
         }
     });
 
-    let show_windows = options.show_windows;
-
     rsx! {
         <div
             id="workspaces"
@@ -154,7 +180,7 @@ pub fn row(workspaces: &[&hypr::Workspace], options: &logo::BarConfig, marker: &
             {...occupied_run}
             <div class="absolute h-[20px]" top={px(3.)} left={px(left)} w={px(right - left)} rounded={px(6.)} bg={theme::accent()} />
             {for pip in pips {
-                {number(pip, show_windows)}
+                {number(pip)}
             }}
         </div>
     }
@@ -162,7 +188,7 @@ pub fn row(workspaces: &[&hypr::Workspace], options: &logo::BarConfig, marker: &
 
 /// One workspace's number, and how many windows are on it when the config
 /// asks for that.
-fn number(pip: Pip, show_windows: bool) -> impl IntoElement {
+fn number(pip: &Pip) -> impl IntoElement + use<> {
     let id = pip.id;
     let colour = match (pip.focused, pip.occupied) {
         (true, _) => theme::on_accent(),
@@ -183,8 +209,8 @@ fn number(pip: Pip, show_windows: bool) -> impl IntoElement {
             when={(!pip.focused, |pip| pip.hover(|style| style.bg(theme::white(0.08)).text_color(theme::text())))}
             onClick={move |_, _, cx| actions::focus_workspace(cx, id)}
         >
-            {pip.label}
-            {...(show_windows && pip.windows > 0).then(|| rsx! {
+            {pip.label.clone()}
+            {...pip.count.as_ref().map(|count| rsx! {
                 <div
                     class="absolute"
                     right={px(1.)}
@@ -193,7 +219,7 @@ fn number(pip: Pip, show_windows: bool) -> impl IntoElement {
                     line_height={px(8.)}
                     opacity={0.65}
                 >
-                    {pip.windows.to_string()}
+                    {count.clone()}
                 </div>
             })}
         </div>
@@ -208,17 +234,44 @@ mod tests {
     fn workspace_labels_and_marker_follow_the_same_page() {
         let occupied = hypr::Workspace { id: 6, windows: 2, ..Default::default() };
         let focused = hypr::Workspace { id: 9, windows: 1, focused: true, ..Default::default() };
-        let options = logo::BarConfig { occupied_label: "+".into(), active_label: "*".into(), ..Default::default() };
-        let (shown, slot) = pips(&[&occupied, &focused], &options);
+        let options = logo::BarConfig { show_windows: true, occupied_label: "+".into(), active_label: "*".into(), ..Default::default() };
+        let mut page = Page::default();
+        let id = focused.id;
+        assert!(page.update(&[occupied, focused], "", &options));
+        let (shown, slot) = (&page.pips, page.focused);
         assert_eq!(shown.iter().map(|pip| pip.label.as_str()).collect::<Vec<_>>(), ["+", "7", "8", "*", "10"]);
-        assert_eq!(shown[slot].id, focused.id);
+        assert_eq!(shown[slot].id, id);
         assert!(shown[slot].focused);
-        assert_eq!(shown[0].windows, 2);
+        assert_eq!(shown[0].count.as_deref(), Some("2"));
 
         let mut marker = Marker::default();
         marker.step(slot, true, false, Instant::now());
         assert_eq!(marker.edges.0, INSET + 3. * PITCH);
         assert!(marker.flight.is_none());
+    }
+
+    #[test]
+    fn other_screens_hidden_counts_and_off_page_changes_do_not_move_the_row() {
+        let mut workspaces = [
+            hypr::Workspace { id: 2, monitor: "left".into(), windows: 1, focused: true, ..Default::default() },
+            hypr::Workspace { id: 8, monitor: "right".into(), windows: 2, focused: true, ..Default::default() },
+            hypr::Workspace { id: 10, monitor: "right".into(), ..Default::default() },
+        ];
+        let options = logo::BarConfig { per_monitor: true, ..Default::default() };
+        let mut page = Page::default();
+        assert!(page.update(&workspaces, "right", &options));
+        assert_eq!(page.pips[page.focused].id, 8);
+        workspaces[0].windows = 0;
+        workspaces[1].windows = 3;
+        assert!(!page.update(&workspaces, "right", &options));
+        workspaces[2].id = 11;
+        workspaces[2].windows = 4;
+        assert!(!page.update(&workspaces, "right", &options));
+        workspaces[1].windows = 0;
+        assert!(page.update(&workspaces, "right", &options));
+        assert!(!page.pips[page.focused].occupied);
+        assert!(page.update(&workspaces, "unknown", &options));
+        assert_eq!(page.pips[page.focused].id, 2);
     }
 
     #[test]

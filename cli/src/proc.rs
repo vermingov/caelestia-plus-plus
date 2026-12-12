@@ -20,7 +20,7 @@ pub fn capture_text(program: &str, args: &[&str]) -> Option<String> {
 
 /// Feed `input` to a command and collect what it writes back. Used for every
 /// `x | fuzzel | y` shape the picker subcommands are built from.
-pub fn pipe(program: &str, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+pub fn pipe(program: &str, args: &[&str], input: impl AsRef<[u8]>) -> Option<Vec<u8>> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -30,7 +30,9 @@ pub fn pipe(program: &str, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
         .ok()?;
     // Written before the wait: a program that reads its input to the end
     // never exits while we are still holding the pipe open.
-    child.stdin.take()?.write_all(input).ok()?;
+    child.stdin.take()?.write_all(input.as_ref()).ok()?;
+    // Release an owned list before the user spends time choosing an entry.
+    drop(input);
     let out = child.wait_with_output().ok()?;
     out.status.success().then_some(out.stdout)
 }

@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use cae_core::battery::{Say, Settings, Watch};
+use cae_core::battery::{Say, Watch};
 use cae_core::{session, tell};
 use gpui::{App, AppContext, Context, Entity, Global};
 
@@ -25,7 +25,6 @@ const GRACE: Duration = Duration::from_secs(5);
 
 struct Watcher {
     feeds: Feeds,
-    settings: Settings,
     watch: Watch,
 }
 
@@ -39,11 +38,7 @@ impl Global for Kept {}
 pub fn keep(cx: &mut App, feeds: &Feeds) {
     let watcher = cx.new(|cx: &mut Context<Watcher>| {
         cx.observe(&feeds.system, |watcher: &mut Watcher, _, cx| watcher.read(cx)).detach();
-        cx.observe(&feeds.settings, |watcher: &mut Watcher, _, _| {
-            watcher.settings = Settings::read();
-        })
-        .detach();
-        Watcher { feeds: feeds.clone(), settings: Settings::read(), watch: Watch::default() }
+        Watcher { feeds: feeds.clone(), watch: Watch::default() }
     });
     cx.set_global(Kept(watcher));
 }
@@ -53,8 +48,9 @@ impl Watcher {
         if !ours::is_ours(PIECE, cx) {
             return;
         }
-        let battery = self.feeds.system.read(cx).value.battery.clone();
-        for say in self.watch.reading(battery.as_ref(), &self.settings) {
+        let battery = self.feeds.system.read(cx).value.battery.as_ref();
+        let settings = &self.feeds.settings.read(cx).value.battery;
+        for say in self.watch.reading(battery, settings) {
             match say {
                 Say::Warn(level) => {
                     let how = if level.critical { tell::How::Warned } else { tell::How::Said };

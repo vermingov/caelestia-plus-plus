@@ -7,10 +7,15 @@
 //! or is worked out while drawing is an attribute, which becomes the builder
 //! call of the same name.
 
+use std::ops::Range;
+
+use gpui::{Pixels, px};
+
 pub mod bar;
 pub mod controls;
 pub mod dashboard;
 pub mod dial;
+mod drawer;
 pub mod eggs;
 pub mod features;
 pub mod field;
@@ -32,6 +37,21 @@ pub mod settings;
 pub mod slider;
 pub mod surface;
 pub mod utilities;
+mod wifi;
+
+/// Fixed-height rows and fixed-width previews share the same scrolling
+/// calculation. Keep one item on either side ready for the next frame.
+pub(crate) fn visible_items(count: usize, stride: Pixels, viewport: Pixels, offset: Pixels, reveal: Option<usize>) -> (Pixels, Range<usize>) {
+    let mut start = -offset;
+    if let Some(index) = reveal {
+        let item = stride * index as f32;
+        start = start.min(item).max(item + stride - viewport);
+    }
+    start = start.min(stride * count as f32 - viewport).max(px(0.));
+    let first = ((start / stride).floor() as usize).saturating_sub(1);
+    let end = (((start + viewport) / stride).ceil() as usize + 1).min(count);
+    (-start, first..end)
+}
 
 /// Short-lived views watch feeds that can stay quiet for the rest of the
 /// session. Unsubscribe when the view goes away instead of leaving a weak
@@ -41,21 +61,54 @@ fn redraw_on<T: 'static, U: 'static>(cx: &mut gpui::Context<T>, feed: &gpui::Ent
     cx.on_release(move |_, _| drop(subscription)).detach();
 }
 
-/// A short-lived view may only show one bit of a fast-moving feed.
-fn redraw_when<T: 'static, U: 'static, V: PartialEq + 'static>(
+fn replace_if_changed<V: PartialEq>(current: &mut V, next: V) -> bool {
+    if *current == next {
+        return false;
+    }
+    *current = next;
+    true
+}
+
+/// GPUI tracks every entity read during render. Keep the displayed value
+/// on the view so an unrelated change to the source won't invalidate it.
+fn watch_value<T: 'static, U: 'static, V: PartialEq + 'static>(
     cx: &mut gpui::Context<T>,
-    feed: &gpui::Entity<U>,
+    source: &gpui::Entity<U>,
     visible: impl Fn(&U) -> V + 'static,
-) {
-    let mut last = visible(feed.read(cx));
-    let subscription = cx.observe(feed, move |_, feed, cx| {
-        let next = visible(feed.read(cx));
-        if next != last {
-            last = next;
+    field: fn(&mut T) -> &mut V,
+) -> V {
+    let initial = visible(source.read(cx));
+    let subscription = cx.observe(source, move |view, source, cx| {
+        if replace_if_changed(field(view), visible(source.read(cx))) {
             cx.notify();
         }
     });
     cx.on_release(move |_, _| drop(subscription)).detach();
+    initial
+}
+
+/// Keep the task on the view to cancel delayed reads and discard stale
+/// results when superseded. Return true from apply when the view changed.
+/// Run commands with side effects separately so they survive cancellation.
+pub(crate) fn read_after<T: 'static, R: Send + 'static>(
+    cx: &mut gpui::Context<T>,
+    after: std::time::Duration,
+    read: impl FnOnce() -> R + Send + 'static,
+    apply: impl FnOnce(&mut T, R) -> bool + 'static,
+) -> gpui::Task<()> {
+    use gpui::AppContext;
+
+    cx.spawn(async move |panel, cx| {
+        if !after.is_zero() {
+            cx.background_executor().timer(after).await;
+        }
+        let result = cx.background_spawn(async move { read() }).await;
+        let _ = panel.update(cx, |panel, cx| {
+            if apply(panel, result) {
+                cx.notify();
+            }
+        });
+    })
 }
 
 /// What a key, or somebody at the door, asks of a panel that opens and

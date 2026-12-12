@@ -178,17 +178,25 @@ pub(super) fn transition(
     let state = window.use_keyed_state(key, cx, |_, _| std::cell::Cell::new(Tween::still(target)));
     let state = state.read(cx);
     let mut slide = state.get();
+    if slide.resting_at(target) {
+        return target;
+    }
     if crate::ease::reduced() {
-        slide.jump(target);
-        state.set(slide);
-    } else if slide.target() != target {
+        state.set(Tween::still(target));
+        return target;
+    }
+    if slide.target() != target {
         slide.go(target, std::time::Duration::from_millis(150), Curve::Settle);
         state.set(slide);
     }
-    if !slide.done() {
+    let (value, done) = slide.sample();
+    if done {
+        // Forget the timer once, so later repaints need no elapsed time.
+        state.set(Tween::still(target));
+    } else {
         window.request_animation_frame();
     }
-    slide.value()
+    value
 }
 
 /// Keep both endpoints exact, particularly the translucent off state.

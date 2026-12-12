@@ -147,7 +147,7 @@ fn main() {
     );
 
     let clients = Arc::clone(&guard.clients);
-    if let Err(e) = ui_sock::serve(Arc::new(ui::Ui::new(guard)), clients, &args.sock, args.ui_gid) {
+    if let Err(e) = ui_sock::serve(guard, clients, &args.sock, args.ui_gid) {
         warn!("UI socket failed: {e}");
         std::process::exit(1);
     }

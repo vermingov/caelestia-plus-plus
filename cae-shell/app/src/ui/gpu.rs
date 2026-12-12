@@ -36,7 +36,11 @@ pub(super) fn visible(system: &Snapshot) -> bool {
 }
 
 pub(super) fn monitored(system: &Snapshot) -> String {
-    system.gpu_card().map_or_else(|| "Selected GPU unavailable".into(), |card| model(&system.gpus, card))
+    monitored_card(&system.gpus, system.gpu_index)
+}
+
+pub(super) fn monitored_card(cards: &[Gpu], selected: Option<usize>) -> String {
+    selected.and_then(|index| cards.get(index)).map_or_else(|| "Selected GPU unavailable".into(), |card| model(cards, card))
 }
 
 pub(super) fn vram((used, total): (u64, u64)) -> String {

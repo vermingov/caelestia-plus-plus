@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::web;
+use crate::{paths, web};
 
 /// How old a forecast may be before another is asked for.
 pub const FRESH: Duration = Duration::from_secs(30 * 60);
@@ -118,7 +118,9 @@ impl Weather {
 fn parse(answer: &Value, place: Place, fetched: u64) -> Option<Weather> {
     let (current, hourly, daily) = (answer.get("current")?, answer.get("hourly")?, answer.get("daily")?);
     let number = |of: &Value, key: &str| of.get(key).and_then(Value::as_f64);
-    let column = |of: &Value, key: &str| of.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+    fn column<'a>(of: &'a Value, key: &str) -> &'a [Value] {
+        of.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+    }
     let clock = |of: &Value, key: &str| {
         let stamp = of.get(key).and_then(|days| days.get(0)).and_then(Value::as_str).unwrap_or_default();
         stamp.split_once('T').map_or(String::new(), |(_, time)| time.to_string())
@@ -137,12 +139,12 @@ fn parse(answer: &Value, place: Place, fetched: u64) -> Option<Weather> {
 
     // The hours are the whole week's, from midnight today. What has already
     // happened is not a forecast: they begin at the hour it is there now.
-    let this_hour = current.get("time").and_then(Value::as_str).map(|time| time.get(..13).unwrap_or(time).to_string()).unwrap_or_default();
+    let this_hour = current.get("time").and_then(Value::as_str).map(|time| time.get(..13).unwrap_or(time)).unwrap_or_default();
     let (times, codes, temperatures, chances) =
         (column(hourly, "time"), column(hourly, "weather_code"), column(hourly, "temperature_2m"), column(hourly, "precipitation_probability"));
     let hours = times.iter().enumerate().filter_map(|(index, time)| {
         let at = time.as_str()?;
-        (at.get(..13).unwrap_or(at) >= this_hour.as_str()).then(|| Hour {
+        (at.get(..13).unwrap_or(at) >= this_hour).then(|| Hour {
             at: at.to_string(),
             code: codes.get(index).and_then(Value::as_i64).unwrap_or_default(),
             celsius: temperatures.get(index).and_then(Value::as_f64).unwrap_or_default(),
@@ -165,15 +167,13 @@ fn parse(answer: &Value, place: Place, fetched: u64) -> Option<Weather> {
 }
 
 fn kept_at() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let cache = std::env::var_os("XDG_CACHE_HOME").map_or_else(|| home.join(".cache"), PathBuf::from);
-    Some(cache.join("caelestia/weather.json"))
+    Some(paths::cache_dir(std::env::var_os("HOME")?).join("weather.json"))
 }
 
 /// The last forecast fetched, however old, so that there is something to
 /// show at once and the network is only gone to for something newer.
 pub fn kept() -> Option<Weather> {
-    serde_json::from_str(&std::fs::read_to_string(kept_at()?).ok()?).ok()
+    serde_json::from_slice(&std::fs::read(kept_at()?).ok()?).ok()
 }
 
 /// Fetches a forecast and keeps it. Slow, and may fail: a machine is not
@@ -189,11 +189,8 @@ pub fn fetch(configured: &str) -> Option<Weather> {
     let fetched = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |since| since.as_secs());
     let weather = parse(&web::json(&url, None)?, place, fetched)?;
 
-    if let (Some(path), Ok(text)) = (kept_at(), serde_json::to_string(&weather)) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(path, text);
+    if let (Some(path), Ok(data)) = (kept_at(), serde_json::to_vec(&weather)) {
+        let _ = paths::write_atomic(&path, data);
     }
     Some(weather)
 }

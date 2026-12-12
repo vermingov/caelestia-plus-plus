@@ -364,7 +364,7 @@ pub fn on_primary_container() -> DynamicColor {
     colour("onPrimaryContainer", |s| s.primary_palette)
         .tone(|s| {
             if is_fidelity(s) {
-                DynamicColor::foreground_tone((spec::primary_container(s).tone)(s), 4.5)
+                DynamicColor::foreground_tone(spec::primary_container(s).initial_tone(s), 4.5)
             } else if is_monochrome(s) {
                 if s.is_dark { 0.0 } else { 100.0 }
             } else if s.is_dark {
@@ -445,7 +445,7 @@ pub fn on_secondary_container() -> DynamicColor {
             if is_monochrome(s) {
                 if s.is_dark { 90.0 } else { 10.0 }
             } else if is_fidelity(s) {
-                DynamicColor::foreground_tone((spec::secondary_container(s).tone)(s), 4.5)
+                DynamicColor::foreground_tone(spec::secondary_container(s).initial_tone(s), 4.5)
             } else if s.is_dark {
                 90.0
             } else {
@@ -519,7 +519,7 @@ pub fn on_tertiary_container() -> DynamicColor {
             if is_monochrome(s) {
                 if s.is_dark { 0.0 } else { 100.0 }
             } else if is_fidelity(s) {
-                DynamicColor::foreground_tone((spec::tertiary_container(s).tone)(s), 4.5)
+                DynamicColor::foreground_tone(spec::tertiary_container(s).initial_tone(s), 4.5)
             } else if s.is_dark {
                 90.0
             } else {

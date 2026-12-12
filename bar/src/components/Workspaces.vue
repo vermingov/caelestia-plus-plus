@@ -1,6 +1,6 @@
 <script setup>
 import { invoke } from "@tauri-apps/api/core";
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 
 const props = defineProps({
     workspaces: { type: Array, default: () => [] },
@@ -58,37 +58,49 @@ const occupiedRun = computed(() => {
 });
 
 const track = ref(null);
-// The marker is placed from the focused pip's real box rather than from a
-// count of pips, so a two-digit workspace does not push it out of register.
+const destination = ref(null);
 const marker = ref({ x: 0, width: 0, shown: false });
 
-// The trail: while the marker travels it stretches to cover the ground
-// between where it was and where it is going, then settles. Without it the
-// jump between distant workspaces reads as a teleport.
-function syncMarker() {
+function measureMarker() {
     const current = track.value?.querySelector(".ws.focused");
     if (!current) {
-        marker.value = { ...marker.value, shown: false };
+        destination.value = null;
         return;
     }
-
-    const to = { x: current.offsetLeft, width: current.offsetWidth };
-    if (props.options.activeTrail && marker.value.shown) {
-        const from = marker.value;
-        const left = Math.min(from.x, to.x);
-        const right = Math.max(from.x + from.width, to.x + to.width);
-        marker.value = { x: left, width: right - left, shown: true };
-        // Settle onto the destination on the next frame, so the stretch and
-        // the collapse are two steps of one movement.
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-            marker.value = { ...to, shown: true };
-        }));
-        return;
+    const { offsetLeft: x, offsetWidth: width } = current;
+    const previous = destination.value;
+    if (!previous || previous.x !== x || previous.width !== width) {
+        destination.value = { x, width, shown: true };
     }
-    marker.value = { ...to, shown: true };
 }
 
-watch(pips, () => nextTick(syncMarker), { immediate: true, deep: true });
+// Each page has a fixed set of keyed pips. Observe their actual sizes so a
+// wider label can move the marker even if the whole row stays the same width.
+watch([track, offset, shown], ([row], _, cleanup) => {
+    if (!row) return;
+    const observer = new ResizeObserver(measureMarker);
+    observer.observe(row);
+    for (const pip of row.querySelectorAll(".ws")) observer.observe(pip);
+    cleanup(() => observer.disconnect());
+}, { flush: "post" });
+watch(focused, measureMarker, { flush: "post" });
+
+// Stretch across both positions for one frame, then settle. Replacing the
+// destination or unmounting cancels whichever frame is still pending.
+watch([destination, () => props.options.activeTrail], ([to, trail], _, cleanup) => {
+    const from = marker.value;
+    if (!to || !trail || !from.shown || from === to) {
+        marker.value = to ?? { ...from, shown: false };
+        return;
+    }
+    const left = Math.min(from.x, to.x);
+    const right = Math.max(from.x + from.width, to.x + to.width);
+    marker.value = { x: left, width: right - left, shown: true };
+    let frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => { marker.value = to; });
+    });
+    cleanup(() => cancelAnimationFrame(frame));
+});
 
 // Scrolling the row walks the workspaces, the way it does in the shell's bar.
 function onWheel(event) {

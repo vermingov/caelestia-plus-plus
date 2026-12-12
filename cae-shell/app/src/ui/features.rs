@@ -1,30 +1,28 @@
 //! The machine's modes, behind the wrench in the bar.
 //!
 //! Four switches, each of which changes how the machine behaves rather than
-//! how it looks. Two of them have a privileged half that installs itself the
+//! how it looks. Three of them have a privileged half that installs itself the
 //! first time they are turned on, which is the one place in the shell that
 //! ever asks for a password.
 
+use std::sync::{Arc, Weak};
+
 use cae_core::features::{self, Mode};
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, Global, IntoElement, KeyBinding,
-    MouseButton, Render, Size, Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, actions, div, layer_shell::*, point, prelude::*, px,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, Global, IntoElement, KeyBinding,
+    MouseButton, Render, Styled, Window, WindowHandle, actions, div, layer_shell::KeyboardInteractivity, prelude::*, px,
 };
 
 use crate::ours;
 use crate::theme;
 use crate::ui::controls::switch;
 use crate::ui::glyph::glyph;
-use crate::ui::screen::{self, STRETCH};
-use crate::ui::{pointer, rsx};
+use crate::ui::{pointer, rsx, screen, surface};
 
 actions!(features, [Close]);
 
 /// What Quickshell is asked about before this is drawn.
-const PIECE: &str = "features";
-
-const NAMESPACE: &str = "caelestia-panel";
+pub(super) const PIECE: &str = "features";
 
 /// How often the switches are read again while the menu is open: turning one
 /// on sets a file and sometimes runs an installer, and the answer arrives
@@ -36,6 +34,7 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 struct Menus {
+    opening: Option<gpui::Task<()>>,
     open: Option<WindowHandle<Menu>>,
 }
 
@@ -44,7 +43,7 @@ struct Shared(Entity<Menus>);
 impl Global for Shared {}
 
 pub fn keep(cx: &mut App) {
-    let menus = cx.new(|_| Menus { open: None });
+    let menus = cx.new(|_| Menus { opening: None, open: None });
     cx.set_global(Shared(menus));
 }
 
@@ -66,26 +65,22 @@ impl Menus {
             let _ = open.update(cx, |menu, window, cx| menu.leave(window, cx));
             return;
         }
-        let menus = cx.weak_entity();
-        let display = screen::focused_display(cx).or_else(|| screen::outputs(cx).first().map(|(_, display)| *display));
-        let options = WindowOptions {
-            titlebar: None,
-            display_id: display,
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), Size::new(STRETCH, STRETCH)))),
-            app_id: Some(NAMESPACE.to_string()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: NAMESPACE.to_string(),
-                layer: Layer::Overlay,
-                anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-                exclusive_zone: Some(px(-1.)),
-                keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                ..Default::default()
-            }),
-            ..crate::ui::surface::options()
-        };
-        let opened = cx.open_window(options, move |window, cx| cx.new(|cx| Menu::new(menus, window, cx)));
-        self.open = opened.map_err(|error| eprintln!("cae: cannot open the features menu: {error}")).ok();
+        // A second toggle cancels the pending open. Reading the modes runs
+        // systemctl for each service, so even the initial read belongs off UI.
+        if self.opening.take().is_some() {
+            return;
+        }
+        let display = screen::focused_or_first(cx);
+        self.opening = Some(cx.spawn(async move |menus, cx| {
+            let modes = cx.background_spawn(async { features::modes() }).await;
+            let _ = menus.update(cx, |this, cx| {
+                this.opening = None;
+                let options = surface::panel(display, KeyboardInteractivity::OnDemand);
+                let menus = cx.weak_entity();
+                let opened = cx.open_window(options, move |window, cx| cx.new(|cx| Menu::new(menus, modes, window, cx)));
+                this.open = opened.map_err(|error| eprintln!("cae: cannot open the features menu: {error}")).ok();
+            });
+        }));
     }
 
     fn gone(&mut self) {
@@ -93,55 +88,80 @@ impl Menus {
     }
 }
 
+/// The worker holds the only strong reference for the duration of setup.
+/// A cancelled prompt and a worker that failed to start both release it.
+#[derive(Clone)]
+struct Setup {
+    id: &'static str,
+    worker: Weak<()>,
+}
+
+impl Setup {
+    fn begin(id: &'static str, pending: &mut Vec<Self>) -> Arc<()> {
+        let worker = Arc::new(());
+        pending.push(Self { id, worker: Arc::downgrade(&worker) });
+        worker
+    }
+
+    fn completed(pending: &[Self]) -> Option<Self> {
+        pending.iter().find(|setup| setup.worker.strong_count() == 0).cloned()
+    }
+
+    fn remove(&self, pending: &mut Vec<Self>) -> bool {
+        let Some(index) = pending.iter().position(|setup| setup.worker.ptr_eq(&self.worker)) else { return false };
+        pending.swap_remove(index);
+        true
+    }
+}
+
 pub struct Menu {
     menus: gpui::WeakEntity<Menus>,
     modes: Vec<Mode>,
-    /// The one whose installer is being waited on, so the row can say so.
-    installing: Option<&'static str>,
+    installing: Vec<Setup>,
     focus: FocusHandle,
     _looking: gpui::Task<()>,
 }
 
 impl Menu {
-    fn new(menus: gpui::WeakEntity<Menus>, window: &mut Window, cx: &mut Context<Self>) -> Menu {
+    fn new(menus: gpui::WeakEntity<Menus>, modes: Vec<Mode>, window: &mut Window, cx: &mut Context<Self>) -> Menu {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // The last actual read is separate from the optimistic switches.
+        let mut previous = modes.clone();
         let looking = cx.spawn(async move |menu, cx| {
             loop {
-                let modes = cx.background_spawn(async { features::modes() }).await;
+                cx.background_executor().timer(LOOK_AGAIN).await;
+                let Ok(done) = menu.read_with(cx, |menu: &Menu, _| Setup::completed(&menu.installing)) else { return };
+                let recheck = done.as_ref().map(|setup| setup.id);
+                previous = cx.background_spawn(async move { features::refresh(&previous, recheck) }).await;
                 let landed = menu.update(cx, |menu: &mut Menu, cx| {
-                    if menu.modes != modes {
-                        // Whatever the installer was asked for has landed.
-                        if let Some(waiting) = menu.installing
-                            && modes.iter().any(|mode| mode.id == waiting && mode.ready)
-                        {
-                            menu.installing = None;
-                        }
-                        menu.modes = modes;
+                    // A later click can have replaced this request during
+                    // the probe. Retire only the one that actually finished.
+                    let finished = done.is_some_and(|setup| setup.remove(&mut menu.installing));
+                    if finished || menu.modes != previous {
+                        menu.modes.clone_from(&previous);
                         cx.notify();
                     }
                 });
                 if landed.is_err() {
                     return;
                 }
-                cx.background_executor().timer(LOOK_AGAIN).await;
             }
         });
-        Menu { menus, modes: features::modes(), installing: None, focus, _looking: looking }
+        Menu { menus, modes, installing: Vec::new(), focus, _looking: looking }
     }
 
     fn set(&mut self, mode: &Mode, cx: &mut Context<Self>) {
         let (id, on) = (mode.id, !mode.enabled);
-        if on && !mode.ready {
-            self.installing = Some(id);
-        }
+        self.installing.retain(|setup| setup.id != id);
+        let token = (on && !mode.ready).then(|| Setup::begin(id, &mut self.installing));
         // Shown at once: the file is written in a moment, and an installer
         // may take as long as it takes to type a password.
         if let Some(shown) = self.modes.iter_mut().find(|known| known.id == id) {
             shown.enabled = on;
         }
         cx.notify();
-        crate::feeds::act(cx, move || features::set(id, on));
+        crate::feeds::act(cx, move || features::set_then(id, on, move || drop(token)));
     }
 
     fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -167,8 +187,13 @@ impl Render for Menu {
             .iter()
             .enumerate()
             .map(|(at, mode)| {
-                let installing = self.installing == Some(mode.id);
-                let said = if installing { "Setting up the privileged half — enter your password" } else { mode.said };
+                let said = if self.installing.iter().any(|setup| setup.id == mode.id) {
+                    "Finish authentication to set up this mode"
+                } else if mode.enabled && !mode.ready {
+                    "Setup incomplete. Switch off and on to retry."
+                } else {
+                    mode.said
+                };
                 rsx! {
                     <div
                         id={("mode", at)}
@@ -230,5 +255,39 @@ impl Render for Menu {
                 {pointer::see_out()}
             </div>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_current_installer_requests_one_final_probe() {
+        let mut pending = Vec::new();
+        let old = Setup::begin("dynamic", &mut pending);
+        assert!(Setup::completed(&pending).is_none());
+        drop(old);
+        let finished = Setup::completed(&pending).unwrap();
+        pending.clear();
+        let current = Setup::begin("dynamic", &mut pending);
+        assert!(!finished.remove(&mut pending));
+        assert!(Setup::completed(&pending).is_none());
+        drop(current);
+        assert!(Setup::completed(&pending).unwrap().remove(&mut pending));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn setup_requests_for_different_modes_finish_independently() {
+        let mut pending = Vec::new();
+        let first = Setup::begin("dynamic", &mut pending);
+        drop(Setup::begin("antiHeat", &mut pending));
+        let done = Setup::completed(&pending).unwrap();
+        assert_eq!(done.id, "antiHeat");
+        assert!(done.remove(&mut pending));
+        assert!(Setup::completed(&pending).is_none());
+        drop(first);
+        assert_eq!(Setup::completed(&pending).unwrap().id, "dynamic");
     }
 }

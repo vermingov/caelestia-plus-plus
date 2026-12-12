@@ -16,9 +16,7 @@ use serde_json::{Value, json};
 
 /// Where it is kept.
 fn file() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let state = std::env::var_os("XDG_STATE_HOME").map_or_else(|| PathBuf::from(home).join(".local/state"), PathBuf::from);
-    Some(state.join("caelestia/systemcheck.json"))
+    crate::paths::state_dir().map(|dir| dir.join("systemcheck.json"))
 }
 
 /// What has been waved away.

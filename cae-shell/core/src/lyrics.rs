@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::web;
+use crate::{paths, web};
 
 /// One line, and how far into the track it is sung, in milliseconds.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,56 +67,66 @@ fn stamp(tag: &str) -> Option<i64> {
 /// verses, and what is showing during one is nothing.
 pub fn parse(lrc: &str) -> Vec<Line> {
     let mut lines = Vec::new();
+    let mut times = Vec::new();
     for raw in lrc.lines() {
         let mut rest = raw.trim();
-        let mut times = Vec::new();
         while let Some(tagged) = rest.strip_prefix('[') {
             let Some((tag, after)) = tagged.split_once(']') else { break };
             let Some(at) = stamp(tag) else { break };
             times.push(at);
             rest = after.trim_start();
         }
-        lines.extend(times.into_iter().map(|at| Line { at, text: rest.trim().to_string() }));
+        lines.extend(times.drain(..).map(|at| Line { at, text: rest.to_string() }));
     }
     lines.sort_by_key(|line| line.at);
     lines
 }
 
 /// Which line is being sung at `position` milliseconds: the last one that
-/// has started.
+/// has started. Input is in chronological order, as returned by parse.
 pub fn current(lines: &[Line], position: i64) -> Option<usize> {
-    lines.iter().rposition(|line| line.at <= position)
+    lines.partition_point(|line| line.at <= position).checked_sub(1)
 }
 
-fn contains(haystack: &str, needle: &str) -> bool {
-    !needle.is_empty() && haystack.to_lowercase().contains(&needle.to_lowercase())
+fn same_name(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+/// Players can join several artists in one field. Match a credited name,
+/// not a substring like "Queen" in "Queens of the Stone Age".
+fn by_artist(credit: &str, artist: &str) -> bool {
+    artist.is_empty() || artist.split(", ").any(|name| credit.split(", ").any(|part| same_name(name, part)))
 }
 
 /// A `.lrc` under `dir` whose name has the artist and the title in it.
-fn beside_the_music(dir: &Path, track: &Track, depth: usize) -> Option<PathBuf> {
+fn beside_the_music(dir: &Path, title: &str, artist: &str, depth: usize) -> Option<PathBuf> {
     let mut folders = Vec::new();
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            folders.push(path);
+        let directory = match entry.file_type() {
+            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+            _ => entry.path().is_dir(),
+        };
+        if directory {
+            if depth > 0 {
+                folders.push(entry.path());
+            }
             continue;
         }
-        let name = path.file_name()?.to_string_lossy().into_owned();
-        let is_lrc = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("lrc"));
-        if is_lrc && contains(&name, &track.title) && (track.artist.is_empty() || contains(&name, &track.artist)) {
-            return Some(path);
+        let name = entry.file_name();
+        if !Path::new(&name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lrc")) {
+            continue;
+        }
+        let name = name.to_string_lossy().to_lowercase();
+        if name.contains(title) && name.contains(artist) {
+            return Some(entry.path());
         }
     }
     // A collection is folders of folders, and not endlessly so.
-    (depth > 0).then(|| folders.iter().find_map(|folder| beside_the_music(folder, track, depth - 1))).flatten()
+    folders.iter().find_map(|folder| beside_the_music(folder, title, artist, depth - 1))
 }
 
 fn local(track: &Track, dir: &Path) -> Option<Vec<Line>> {
-    let file = beside_the_music(dir, track, 4)?;
+    let file = beside_the_music(dir, &track.title.to_lowercase(), &track.artist.to_lowercase(), 4)?;
     Some(parse(&std::fs::read_to_string(file).ok()?)).filter(|lines| !lines.is_empty())
 }
 
@@ -135,7 +145,15 @@ fn lrclib(track: &Track) -> Option<String> {
         // Asked for exactly, a song that is there under a slightly different
         // album or length is not found. Asked for loosely, it is.
         let found = web::json(&format!("https://lrclib.net/api/search?{named}"), None)?;
-        found.as_array()?.iter().find_map(synced)
+        found.as_array()?.iter().find_map(|song| {
+            let title = song.get("trackName").or_else(|| song.get("name"))?.as_str()?;
+            let artist = song.get("artistName").and_then(Value::as_str).unwrap_or_default();
+            if same_name(title, &track.title) && by_artist(artist, &track.artist) {
+                synced(song)
+            } else {
+                None
+            }
+        })
     })
 }
 
@@ -145,27 +163,23 @@ fn netease(track: &Track) -> Option<String> {
     let query = web::encoded(&format!("{} {}", track.title, track.artist));
     let found = web::json(&format!("https://music.163.com/api/search/get?s={query}&type=1&limit=5"), Some(SITE))?;
     let songs = found.get("result")?.get("songs")?.as_array()?;
-    // The first whose artist is the one playing: the search is by words, and
-    // a cover of the same song is the same words.
-    let song = songs.iter().find(|song| {
-        let artist = song.get("artists").and_then(|artists| artists.get(0)).and_then(|artist| artist.get("name")).and_then(Value::as_str);
-        artist.is_some_and(|artist| contains(artist, &track.artist) || contains(&track.artist, artist))
+    let id = songs.iter().find_map(|song| {
+        if !same_name(song.get("name")?.as_str()?, &track.title) {
+            return None;
+        }
+        let mut artists = song.get("artists")?.as_array()?.iter().filter_map(|artist| artist.get("name")?.as_str());
+        if !artists.any(|artist| by_artist(artist, &track.artist)) {
+            return None;
+        }
+        song.get("id")?.as_i64()
     })?;
-    let id = song.get("id")?.as_i64()?;
     let lyric = web::json(&format!("https://music.163.com/api/song/lyric?id={id}&lv=1"), Some(SITE))?;
     lyric.get("lrc")?.get("lyric")?.as_str().map(str::to_string)
 }
 
-/// FNV-1a, for a cache file's name: the same song must be the same name the
-/// next time the shell is built.
-fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3))
-}
-
 fn kept_at(track: &Track) -> PathBuf {
-    let cache = std::env::var_os("XDG_CACHE_HOME").map_or_else(|| home().join(".cache"), PathBuf::from);
     let key = format!("{}\n{}", track.artist.to_lowercase(), track.title.to_lowercase());
-    cache.join(format!("caelestia/lyrics/{:016x}.lrc", fnv(key.as_bytes())))
+    paths::cache_dir(paths::home()).join(format!("lyrics/{:016x}.lrc", paths::cache_key(key.as_bytes())))
 }
 
 /// The words to `track`, from `from`, or nothing. `music` is where the
@@ -183,27 +197,34 @@ pub fn find(track: &Track, from: From, music: &Path) -> Option<Vec<Line>> {
         return None;
     }
 
-    let kept = kept_at(track);
-    if let Ok(lrc) = std::fs::read_to_string(&kept) {
-        // An empty file is a song that was looked for and not found, which
-        // is worth remembering too: the web is not asked again every play.
-        return Some(parse(&lrc)).filter(|lines| !lines.is_empty());
-    }
-    let lrc = match from {
+    cached(&kept_at(track), || match from {
         From::Lrclib => lrclib(track),
         From::NetEase => netease(track),
         _ => lrclib(track).or_else(|| netease(track)),
+    })
+}
+
+/// The providers cannot distinguish an outage from a missing song here.
+/// Cache only timed words and retry old empty or unusable entries.
+fn cached(kept: &Path, fetch: impl FnOnce() -> Option<String>) -> Option<Vec<Line>> {
+    let timed = |lrc: &str| {
+        let lines = parse(lrc);
+        lines.iter().any(|line| !line.text.is_empty()).then_some(lines)
     };
-    if let Some(parent) = kept.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Ok(lrc) = std::fs::read_to_string(kept)
+        && let Some(lines) = timed(&lrc)
+    {
+        return Some(lines);
     }
-    let _ = std::fs::write(&kept, lrc.as_deref().unwrap_or_default());
-    lrc.map(|lrc| parse(&lrc)).filter(|lines| !lines.is_empty())
+    let lrc = fetch()?;
+    let lines = timed(&lrc)?;
+    let _ = paths::write_atomic(kept, lrc);
+    Some(lines)
 }
 
 /// Where `.lrc` files are kept when the config does not say.
 pub fn default_folder() -> PathBuf {
-    home().join("Music/Lyrics")
+    paths::home().join("Music/Lyrics")
 }
 
 #[cfg(test)]
@@ -228,6 +249,15 @@ mod tests {
     }
 
     #[test]
+    fn the_last_simultaneous_line_wins_even_after_seeking_back() {
+        let lines = parse("[01:01] later\n[00:30] first\n[00:30] second");
+        assert_eq!(current(&lines, 61_000), Some(2));
+        assert_eq!(current(&lines, 30_000), Some(1));
+        assert_eq!(current(&lines, 29_999), None);
+        assert_eq!(current(&[], 50_000), None);
+    }
+
+    #[test]
     fn a_backend_is_known_by_the_name_the_settings_write() {
         assert_eq!(From::named("LRCLIB"), From::Lrclib);
         assert_eq!(From::named("NetEase"), From::NetEase);
@@ -248,6 +278,46 @@ mod tests {
         let other = Track { title: "another".into(), artist: "somebody".into(), ..Track::default() };
         assert_eq!(local(&other, &dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_search_follows_directory_links_and_honours_the_depth_limit() {
+        let root = std::env::temp_dir().join(format!("cae-lyrics-depth-{}", std::process::id()));
+        let library = root.join("library");
+        let target = root.join("actual");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(target.join("2/3/4/5")).unwrap();
+        std::os::unix::fs::symlink(&target, library.join("album")).unwrap();
+        std::fs::write(target.join("2/3/4/5/Title.lrc"), "[00:01] too deep").unwrap();
+        let track = Track { title: "title".into(), ..Track::default() };
+        assert_eq!(local(&track, &library), None);
+        std::fs::write(target.join("2/3/4/Title.LRC"), "[00:02] just right").unwrap();
+        assert_eq!(local(&track, &library).unwrap()[0].text, "just right");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_lookups_and_old_empty_files_do_not_hide_the_next_result() {
+        let dir = std::env::temp_dir().join(format!("cae-lyrics-recovery-{}", std::process::id()));
+        let path = dir.join("song.lrc");
+        assert_eq!(cached(&path, || None), None);
+        assert_eq!(cached(&path, || Some("untimed text".into())), None);
+        assert!(!path.exists());
+        for old in ["", "untimed text", "[00:02]"] {
+            paths::write_atomic(&path, old).unwrap();
+            let found = cached(&path, || Some("[00:01] line".into())).unwrap();
+            assert_eq!(found[0].text, "line");
+            assert_eq!(cached(&path, || panic!("already cached")), Some(found));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn loose_search_checks_whole_artist_names() {
+        assert!(by_artist("Singer", "Band, SINGER"));
+        assert!(by_artist("Band, Singer", "singer"));
+        assert!(!by_artist("Queens of the Stone Age", "Queen"));
+        assert!(!same_name("One More Time", "One"));
     }
 
     #[test]

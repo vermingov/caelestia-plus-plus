@@ -8,7 +8,8 @@ use gpui::{
     canvas, div, prelude::*, px,
 };
 
-use super::column::{ASIDE, Column, GAP, TOAST, Toast, What};
+use super::column::{ASIDE, Column, GAP, TOAST, Toast};
+use super::drag::What;
 use super::parts::{self, CRITICAL, Message};
 use crate::theme;
 use crate::ui::controls::round;
@@ -69,7 +70,6 @@ impl Column {
         let aside = toast.aside.value() * crate::ease::travel(ASIDE) * if toast.leftwards { -1. } else { 1. };
         let measure = toast.natural.clone();
 
-        let (holding, letting_go) = (self.feeds.server.clone(), self.feeds.server.clone());
         let (closing, leaving) = (self.feeds.server.clone(), toast.leaving);
 
         let content = rsx! {
@@ -152,11 +152,11 @@ impl Column {
                     // Under the pointer it keeps its place: its clock stops
                     // when the pointer arrives and starts again, from the
                     // top, when it goes.
-                    onHover={move |hovered: &bool, _: &mut Window, _: &mut App| {
-                        if !leaving {
-                            if *hovered { holding.hold(id) } else { letting_go.release(id) }
+                    onHover={cx.listener(move |column, hovered: &bool, _, _| {
+                        if !leaving && let Some(toast) = column.toasts.iter_mut().find(|toast| toast.notif.id == id && !toast.leaving) {
+                            toast.hold = if *hovered { column.feeds.server.hold_popup(id) } else { None };
                         }
-                    }}
+                    })}
                     onMouseDown={(MouseButton::Left, cx.listener(move |column, _, _, cx| {
                         column.press(What::Toast(id), f32::from(TOAST));
                         cx.notify();

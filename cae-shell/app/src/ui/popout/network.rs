@@ -2,23 +2,37 @@
 
 use std::time::Duration;
 
-use cae_core::services;
-use gpui::{AppContext, Context, EventEmitter, IntoElement, Render, Window, prelude::*};
+use cae_core::{services, system};
+use gpui::{AppContext, Context, Entity, EventEmitter, IntoElement, Render, Window, prelude::*};
 
 use super::pieces::{caption, column, detail, entry, headline, list, meter, row, toggle, trailing, wide};
 use super::{Finished, Place, join};
 use crate::feeds::Feeds;
 use crate::theme;
 use crate::ui::rsx;
+use crate::ui::wifi::Connections;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Link {
+    Down,
+    Wired,
+    Wifi(i64),
+}
+
+impl Link {
+    fn shown(link: &system::Network) -> Self {
+        match link.kind.as_str() {
+            "ethernet" => Self::Wired,
+            "wifi" => Self::Wifi(link.strength),
+            _ => Self::Down,
+        }
+    }
+}
 
 pub struct Network {
-    feeds: Feeds,
+    link: Link,
     place: Place,
-    /// Scanning costs a process, so the lists are read when the panel opens
-    /// and when something in it has been pressed, and not kept otherwise.
-    networks: Vec<services::Wifi>,
-    wired: Vec<services::Ethernet>,
-    scanning: bool,
+    links: Entity<Connections>,
     failure: String,
 }
 
@@ -26,92 +40,44 @@ impl EventEmitter<Finished> for Network {}
 
 impl Network {
     pub fn new(feeds: &Feeds, place: Place, cx: &mut Context<Self>) -> Network {
-        crate::ui::redraw_on(cx, &feeds.system);
-        let mut network =
-            Network { feeds: feeds.clone(), place, networks: Vec::new(), wired: Vec::new(), scanning: false, failure: String::new() };
-        network.glance(cx);
-        network.look(Duration::ZERO, cx);
-        network
-    }
-
-    /// What is already known, at once. The proper look that follows can wait
-    /// several seconds on the radio, and a panel that opens saying nothing is
-    /// in range, in a room full of networks, reads as a broken panel.
-    fn glance(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |network, cx| {
-            let found = cx.background_spawn(async { (services::networks_at_hand(), services::ethernet()) }).await;
-            let _ = network.update(cx, |network, cx| {
-                // The proper look may have come back first, and knows better.
-                if network.networks.is_empty() {
-                    (network.networks, network.wired) = found;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Reads both lists again, after a wait: nearly everything asked of
-    /// NetworkManager has not happened yet when the asking returns.
-    fn look(&mut self, after: Duration, cx: &mut Context<Self>) {
-        cx.spawn(async move |network, cx| {
-            cx.background_executor().timer(after).await;
-            let found = cx.background_spawn(async { (services::networks(), services::ethernet()) }).await;
-            let _ = network.update(cx, |network, cx| {
-                (network.networks, network.wired) = found;
-                network.scanning = false;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// A scan is asked for and returns at once, so the list is read a beat
-    /// later rather than immediately: otherwise the button appears to do
-    /// nothing.
-    fn rescan(&mut self, cx: &mut Context<Self>) {
-        if self.scanning {
-            return;
+        let link = crate::ui::watch_value(cx, &feeds.system, |feed| Link::shown(&feed.value.network), |panel| &mut panel.link);
+        Network {
+            link,
+            place,
+            links: cx.new(|cx| Connections::new(None, cx)),
+            failure: String::new(),
         }
-        self.scanning = true;
-        cx.notify();
-        cx.background_spawn(async { services::rescan() }).detach();
-        self.look(Duration::from_millis(2200), cx);
     }
 
     /// A network joined before, or an open one, needs nothing from anybody.
     fn choose(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(wifi) = self.networks.get(index).filter(|wifi| !wifi.active) else { return };
+        let Some(wifi) = self.links.read(cx).networks.get(index).filter(|wifi| !wifi.active) else { return };
+        let ssid = wifi.ssid.clone();
         if wifi.secured && !wifi.known {
             // A popout cannot be typed into: it is on the screen because the
             // pointer is, and has never been given the keyboard. The question
             // is put by a window that has, in the place this one is.
             let Place { at, display } = self.place;
             cx.emit(Finished);
-            return join::ask(wifi.ssid.clone(), at, display, cx);
+            return join::ask(ssid, at, display, cx);
         }
         self.failure.clear();
-        let ssid = wifi.ssid.clone();
         cx.spawn(async move |network, cx| {
             let joined = cx.background_spawn(async move { services::join(&ssid, "") }).await;
             let _ = network.update(cx, |network, cx| {
                 network.failure = joined.err().unwrap_or_default();
-                network.look(Duration::ZERO, cx);
+                network.links.update(cx, |links, cx| links.refresh(Duration::ZERO, cx));
+                cx.notify();
             });
         })
         .detach();
     }
 
     fn toggle_wired(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(device) = self.wired.get(index) else { return };
+        let Some(device) = self.links.read(cx).wired.get(index) else { return };
         let (interface, connect) = (device.interface.clone(), !device.connected);
         cx.background_spawn(async move { services::set_ethernet(&interface, connect) }).detach();
-        self.look(Duration::from_millis(1200), cx);
-    }
-
-    fn toggle_radio(&mut self, on: bool, cx: &mut Context<Self>) {
-        cx.background_spawn(async move { services::set_wifi(on) }).detach();
-        self.look(Duration::from_millis(900), cx);
+        self.links.update(cx, |links, cx| links.refresh(Duration::from_millis(1200), cx));
     }
 }
 
@@ -121,47 +87,67 @@ fn plural(count: usize, one: &str) -> String {
 
 impl Render for Network {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let link = self.feeds.system.read(cx).value.network.clone();
-        let up = link.kind == "wifi" || link.kind == "ethernet";
-        let name = match link.kind.as_str() {
-            "ethernet" => "Wired",
-            "wifi" => "Wireless",
-            _ => "No connection",
+        let links = self.links.read(cx);
+        let wireless = links.radio == Some(true);
+        let status = match links.radio {
+            Some(true) => plural(links.networks.len(), "network"),
+            Some(false) => "Wi-Fi is off".into(),
+            None => "Wi-Fi unavailable".into(),
+        };
+        let (name, strength) = match self.link {
+            Link::Wired => ("Wired", None),
+            Link::Wifi(strength) => ("Wireless", Some(strength)),
+            Link::Down => ("No connection", None),
         };
 
         rsx! {
             <div base={column()}>
                 <div base={row()}>
-                    {headline(name)}
-                    <div base={toggle(up)} id="radio" onClick={cx.listener(move |network, _, _, cx| network.toggle_radio(!up, cx))} />
-                </div>
-                {...(link.kind == "wifi").then(|| meter(link.strength as f64))}
-                {caption(plural(self.networks.len(), "network"))}
-                <div base={list()} id="networks" class="overflow-y-scroll">
-                    {for (index, wifi) in self.networks.iter().enumerate() {
+                    {headline("Wi-Fi")}
+                    {...links.radio.map(|on| rsx! {
                         <div
-                            base={entry(if wifi.secured { "wifi_lock" } else { "wifi" }, wifi.ssid.clone(), wifi.active)}
-                            id={("wifi", index)}
-                            onClick={cx.listener(move |network, _, _, cx| network.choose(index, cx))}
-                        >
-                            {trailing(format!("{}%", wifi.strength))}
-                        </div>
-                    }}
-                    {...self.networks.is_empty().then(|| detail("Nothing in range").px(gpui::px(8.)))}
+                            base={toggle(on)}
+                            id="radio"
+                            onClick={cx.listener(|network, _, _, cx| {
+                                network.links.update(cx, |links, cx| links.toggle_radio(Duration::from_millis(900), cx));
+                            })}
+                        />
+                    })}
                 </div>
-                <div
-                    base={wide("refresh", if self.scanning { "Scanning…" } else { "Rescan networks" })}
-                    id="rescan"
-                    when={(self.scanning, |button| button.opacity(0.7))}
-                    onClick={cx.listener(|network, _, _, cx| network.rescan(cx))}
-                />
+                <div base={row()}>
+                    {detail(name)}
+                    {caption(status)}
+                </div>
+                {...strength.filter(|_| wireless).map(|strength| meter(strength as f64))}
+                {...wireless.then(|| rsx! {
+                    <div base={list()} id="networks" class="overflow-y-scroll">
+                        {for (index, wifi) in links.networks.iter().enumerate() {
+                            <div
+                                base={entry(if wifi.secured { "wifi_lock" } else { "wifi" }, wifi.ssid.clone(), wifi.active)}
+                                id={("wifi", index)}
+                                onClick={cx.listener(move |network, _, _, cx| network.choose(index, cx))}
+                            >
+                                {trailing(format!("{}%", wifi.strength))}
+                            </div>
+                        }}
+                        {...links.networks.is_empty().then(|| detail("Nothing in range").px(gpui::px(8.)))}
+                    </div>
+                })}
+                {...wireless.then(|| rsx! {
+                    <div
+                        base={wide("refresh", if links.scanning { "Scanning…" } else { "Rescan networks" })}
+                        id="rescan"
+                        when={(links.scanning, |button| button.opacity(0.7))}
+                        onClick={cx.listener(|network, _, _, cx| network.links.update(cx, Connections::rescan))}
+                    />
+                })}
                 // Wired devices, under the same roof: a dock or a USB adapter
                 // is something connected and disconnected like anything else.
-                {...(!self.wired.is_empty()).then(|| headline("Ethernet"))}
-                {...(!self.wired.is_empty()).then(|| caption(plural(self.wired.len(), "device")))}
-                {...(!self.wired.is_empty()).then(|| rsx! {
+                {...(!links.wired.is_empty()).then(|| headline("Ethernet"))}
+                {...(!links.wired.is_empty()).then(|| caption(plural(links.wired.len(), "device")))}
+                {...(!links.wired.is_empty()).then(|| rsx! {
                     <div base={list()} id="wired" class="overflow-y-scroll">
-                        {for (index, device) in self.wired.iter().enumerate() {
+                        {for (index, device) in links.wired.iter().enumerate() {
                             <div
                                 base={entry(
                                     "lan",
@@ -179,5 +165,28 @@ impl Render for Network {
                 {...(!self.failure.is_empty()).then(|| detail(self.failure.clone()).text_color(theme::alert()))}
             </div>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::replace_if_changed;
+
+    #[test]
+    fn unrelated_readings_leave_the_link_unchanged() {
+        let mut sample = system::Snapshot::default();
+        let mut link = Link::shown(&sample.network);
+        sample.cpu = 65.;
+        assert!(!replace_if_changed(&mut link, Link::shown(&sample.network)));
+        sample.network.kind = "ethernet".into();
+        assert!(replace_if_changed(&mut link, Link::shown(&sample.network)));
+        sample.network.strength = 86;
+        assert!(!replace_if_changed(&mut link, Link::shown(&sample.network)));
+        sample.network.kind = "wifi".into();
+        assert!(replace_if_changed(&mut link, Link::shown(&sample.network)));
+        sample.network.strength = 74;
+        assert!(replace_if_changed(&mut link, Link::shown(&sample.network)));
+        assert!(matches!(link, Link::Wifi(74)));
     }
 }

@@ -2,11 +2,9 @@
 //! there.
 //!
 //! Binaries, daemons, the privileged halves under `system/`, the package
-//! manager's health, the audio stack, the desktop entries. Everything the
-//! scan looks at is looked at by one shell script — `assets/systemcheck-
-//! probe.sh`, which prints `key|field|field` lines — because a hundred small
-//! probes belong in the shell that is good at them. What is here is the
-//! reading of those lines and what each one means.
+//! manager's health, the audio stack, the desktop entries. Commands are
+//! batched by assets/systemcheck-probe.sh. File checks use native paths
+//! so neither spaces nor delimiting characters change a repair target.
 //!
 //! Nothing runs by itself. A finding may carry a [`Fix`], which is a
 //! description first: its exact commands are shown and only [`run`] executes
@@ -15,15 +13,16 @@
 
 mod dismissed;
 mod fixes;
+mod probe;
 mod rows;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 
 pub use dismissed::Dismissed;
+pub use probe::Probed;
 pub use fixes::{Fix, everything, install_all};
 
 use crate::about;
@@ -87,13 +86,25 @@ pub struct Report {
 }
 
 impl Report {
+    /// Scans are ordered by severity. Borrow the three display groups without
+    /// allocating separate lists on every redraw.
+    pub fn sections(&self) -> (&[Row], &[Row], &[Row]) {
+        let (issues, rest) = self.rows.split_at(self.rows.partition_point(|row| row.status.is_problem()));
+        let (notes, passed) = rest.split_at(rest.partition_point(|row| row.status == Status::Info));
+        (issues, notes, passed)
+    }
+
     pub fn problems(&self) -> usize {
         self.rows.iter().filter(|row| row.status.is_problem()).count()
     }
 
     /// The packages the machine is missing, in the order they were found.
+    pub fn packages(&self) -> impl Iterator<Item = &String> {
+        self.rows.iter().filter_map(|row| row.fix.as_ref()?.pkg.as_ref())
+    }
+
     pub fn missing_packages(&self) -> Vec<String> {
-        self.rows.iter().filter_map(|row| row.fix.as_ref()?.pkg.clone()).collect()
+        self.packages().cloned().collect()
     }
 
     /// The privileged halves that are installed but out of date.
@@ -115,121 +126,61 @@ impl Report {
     }
 }
 
-/// What the probe script printed, split up but not yet understood.
-#[derive(Debug, Default)]
-pub struct Probed {
-    /// Everything else, by its key.
-    fields: HashMap<String, Vec<String>>,
-    /// The privileged halves.
-    halves: HashMap<String, Version>,
-    /// Each config file it could parse, and whether it is valid JSON.
-    configs: Vec<(String, bool)>,
-}
-
-impl Probed {
-    /// One field of a line, or "" where the line or the field is missing.
-    fn at(&self, key: &str, index: usize) -> &str {
-        self.fields.get(key).and_then(|fields| fields.get(index)).map_or("", String::as_str)
-    }
-
-    fn first(&self, key: &str) -> &str {
-        self.at(key, 0)
-    }
-
-    /// A counted field, which the script prints as a number and sometimes
-    /// leaves empty.
-    fn count(&self, key: &str, index: usize) -> i64 {
-        self.at(key, index).trim().parse().unwrap_or(0)
-    }
-
-    /// A field holding a list of paths or names separated by spaces.
-    fn words(&self, key: &str, index: usize) -> Vec<String> {
-        self.at(key, index).split_whitespace().map(str::to_string).collect()
-    }
-
-    fn read(printed: &str) -> Probed {
-        let mut probed = Probed::default();
-        for line in printed.trim().lines() {
-            let mut parts = line.split('|');
-            let Some(key) = parts.next() else { continue };
-            let fields: Vec<String> = parts.map(str::to_string).collect();
-            match key {
-                "ver" => {
-                    let number = |index: usize| fields.get(index).and_then(|field| field.parse().ok()).unwrap_or(0);
-                    if let Some(dir) = fields.first() {
-                        probed.halves.insert(
-                            dir.clone(),
-                            Version { repo: number(1), installed: number(2), enabled: fields.get(3).is_some_and(|field| field == "1") },
-                        );
-                    }
-                }
-                "cfgjson" => {
-                    if let Some(file) = fields.first() {
-                        probed.configs.push((file.clone(), fields.get(1).is_some_and(|field| field == "ok")));
-                    }
-                }
-                // Two keys are indexed by a name of their own rather than
-                // printed once, so they are kept under a joined key.
-                "bin" | "pkg" => {
-                    if let Some(name) = fields.first() {
-                        probed.fields.insert(format!("{key}.{name}"), fields[1..].to_vec());
-                    }
-                }
-                _ => {
-                    probed.fields.insert(key.to_string(), fields);
-                }
-            }
-        }
-        probed
-    }
-}
-
-/// Where the wallpapers are, which the probe checks exists.
-fn walls_dir() -> PathBuf {
-    let shell = crate::config::read(crate::config::File::Shell);
-    let said = crate::config::lookup(&shell, "paths.wallpaperDir").and_then(serde_json::Value::as_str);
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    match said {
-        Some(path) if path.starts_with('~') => home.join(path.trim_start_matches("~/")),
-        Some(path) => PathBuf::from(path),
-        None => home.join("Pictures/Wallpapers"),
-    }
-}
-
-/// Runs the whole scan. Blocking, and slow enough — seconds — that it wants
-/// a thread of its own.
-/// Whether somebody is waiting on a scan.
+/// What the caller needs from a scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pace {
-    /// Asked for: as quick as the machine allows.
+    /// An explicit request for the complete diagnostic report.
     Asked,
-    /// The look a while after startup, which nobody is waiting on.
+    /// Just the findings used by the setup prompt after startup.
     Unasked,
 }
 
+/// Runs the blocking probe off the UI thread when called by the shell.
 pub fn scan(pace: Pace) -> Report {
     let checkout = about::checkout();
     let script = checkout.join("assets/systemcheck-probe.sh");
     let binaries: Vec<&str> = rows::BINARIES.iter().map(|needed| needed.binary).collect();
     let mut probe = Command::new("bash");
-    probe.arg(&script).arg(&checkout).arg(walls_dir()).arg(binaries.join(" "));
+    // Keep the old argument positions during an in-place update.
+    probe.arg(&script).arg(&checkout).arg("").arg(binaries.join(" "));
     if pace == Pace::Unasked {
+        probe.arg("--startup");
         out_of_the_way(&mut probe);
     }
-    let printed = probe.output().map(|output| String::from_utf8_lossy(&output.stdout).into_owned()).unwrap_or_default();
+    checked_report(probe.output(), &checkout, pace)
+}
 
+fn checked_report(output: std::io::Result<std::process::Output>, checkout: &Path, pace: Pace) -> Report {
+    let unavailable = |reason: String| Report {
+        rows: vec![rows::say("probe", "System scan could not finish", reason, Status::Fail)],
+        ..Report::default()
+    };
+    let output = match output {
+        Ok(output) if output.status.success() => output,
+        Ok(output) => return unavailable(format!("The system check stopped with {}. Try scanning again.", output.status)),
+        Err(error) => return unavailable(format!("Could not start the system check. {error}")),
+    };
+    let printed = String::from_utf8_lossy(&output.stdout);
     let probed = Probed::read(&printed);
-    let mut report = Report { halves: probed.halves.clone(), rows: rows::all(&probed, &checkout) };
+    if !rows::complete(&probed, pace) {
+        return unavailable("Some checks returned no result. Check the shell installation and scan again.".to_owned());
+    }
+    report(probed, checkout, pace, crate::features::is_laptop())
+}
+
+fn report(probed: Probed, checkout: &Path, pace: Pace, laptop: bool) -> Report {
+    let mut rows = match pace {
+        Pace::Asked => rows::all(&probed, checkout, laptop),
+        Pace::Unasked => rows::startup(&probed, checkout, laptop),
+    };
     // Problems first, untouchable notes next, what is well last.
-    report.rows.sort_by_key(|row| row.status);
-    report
+    rows.sort_by_key(|row| row.status);
+    Report { rows, halves: probed.halves }
 }
 
 /// Has `command`, and everything it starts, run only when nothing else wants
-/// the processor, and read the disk after everything else. The probe stats
-/// every file of every package and walks `/etc` and the package cache, for
-/// the better part of a minute — at startup, just when somebody is opening
-/// their first things.
+/// the processor, and read the disk after everything else. Even the smaller
+/// startup probe can compete with the first apps opened after login.
 ///
 /// A scheduling class rather than a nice value: ananicy, which CachyOS runs,
 /// re-nices every `bash` it sees, and would undo a nice the moment it was set.
@@ -254,7 +205,7 @@ fn out_of_the_way(command: &mut Command) {
 /// Runs a staged fix, handing each line of its output to `line` as it
 /// arrives. Blocking; returns what it exited with, or -1 when it could not
 /// be started at all.
-pub fn run(fix: &Fix, started: impl FnOnce(u32), mut line: impl FnMut(String)) -> i32 {
+pub fn run(fix: &Fix, started: impl FnOnce(u32), line: impl Fn(&str) + Sync) -> i32 {
     let Some((program, args)) = fix.exec.split_first() else { return -1 };
     let mut command = Command::new(program);
     command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -262,20 +213,21 @@ pub fn run(fix: &Fix, started: impl FnOnce(u32), mut line: impl FnMut(String)) -
         command.env("CAELESTIA_FIX", env);
     }
     let Ok(mut running) = command.spawn() else {
-        line("could not start the fix".to_string());
+        line("could not start the fix");
         return -1;
     };
     started(running.id());
 
-    // Both streams matter and either may be the one saying what went wrong,
-    // so each gets a reader of its own and they are merged in the order the
-    // lines arrive.
-    let (said, hearing) = mpsc::channel();
-    relay(running.stdout.take(), said.clone());
-    relay(running.stderr.take(), said);
-    for spoken in hearing {
-        line(spoken);
-    }
+    // Drain both pipes concurrently. The worker already owns this thread,
+    // so only the second pipe needs another one. Neither needs a line queue.
+    std::thread::scope(|scope| {
+        if let Some(stderr) = running.stderr.take() {
+            scope.spawn(|| relay(stderr, &line));
+        }
+        if let Some(stdout) = running.stdout.take() {
+            relay(stdout, &line);
+        }
+    });
     running.wait().ok().and_then(|status| status.code()).unwrap_or(-1)
 }
 
@@ -290,45 +242,46 @@ pub fn stop(pid: u32) {
     let _ = Command::new("kill").arg(pid.to_string()).status();
 }
 
-/// Reads one of a child's streams on a thread, sending it on a line at a
-/// time. The sender is dropped with the thread, which is what ends the
-/// gathering loop once both streams are done.
-fn relay<T: std::io::Read + Send + 'static>(stream: Option<T>, said: mpsc::Sender<String>) {
-    let Some(stream) = stream else { return };
-    std::thread::spawn(move || {
-        for spoken in BufReader::new(stream).lines().map_while(Result::ok) {
-            if said.send(spoken).is_err() {
-                return;
+/// Reuse the read buffer. An invalid byte in one message must not close
+/// the pipe and lose all subsequent messages.
+fn relay(stream: impl std::io::Read, line: impl Fn(&str)) {
+    let mut reader = BufReader::new(stream);
+    let mut bytes = Vec::new();
+    while let Ok(1..) = reader.read_until(b'\n', &mut bytes) {
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
             }
         }
-    });
+        line(&String::from_utf8_lossy(&bytes));
+        bytes.clear();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
-    fn a_probe_line_is_read_by_its_key() {
-        let probed = Probed::read("bin|wl-copy|ok\nbin|swappy|missing\ndisk|71\nfailed|2|foo.service bar.service\n");
-        assert_eq!(probed.first("bin.wl-copy"), "ok");
-        assert_eq!(probed.first("bin.swappy"), "missing");
-        assert_eq!(probed.count("disk", 0), 71);
-        assert_eq!(probed.words("failed", 1), vec!["foo.service", "bar.service"]);
-        assert_eq!(probed.first("nothing-printed-this"), "", "a key the script did not print reads empty");
+    fn relay_preserves_empty_lines_and_recovers_after_invalid_text() {
+        let lines = Mutex::new(Vec::new());
+        relay(&b"\r\none\n\xff\ntwo\r"[..], |line| lines.lock().unwrap().push(line.to_owned()));
+        assert_eq!(*lines.lock().unwrap(), ["", "one", "\u{fffd}", "two\r"]);
     }
 
     #[test]
-    fn the_privileged_halves_come_out_with_their_versions() {
-        let probed = Probed::read("ver|max-perf|7|5|1\nver|bed-mode|2|0|0\n");
-        assert_eq!(probed.halves["max-perf"], Version { repo: 7, installed: 5, enabled: true });
-        assert_eq!(probed.halves["bed-mode"], Version { repo: 2, installed: 0, enabled: false });
-    }
-
-    #[test]
-    fn config_files_are_kept_with_whether_they_parse() {
-        let probed = Probed::read("cfgjson|/home/a/shell.json|ok\ncfgjson|/home/a/theme.json|bad\n");
-        assert_eq!(probed.configs, vec![("/home/a/shell.json".to_string(), true), ("/home/a/theme.json".to_string(), false)]);
+    fn both_repair_streams_finish_before_the_exit_status() {
+        let fix = fixes::user("Test", "", vec![
+            "printf 'out\\n'; printf 'err\\n' >&2; exit 23".to_string(),
+        ]);
+        let lines = Mutex::new(Vec::new());
+        let code = run(&fix, |pid| assert!(pid > 0), |line| lines.lock().unwrap().push(line.to_owned()));
+        let mut lines = lines.into_inner().unwrap();
+        lines.sort();
+        assert_eq!(lines, ["err", "out"]);
+        assert_eq!(code, 23);
     }
 
     #[test]
@@ -336,6 +289,67 @@ mod tests {
         let mut statuses = vec![Status::Ok, Status::Info, Status::Fail, Status::Warn];
         statuses.sort();
         assert_eq!(statuses, vec![Status::Fail, Status::Warn, Status::Info, Status::Ok]);
+    }
+
+    #[test]
+    fn notes_neither_require_action_nor_count_as_passed() {
+        let mut report = Report::default();
+        for status in [Status::Fail, Status::Warn, Status::Info, Status::Ok] {
+            report.rows.push(Row {
+                id: String::new(), name: String::new(), detail: String::new(), status, prompt: false, fix: None,
+            });
+        }
+        let (issues, notes, passed) = report.sections();
+        assert_eq!(issues.len(), report.problems());
+        assert_eq!((issues.len(), notes.len(), passed.len()), (2, 1, 1));
+        assert_eq!(notes[0].status, Status::Info);
+        assert_eq!(passed[0].status, Status::Ok);
+    }
+
+    #[test]
+    fn failed_or_truncated_probes_do_not_offer_repairs() {
+        for pace in [Pace::Asked, Pace::Unasked] {
+            for output in [
+                Err(std::io::Error::other("no probe")),
+                Command::new("sh").args(["-c", "printf 'bin|wl-copy|missing\\n'; exit 9"]).output(),
+                Command::new("sh").args(["-c", "printf 'bin|wl-copy|missing\\n'"]).output(),
+            ] {
+                let report = checked_report(output, Path::new("/checkout"), pace);
+                assert_eq!(report.problems(), 1);
+                assert_eq!(report.rows.len(), 1);
+                let row = report.row("probe").unwrap();
+                assert!(row.fix.is_none() && !row.prompt);
+                assert!(report.missing_packages().is_empty() && report.outdated_halves().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn startup_preserves_package_order_and_only_prompts_for_installed_upgrades() {
+        let mut records = String::from("sandrunner|ok|ok\npkg|xdg-desktop-portal-hyprland|ok\npkg|qt6-wayland|missing\n");
+        records.push_str("ver|max-perf|4|2|1\nver|anti-heat|4|4|1\nver|redwall|3|1|0\n");
+        for needed in rows::BINARIES {
+            let state = match needed.binary {
+                "wl-copy" | "notify-send" | "brightnessctl" => "missing",
+                _ => "ok",
+            };
+            records.push_str(&format!("bin|{}|{state}\n", needed.binary));
+        }
+        let startup = Probed::read(&records);
+        assert!(rows::complete(&startup, Pace::Unasked));
+        assert!(!rows::complete(&startup, Pace::Asked));
+        let full = format!("{records}pipewire|inactive\n");
+        assert!(rows::complete(&Probed::read(&full), Pace::Asked));
+        assert!(!rows::complete(&Probed::read(&full.replace("bin|wl-copy|missing", "")), Pace::Asked));
+        let scan = |laptop| report(Probed::read(&records), Path::new("/checkout"), Pace::Unasked, laptop);
+        let desktop = scan(false);
+        assert_eq!(desktop.missing_packages(), ["wl-clipboard", "qt6-wayland", "libnotify"]);
+        assert_eq!(desktop.outdated_halves(), ["max-perf"]);
+        assert_eq!(desktop.halves["max-perf"].repo, 4);
+        assert!(desktop.row("sandrunner").is_some());
+        assert!(desktop.row("shell-updates").is_none());
+        assert!(desktop.row("hypr-config").is_none());
+        assert_eq!(scan(true).missing_packages(), ["wl-clipboard", "qt6-wayland", "libnotify", "brightnessctl"]);
     }
 
     /// Not part of the run: the scan shells out to the whole machine and

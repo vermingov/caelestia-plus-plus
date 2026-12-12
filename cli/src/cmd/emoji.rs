@@ -25,7 +25,7 @@ pub fn run(picker: bool) -> i32 {
     let Some(chosen) = proc::pipe(
         "fuzzel",
         &["--dmenu", "--placeholder=Type to search emojis"],
-        &emojis,
+        emojis,
     ) else {
         return 0; // dismissed
     };

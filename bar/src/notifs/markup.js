@@ -30,14 +30,14 @@ function hrefOf(attributes) {
     return LINKS.test(href) ? href : "";
 }
 
-export function runs(body) {
-    const out = [];
+export function parseBody(body) {
+    const parts = [];
     const style = { bold: 0, italic: 0, underline: 0, href: [] };
     const flags = { b: "bold", strong: "bold", i: "italic", em: "italic", u: "underline" };
 
     const push = text => {
         if (!text) return;
-        out.push({
+        parts.push({
             text: decode(text),
             bold: style.bold > 0,
             italic: style.italic > 0,
@@ -47,8 +47,11 @@ export function runs(body) {
     };
 
     const tag = /<(\/?)([a-z][a-z0-9]*)\b([^>]*)>/gi;
+    // After the final >, every < is literal. Otherwise each unfinished tag
+    // scans the rest of the same text looking for a closing bracket.
+    const complete = body.slice(0, body.lastIndexOf(">") + 1);
     let last = 0;
-    for (let match = tag.exec(body); match; match = tag.exec(body)) {
+    for (let match = tag.exec(complete); match; match = tag.exec(complete)) {
         push(body.slice(last, match.index));
         last = tag.lastIndex;
 
@@ -59,14 +62,6 @@ export function runs(body) {
         else if (flags[name]) style[flags[name]] = Math.max(0, style[flags[name]] + (closing ? -1 : 1));
     }
     push(body.slice(last));
-    return out;
-}
-
-/** The same body as one line of plain text, for the collapsed preview. */
-export function plain(body) {
-    return runs(body)
-        .map(run => run.text)
-        .join("")
-        .replace(/\s+/g, " ")
-        .trim();
+    const preview = parts.map(run => run.text).join("").replace(/\s+/g, " ").trim();
+    return { parts, preview };
 }

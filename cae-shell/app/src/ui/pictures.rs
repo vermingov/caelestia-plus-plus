@@ -26,18 +26,28 @@ impl<T: Eq + Hash + Clone + Into<Resource>> Pictures<T> {
         self.cache.clone()
     }
 
+    /// Animated views often draw the same cover for hundreds of frames.
+    /// Borrow the path until the image actually changes.
+    pub fn keep_one(&mut self, shown: Option<&T>, window: &mut Window, cx: &mut App) {
+        match shown {
+            None if self.held.is_empty() => {},
+            Some(image) if self.held.len() == 1 && self.held.contains(image) => {},
+            _ => self.keep_only(shown.cloned(), window, cx),
+        }
+    }
+
     /// Lets go of every picture that is not among `shown`. Called while
     /// drawing, before the pictures that stay are asked for.
     pub fn keep_only(&mut self, shown: impl IntoIterator<Item = T>, window: &mut Window, cx: &mut App) {
         let shown: HashSet<T> = shown.into_iter().collect();
-        let mut gone = self.held.difference(&shown).peekable();
+        let previous = std::mem::replace(&mut self.held, shown);
+        let mut gone = previous.into_iter().filter(|image| !self.held.contains(image)).peekable();
         if gone.peek().is_some() {
             self.cache.update(cx, |cache, cx| {
                 for resource in gone {
-                    cache.remove(&resource.clone().into(), window, cx);
+                    cache.remove(&resource.into(), window, cx);
                 }
             });
         }
-        self.held = shown;
     }
 }

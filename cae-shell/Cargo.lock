@@ -744,12 +744,28 @@ dependencies = [
 name = "cae-core"
 version = "0.1.0"
 dependencies = [
+ "async-io",
+ "cae-platform",
+ "futures-lite",
  "image",
  "libc",
  "pam",
+ "serde",
+ "serde_json",
+ "zbus",
+]
+
+[[package]]
+name = "cae-platform"
+version = "0.1.0"
+dependencies = [
+ "async-io",
+ "futures-lite",
+ "libc",
  "png 0.17.16",
  "serde",
  "serde_json",
+ "url",
  "zbus",
 ]
 

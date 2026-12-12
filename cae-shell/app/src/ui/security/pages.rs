@@ -62,12 +62,12 @@ fn row(symbol: &'static str, name: impl Into<SharedString>, said: impl Into<Shar
 
 /// The first page: how things stand, and a way into each of the others.
 pub fn overview(reach: &Reach, cx: &mut Context<Pane>) -> AnyElement {
-    let guards = reach.feeds.guards.read(cx).value.clone();
-    let starts = reach.starts.read(cx).len();
+    let guards = &reach.feeds.guards.read(cx).value;
+    let starts = reach.starts.len();
     let waiting: usize = guards.iter().map(|daemon| daemon.pending.len()).sum();
     let both_on = ["protection", "firewall"]
         .iter()
-        .all(|name| daemon(&guards, name).is_some_and(|daemon| daemon.connected && daemon.enabled));
+        .all(|name| daemon(guards, name).is_some_and(|daemon| daemon.connected && daemon.enabled));
 
     let (mark, headline, said) = if waiting > 0 {
         ("gpp_bad", "Action needed", format!("{waiting} waiting for a word from you"))
@@ -104,7 +104,7 @@ pub fn overview(reach: &Reach, cx: &mut Context<Pane>) -> AnyElement {
             </div>
 
             {...["protection", "firewall"].into_iter().map(|name| {
-                let (mark, said) = how(daemon(&guards, name));
+                let (mark, said) = how(daemon(guards, name));
                 let tab = if name == "protection" { Tab::Protection } else { Tab::Firewall };
                 row(mark, if name == "protection" { "Protection" } else { "Firewall" }, said, vec![
                     rsx! {
@@ -129,8 +129,8 @@ pub fn overview(reach: &Reach, cx: &mut Context<Pane>) -> AnyElement {
 /// One guard: whether it is on, and everything it remembers.
 pub fn guard(tab: Tab, reach: &Reach, cx: &mut Context<Pane>) -> AnyElement {
     let Some(name) = tab.daemon() else { return div().into_any_element() };
-    let guards = reach.feeds.guards.read(cx).value.clone();
-    let here = daemon(&guards, name).cloned();
+    let guards = &reach.feeds.guards.read(cx).value;
+    let here = daemon(guards, name);
     let watcher = reach.feeds.watcher.clone();
 
     let Some(here) = here.filter(|daemon| daemon.connected) else {
@@ -146,8 +146,7 @@ pub fn guard(tab: Tab, reach: &Reach, cx: &mut Context<Pane>) -> AnyElement {
         .into_any_element();
     };
 
-    let (enabled, rules) = (here.enabled, here.rules.clone());
-    let which = name.to_string();
+    let (enabled, rules) = (here.enabled, &here.rules);
     let switching = watcher.clone();
     let head = row(
         if enabled { "verified_user" } else { "gpp_bad" },
@@ -159,8 +158,8 @@ pub fn guard(tab: Tab, reach: &Reach, cx: &mut Context<Pane>) -> AnyElement {
                     id="enabled"
                     class="flex-none cursor-pointer"
                     onClick={move |_, _: &mut gpui::Window, cx: &mut App| {
-                        let (switching, which) = (switching.clone(), which.clone());
-                        cx.background_spawn(async move { switching.set_enabled(&which, !enabled) }).detach();
+                        let switching = switching.clone();
+                        cx.background_spawn(async move { switching.set_enabled(name, !enabled) }).detach();
                     }}
                 >
                     {switch(enabled)}
@@ -174,15 +173,18 @@ pub fn guard(tab: Tab, reach: &Reach, cx: &mut Context<Pane>) -> AnyElement {
         .iter()
         .enumerate()
         .map(|(at, rule)| {
-            let word = |key: &str| rule.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-            let (exe, action) = (word("exe"), word("action"));
-            let shown = if word("name").is_empty() { exe.rsplit('/').next().unwrap_or_default().to_string() } else { word("name") };
-            let allowed = action == "allow";
-            let (forgetting, which) = (watcher.clone(), name.to_string());
-            let (turning, turning_which, turning_exe, turning_name) = (watcher.clone(), name.to_string(), exe.clone(), shown.clone());
+            let word = |key: &str| rule.get(key).and_then(Value::as_str).unwrap_or_default();
+            let exe = word("exe").to_string();
+            let shown = match word("name") {
+                "" => exe.rsplit('/').next().unwrap_or_default(),
+                name => name,
+            }.to_string();
+            let allowed = word("action") == "allow";
+            let forgetting = watcher.clone();
+            let (turning, turning_exe, turning_name) = (watcher.clone(), exe.clone(), shown.clone());
             row(
                 if allowed { "check_circle" } else { "block" },
-                shown.clone(),
+                shown,
                 exe.clone(),
                 vec![
                     rsx! {
@@ -190,9 +192,9 @@ pub fn guard(tab: Tab, reach: &Reach, cx: &mut Context<Pane>) -> AnyElement {
                             base={chip(if allowed { "Allowed" } else { "Blocked" }, allowed)}
                             id={("rule", at)}
                             onClick={move |_, _: &mut gpui::Window, cx: &mut App| {
-                                let (turning, which, exe, name) = (turning.clone(), turning_which.clone(), turning_exe.clone(), turning_name.clone());
+                                let (turning, exe, label) = (turning.clone(), turning_exe.clone(), turning_name.clone());
                                 let other = if allowed { "deny" } else { "allow" };
-                                cx.background_spawn(async move { turning.set_rule(&which, &exe, other, &name) }).detach();
+                                cx.background_spawn(async move { turning.set_rule(name, &exe, other, &label) }).detach();
                             }}
                         />
                     }
@@ -202,8 +204,8 @@ pub fn guard(tab: Tab, reach: &Reach, cx: &mut Context<Pane>) -> AnyElement {
                             base={round("delete", false)}
                             id={("forget", at)}
                             onClick={move |_, _: &mut gpui::Window, cx: &mut App| {
-                                let (forgetting, which, exe) = (forgetting.clone(), which.clone(), exe.clone());
-                                cx.background_spawn(async move { forgetting.delete_rule(&which, &exe) }).detach();
+                                let (forgetting, exe) = (forgetting.clone(), exe.clone());
+                                cx.background_spawn(async move { forgetting.delete_rule(name, &exe) }).detach();
                             }}
                         />
                     }
@@ -237,8 +239,8 @@ fn nothing_when(empty: bool) -> Option<gpui::Div> {
 }
 
 /// What starts itself when the desktop does.
-pub fn startup(reach: &Reach, cx: &mut Context<Pane>) -> AnyElement {
-    let entries = reach.starts.read(cx).clone();
+pub fn startup(reach: &Reach) -> AnyElement {
+    let entries = &reach.starts;
     let rows: Vec<AnyElement> = entries
         .iter()
         .enumerate()

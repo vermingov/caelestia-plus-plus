@@ -32,7 +32,7 @@ fn picture(entry: &Entry) -> impl IntoElement + use<> {
     if !entry.glyph.is_empty() {
         return rsx! {
             <div class="flex flex-none items-center justify-center size-[26px]" text_color={theme::text_dim()}>
-                {glyph(entry.glyph.clone(), px(20.))}
+                {glyph(&entry.glyph, px(20.))}
             </div>
         }
         .into_any_element();
@@ -86,18 +86,18 @@ pub fn row(entry: &Entry, selected: bool) -> Div {
                     text_size={px(14.)}
                     text_color={if failed { theme::alert() } else { theme::text() }}
                 >
-                    {SharedString::from(entry.name.clone())}
+                    {SharedString::from(&entry.name)}
                 </div>
                 {...(!entry.comment.is_empty()).then(|| rsx! {
                     <div class="truncate" text_size={px(12.)} text_color={theme::text_dim()}>
-                        {SharedString::from(entry.comment.clone())}
+                        {SharedString::from(&entry.comment)}
                     </div>
                 })}
             </div>
             {...mark(entry)}
             {...(entry.trailing != "Application" && !entry.trailing.is_empty()).then(|| rsx! {
                 <div class="flex-none" text_size={px(12.)} text_color={if danger { theme::warn() } else { theme::text_faint() }}>
-                    {SharedString::from(entry.trailing.clone())}
+                    {SharedString::from(&entry.trailing)}
                 </div>
             })}
             {...selected.then(|| glyph("keyboard_return", px(18.)).text_color(theme::accent_ink()))}
@@ -143,7 +143,7 @@ pub fn tile(entry: &Entry, width: Pixels, current: bool) -> Div {
                 shadow={if current { theme::tile_lifted() } else { theme::glass_rim() }}
             />
             <div class="flex-none truncate px-[10px] pt-[7px] font-medium" text_size={px(12.)}>
-                {SharedString::from(entry.name.clone())}
+                {SharedString::from(&entry.name)}
             </div>
             {...entry.marked.then(|| rsx! {
                 <div

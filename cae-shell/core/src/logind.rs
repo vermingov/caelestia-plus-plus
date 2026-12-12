@@ -10,7 +10,11 @@
 //! with the lock screen itself: from a terminal, on another seat or over
 //! ssh, `loginctl unlock-session` reaches here.
 
-use zbus::blocking::{Connection, Proxy};
+use std::time::Duration;
+
+use async_io::Timer;
+use futures_lite::{StreamExt, future::or};
+use zbus::{Connection, Proxy};
 use zbus::zvariant::OwnedObjectPath;
 
 const MANAGER: (&str, &str, &str) =
@@ -26,60 +30,98 @@ pub enum Said {
     Sleeping,
 }
 
-/// Calls `heard` for each of them, for as long as the session lasts.
-/// Blocking; meant for a thread of its own.
-///
-/// One thread per signal, because a blocking stream blocks: waiting on one
-/// of them would mean hearing nothing from the other two.
-pub fn watch(mut heard: impl FnMut(Said)) {
-    let Ok(bus) = Connection::system() else { return eprintln!("cae: no system bus, so nothing is heard from logind") };
-
-    // Sleep is the machine's, not the session's: it is heard whether or not
-    // a session is found, so a lid that closes still locks the screen first.
-    let mut listeners = vec![(MANAGER.1.to_string(), MANAGER.2, "PrepareForSleep")];
-    match this_session(&bus) {
-        Some((_, session)) => {
-            listeners.push((session.clone(), SESSION, "Lock"));
-            listeners.push((session, SESSION, "Unlock"));
+/// Drive both subscriptions on the calling worker. A slow or missing
+/// session must not block sleep notifications.
+pub fn watch(heard: impl Fn(Said)) {
+    zbus::block_on(async {
+        let mut pause = 1;
+        loop {
+            let _ = connected(&heard, &mut pause).await;
+            retry(&mut pause, "system bus").await;
         }
-        None => eprintln!("cae: logind knows no graphical session of this user's, so only sleep is heard from it"),
-    }
+    });
+}
 
-    let (said, from_logind) = std::sync::mpsc::channel();
-    for (path, interface, signal) in listeners {
-        let (bus, said) = (bus.clone(), said.clone());
-        std::thread::Builder::new()
-            .name(format!("logind-{signal}"))
-            .spawn(move || {
-                let Ok(proxy) = Proxy::new(&bus, MANAGER.0, path, interface) else { return };
-                let Ok(messages) = proxy.receive_signal(signal) else { return };
-                for message in messages {
-                    let what = match signal {
-                        "Lock" => Said::Lock,
-                        "Unlock" => Said::Unlock,
-                        // True on the way down and false on the way back up;
-                        // only the first is a moment to do anything about.
-                        _ if message.body().deserialize::<bool>().unwrap_or(false) => Said::Sleeping,
-                        _ => continue,
-                    };
-                    if said.send(what).is_err() {
-                        return;
-                    }
+async fn connected(heard: &impl Fn(Said), pause: &mut u64) -> zbus::Result<()> {
+    let bus = zbus::connection::Builder::system()?.internal_executor(false).build().await?;
+    // Dropping signal streams schedules cleanup, even after the socket has
+    // closed. Drive those tasks until the last connection reference is gone.
+    let executor = bus.executor().clone();
+    let events = async {
+        let result = listen(&bus, heard, pause).await;
+        bus.graceful_shutdown().await;
+        result
+    };
+    or(events, async {
+        loop {
+            executor.tick().await;
+        }
+    }).await
+}
+
+async fn listen(bus: &Connection, heard: &impl Fn(Said), pause: &mut u64) -> zbus::Result<()> {
+    let manager = Proxy::new(bus, MANAGER.0, MANAGER.1, MANAGER.2).await?;
+    let mut sleep = manager.receive_signal("PrepareForSleep").await?;
+    let mut owners = manager.receive_owner_changed().await?;
+    *pause = 1;
+
+    let sleeping = async {
+        while let Some(message) = sleep.next().await {
+            if message.body().deserialize::<bool>().unwrap_or(false) {
+                heard(Said::Sleeping);
+            }
+        }
+    };
+    let sessions = async {
+        // A replacement login manager can give the session a different path.
+        // Prefer the owner change over an event queued for the previous path.
+        loop {
+            let replaced = async { owners.next().await.is_some() };
+            if !or(replaced, watch_session(bus, heard)).await {
+                break;
+            }
+        }
+    };
+    or(sleeping, sessions).await;
+    Ok(())
+}
+
+async fn watch_session(bus: &Connection, heard: &impl Fn(Said)) -> bool {
+    let mut pause = 1;
+    while !bus.is_closed() {
+        // A single stream preserves the order of quick Lock/Unlock pairs.
+        if let Some((_, path)) = this_session(bus).await
+            && let Ok(proxy) = Proxy::new(bus, MANAGER.0, path, SESSION).await
+            && let Ok(mut signals) = proxy.receive_all_signals().await
+        {
+            while let Some(message) = signals.next().await {
+                pause = 1;
+                match message.header().member().map(|name| name.as_str()) {
+                    Some("Lock") => heard(Said::Lock),
+                    Some("Unlock") => heard(Said::Unlock),
+                    _ => {}
                 }
-            })
-            .ok();
+            }
+        }
+        retry(&mut pause, "logind session").await;
     }
-    drop(said);
+    false
+}
 
-    for what in from_logind {
-        heard(what);
+async fn retry(pause: &mut u64, what: &str) {
+    if *pause == 1 {
+        eprintln!("cae: {what} unavailable, retrying");
     }
+    Timer::after(Duration::from_secs(*pause)).await;
+    *pause = (*pause * 2).min(30);
 }
 
 /// The id of the graphical session this shell draws for, which is what
 /// `loginctl terminate-session` is to be told when logging out.
 pub fn session_id() -> Option<String> {
-    this_session(&Connection::system().ok()?).map(|(id, _)| id)
+    zbus::block_on(async {
+        this_session(&Connection::system().await.ok()?).await.map(|(id, _)| id)
+    })
 }
 
 /// The graphical session this shell draws for, by id and by path.
@@ -90,26 +132,25 @@ pub fn session_id() -> Option<String> {
 /// environment has no id, logind answers "does not belong to any known
 /// session" for its pid, and the session it draws for is the one logind
 /// keeps as the user's display.
-fn this_session(bus: &Connection) -> Option<(String, String)> {
-    let manager = Proxy::new(bus, MANAGER.0, MANAGER.1, MANAGER.2).ok()?;
-    let path_of = |id: &str| manager.call::<_, _, OwnedObjectPath>("GetSession", &(id)).ok();
+async fn this_session(bus: &Connection) -> Option<(String, String)> {
+    let manager = Proxy::new(bus, MANAGER.0, MANAGER.1, MANAGER.2).await.ok()?;
 
     // By the id the session hands every process in it, so that a machine
     // with two sessions open is not a machine where the wrong one is locked.
     if let Ok(id) = std::env::var("XDG_SESSION_ID")
-        && let Some(path) = path_of(&id)
+        && let Ok(path) = manager.call::<_, _, OwnedObjectPath>("GetSession", &id).await
     {
         return Some((id, path.to_string()));
     }
-    if let Ok(path) = manager.call::<_, _, OwnedObjectPath>("GetSessionByPID", &(std::process::id()))
-        && let Ok(session) = Proxy::new(bus, MANAGER.0, path.as_str(), SESSION)
-        && let Ok(id) = session.get_property::<String>("Id")
+    if let Ok(path) = manager.call::<_, _, OwnedObjectPath>("GetSessionByPID", &std::process::id()).await
+        && let Ok(session) = Proxy::new(bus, MANAGER.0, path.as_str(), SESSION).await
+        && let Ok(id) = session.get_property::<String>("Id").await
     {
         return Some((id, path.to_string()));
     }
     // SAFETY: `getuid` cannot fail and touches nothing.
-    let user = manager.call::<_, _, OwnedObjectPath>("GetUser", &(unsafe { libc::getuid() })).ok()?;
-    let user = Proxy::new(bus, MANAGER.0, user.as_str(), "org.freedesktop.login1.User").ok()?;
-    let (id, path) = user.get_property::<(String, OwnedObjectPath)>("Display").ok()?;
+    let user = manager.call::<_, _, OwnedObjectPath>("GetUser", &(unsafe { libc::getuid() })).await.ok()?;
+    let user = Proxy::new(bus, MANAGER.0, user.as_str(), "org.freedesktop.login1.User").await.ok()?;
+    let (id, path) = user.get_property::<(String, OwnedObjectPath)>("Display").await.ok()?;
     (!id.is_empty()).then(|| (id, path.to_string()))
 }

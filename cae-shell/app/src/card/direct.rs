@@ -88,12 +88,16 @@ impl<K: Copy + PartialEq> Handed<K> {
     /// before, as a swapchain would.
     pub fn paint(&mut self, sending: impl FnOnce(), key: Option<K>, fill: impl FnOnce(&Mapped), record: impl FnOnce(&Card, &Frame<K>)) -> Result<Painted, Fault> {
         let device = &self.card.device;
-        // SAFETY: fences of this target's own.
-        let free = self.outs.iter().position(|out| {
-            !out.held.load(Ordering::Acquire) && unsafe { device.get_fence_status(out.frame.done) }.unwrap_or(false)
-        });
-        let Some(at) = free else { return Ok(Painted::NotNow) };
-        let out = &mut self.outs[at];
+        let mut free = None;
+        for out in &mut self.outs {
+            // SAFETY: this target owns the fence. Skip busy images without
+            // blocking, but report a lost device to the drawer.
+            if !out.held.load(Ordering::Acquire) && unsafe { device.get_fence_status(out.frame.done) }? {
+                free = Some(out);
+                break;
+            }
+        }
+        let Some(out) = free else { return Ok(Painted::NotNow) };
         draw(&self.card, &mut out.frame, self.extent, self.pass, key, fill, record, &[], &[])?;
         // The compositor reads what it is given at once, and nothing tells it
         // to wait for the card: so the card is waited for here. A fraction of
@@ -113,6 +117,10 @@ impl<K: Copy + PartialEq> Handed<K> {
 impl<K> Handed<K> {
     /// Waits until the card is done with every image.
     pub fn idle(&self) {
+        // Exporting the first image may have failed during setup.
+        if self.outs.is_empty() {
+            return;
+        }
         let fences: Vec<vk::Fence> = self.outs.iter().map(|out| out.frame.done).collect();
         // SAFETY: fences of this target's own.
         let _ = unsafe { self.card.device.wait_for_fences(&fences, true, PATIENCE) };

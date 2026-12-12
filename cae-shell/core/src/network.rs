@@ -4,6 +4,8 @@
 
 use std::net::Ipv4Addr;
 
+use crate::services;
+
 fn nmcli(args: &[&str]) -> Result<String, String> {
     let output = std::process::Command::new("nmcli").args(args).output().map_err(|error| error.to_string())?;
     if output.status.success() {
@@ -12,10 +14,12 @@ fn nmcli(args: &[&str]) -> Result<String, String> {
     Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
 }
 
-/// Whether the wireless radio is on, which is not the same as being
-/// connected to anything.
-pub fn wifi_enabled() -> bool {
-    nmcli(&["-t", "-f", "WIFI", "general", "status"]).is_ok_and(|said| said.trim() == "enabled")
+/// Both network panels show the radio separately from the active link.
+/// Skip the saved profiles and access point scan when the radio is off.
+pub fn connections(list: fn() -> Vec<services::Wifi>) -> (Option<bool>, Vec<services::Wifi>, Vec<services::Ethernet>) {
+    let radio = services::wifi_enabled();
+    let networks = if radio == Some(true) { list() } else { Vec::new() };
+    (radio, networks, services::ethernet())
 }
 
 /// What a device that is up has been given.
@@ -56,17 +60,6 @@ fn parse_link(listing: &str) -> Link {
     link
 }
 
-fn bytes(count: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut amount = count as f64;
-    let mut unit = 0;
-    while amount >= 1024. && unit < UNITS.len() - 1 {
-        amount /= 1024.;
-        unit += 1;
-    }
-    if unit == 0 { format!("{count} B") } else { format!("{amount:.1} {}", UNITS[unit]) }
-}
-
 pub fn link(interface: &str) -> Link {
     let fields = "GENERAL.HWADDR,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS";
     let mut link = parse_link(&nmcli(&["-t", "-f", fields, "device", "show", interface]).unwrap_or_default());
@@ -78,7 +71,7 @@ pub fn link(interface: &str) -> Link {
     // speed and is not one.
     link.speed = counter("speed").map(|speed| format!("{speed} Mb/s")).unwrap_or_default();
     link.carried = match (counter("statistics/rx_bytes"), counter("statistics/tx_bytes")) {
-        (Some(received), Some(sent)) => bytes(received + sent),
+        (Some(received), Some(sent)) => crate::machine::bytes((received + sent) as f64),
         _ => String::new(),
     };
     link
@@ -253,12 +246,5 @@ mod tests {
         assert!(!is_address_with_prefix("192.168.1.500/24"));
         assert!(is_address("10.0.0.1") && !is_address("10.0.0"));
         assert!(is_address_list("1.1.1.1, 9.9.9.9") && !is_address_list("1.1.1.1,") && !is_address_list(""));
-    }
-
-    #[test]
-    fn bytes_are_said_the_way_a_person_would() {
-        assert_eq!(bytes(512), "512 B");
-        assert_eq!(bytes(1536), "1.5 KB");
-        assert_eq!(bytes(3 * 1024 * 1024 * 1024), "3.0 GB");
     }
 }

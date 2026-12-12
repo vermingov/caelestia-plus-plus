@@ -1,7 +1,8 @@
 # caelestia-launcher
 
-The application launcher, as a Tauri app: a Rust backend and a Vue frontend in
-a WebKitGTK webview.
+This standalone Tauri host is for development. The native shell and the
+legacy bar each include the launcher. Running two hosts at once would
+make them compete for the same socket.
 
 ## Why it is a separate process
 
@@ -26,18 +27,23 @@ a white outline.
 
 ## Layout
 
-    src/            the Vue frontend
-    src-tauri/      the Rust backend
-      apps.rs       desktop entries, read off disk
-      search.rs     ranking: prefix beats word start beats subsequence
-      usage.rs      how often each app is launched, decaying over a fortnight
-      icons.rs      icon name to file, cached per session
-      lib.rs        the Tauri app, the layer surface, the control socket
+    src/                           standalone frontend entry point
+    src-tauri/                     standalone Tauri window and CLI
+    ../bar/src/launcher/           shared Vue components and styles
+    ../bar/src-tauri/src/launcher/ Tauri commands and placement
+    ../cae-shell/platform/         launcher engine and desktop services
 
 ## Building
 
-    ./install.sh
+From this directory inside a full checkout, run
 
-Needs `cargo`, `npm`, and WebKitGTK 4.1. `gtk-layer-shell` is optional but
-wanted: with it the window is an overlay layer surface with the keyboard to
-itself; without it, an always-on-top window.
+    npm ci
+    npm run build
+    cargo build --locked --manifest-path src-tauri/Cargo.toml
+
+Add `--features layer-shell` for overlay support. Building requires Cargo,
+npm and WebKitGTK 4.1. The standalone host can build without the bar's
+`node_modules` directory.
+
+For the legacy bar with the launcher included, use `../bar/install.sh`.
+Here `./install.sh --uninstall` only removes a previous standalone install.

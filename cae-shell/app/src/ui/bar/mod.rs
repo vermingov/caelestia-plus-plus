@@ -10,6 +10,7 @@ mod outputs;
 mod pieces;
 mod readouts;
 mod strip;
+mod titles;
 mod tray;
 pub(super) mod visualiser;
 mod workspaces;
@@ -28,7 +29,6 @@ use crate::ui::screen::{self, Screens};
 use crate::ui::pointer;
 
 use strip::Strip;
-use visualiser::Visualiser;
 
 /// What the compositor's rules match on. The same name the old bar used, so
 /// every rule written for it still applies.
@@ -36,18 +36,12 @@ const NAMESPACE: &str = "caelestia-bar";
 
 pub struct Bar {
     strip: Entity<Strip>,
-    visualiser: Entity<Visualiser>,
-    feeds: Feeds,
 }
 
 impl Bar {
-    fn new(output: String, feeds: &Feeds, cx: &mut Context<Self>) -> Bar {
-        // The entry list decides whether the spectrum is drawn at all, and
-        // that can change while the bar is up.
-        crate::ui::redraw_on(cx, &feeds.settings);
-        let strip = cx.new(|cx| Strip::new(output.clone(), feeds, cx));
-        let visualiser = cx.new(|cx| Visualiser::new(output, feeds, &strip, cx));
-        Bar { visualiser, strip, feeds: feeds.clone() }
+    fn new(output: String, preview: bool, feeds: &Feeds, cx: &mut Context<Self>) -> Bar {
+        let strip = cx.new(|cx| Strip::new(output, preview, feeds, cx));
+        Bar { strip }
     }
 }
 
@@ -58,7 +52,13 @@ fn pill_box() -> StyleRefinement {
 
 impl Render for Bar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let spectrum = self.feeds.settings.read(cx).value.layout.entries.iter().any(|entry| entry == "visualiser");
+        // GPUI replays the dependencies of cached children. Omit both
+        // children while covered so only the strip's visibility notification
+        // can bring the bar back. Keep the layer and its reserved height.
+        let strip = self.strip.read(cx);
+        if !strip.visible() {
+            return div().size_full().into_any_element();
+        }
 
         rsx! {
             <div class="relative size-full" font_family={theme::FONT}>
@@ -70,11 +70,11 @@ impl Render for Bar {
                     h={theme::PILL}
                     bg={theme::face()}
                 />
-                {...spectrum.then(|| self.visualiser.clone().cached(pill_box()))}
+                {...strip.visualiser.as_ref().map(|view| view.clone().cached(pill_box()))}
                 {self.strip.clone().cached(pill_box())}
                 {pointer::see_out()}
             </div>
-        }
+        }.into_any_element()
     }
 }
 
@@ -86,7 +86,7 @@ pub fn keep_on_every_output(cx: &mut App, screens: &Entity<Screens>, feeds: &Fee
 }
 
 /// Opens a bar on one output.
-fn open(cx: &mut App, display: DisplayId, output: String, feeds: &Feeds, preview: bool) -> Option<AnyWindowHandle> {
+fn open(cx: &mut App, display: DisplayId, output: &str, feeds: &Feeds, preview: bool) -> Option<AnyWindowHandle> {
     let height = theme::PILL + theme::FLOAT;
     let options = WindowOptions {
         titlebar: None,
@@ -102,8 +102,8 @@ fn open(cx: &mut App, display: DisplayId, output: String, feeds: &Feeds, preview
     };
 
     let feeds = feeds.clone();
-    let name = output.clone();
-    match cx.open_window(options, move |_, cx| cx.new(|cx| Bar::new(name, &feeds, cx))) {
+    let name = output.to_owned();
+    match cx.open_window(options, move |_, cx| cx.new(|cx| Bar::new(name, preview, &feeds, cx))) {
         Ok(window) => Some(window.into()),
         Err(error) => {
             eprintln!("cae: cannot open a bar on {output}: {error}");

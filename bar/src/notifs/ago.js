@@ -1,4 +1,4 @@
-import { onBeforeUnmount, ref } from "vue";
+import { ref, watch } from "vue";
 
 /**
  * "now", "4m", "2h", "3d": how long ago something happened, as short as the
@@ -14,16 +14,14 @@ export function ago(time, now) {
     return `${minutes}m`;
 }
 
-/**
- * One clock for every timestamp on the page.
- *
- * The shell gave each notification a timer of its own, three hundred of them
- * ticking at different rates. Nothing here is more precise than a minute, so
- * one reading shared by everything that shows a time is all it takes.
- */
-export function useNow(every = 20000) {
+// One clock for visible timestamps. Refresh immediately after an idle spell.
+export function useNow(visible, every = 20000) {
     const now = ref(Date.now());
-    const timer = setInterval(() => (now.value = Date.now()), every);
-    onBeforeUnmount(() => clearInterval(timer));
+    watch(visible, (active, _, cleanup) => {
+        if (!active) return;
+        now.value = Date.now();
+        const timer = setInterval(() => (now.value = Date.now()), every);
+        cleanup(() => clearInterval(timer));
+    }, { immediate: true });
     return now;
 }

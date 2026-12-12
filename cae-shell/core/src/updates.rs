@@ -19,14 +19,24 @@ pub struct Found {
     pub changes: Vec<String>,
 }
 
-/// Fetches the tags and compares. An error is the network's, nearly always.
-pub fn check() -> Result<Found, String> {
+/// Polls and System Check need the count, never the full list of subjects.
+pub fn summary() -> Result<Found, String> {
     git(&["fetch", "--quiet", "--tags", "--prune", "--prune-tags", "origin"]).ok_or("Could not reach the update server")?;
-    let tags = git(&["tag", "--list", "v*", "--sort=-v:refname"]).unwrap_or_default();
-    let Some(release) = tags.lines().next().map(str::to_string) else { return Ok(Found::default()) };
-
+    let tags = git(&["tag", "--list", "v*", "--sort=-v:refname"]).ok_or("Could not read the release tags")?;
+    let Some(release) = tags.lines().next() else { return Ok(Found::default()) };
     let range = format!("HEAD..{release}^{{commit}}");
-    let behind = git(&["rev-list", "--count", &range]).and_then(|count| count.parse().ok()).unwrap_or(0);
-    let changes = git(&["log", "--format=%s", &range]).unwrap_or_default().lines().map(str::to_string).collect();
-    Ok(Found { release, behind, changes })
+    let behind = git(&["rev-list", "--count", &range])
+        .and_then(|count| count.parse().ok())
+        .ok_or("Could not compare the checkout with the latest release")?;
+    Ok(Found { release: release.to_string(), behind, changes: Vec::new() })
+}
+
+/// Only the Updates page displays the individual changes.
+pub fn check() -> Result<Found, String> {
+    let mut found = summary()?;
+    if found.behind > 0 {
+        let range = format!("HEAD..{}^{{commit}}", found.release);
+        found.changes = git(&["log", "--format=%s", &range]).unwrap_or_default().lines().map(str::to_string).collect();
+    }
+    Ok(found)
 }

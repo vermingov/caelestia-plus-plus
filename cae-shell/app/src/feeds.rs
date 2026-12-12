@@ -6,12 +6,15 @@
 //! the value on a channel, and a task on that thread moves it into the entity
 //! the views are watching. Nothing is polled from the drawing side.
 
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+mod delivery;
 
-use cae_core::{config, guards, hypr, logo, media, notifs, services, spectrum, system, tray, volume};
-use futures::{Stream, StreamExt};
-use futures::channel::mpsc::{UnboundedSender, unbounded};
+use std::sync::Arc;
+use std::time::Duration;
+
+use cae_core::{battery, config, guards, hypr, idling, logo, media, notifs, services, spectrum, system, tray};
+pub(crate) use delivery::ordered;
+use delivery::{deliver, latest, pump};
+use futures::Stream;
 use gpui::{App, AppContext, Entity, Global};
 
 /// The latest value of one thing the shell shows.
@@ -19,24 +22,32 @@ pub struct Feed<T> {
     pub value: T,
 }
 
-/// All three parts of the bar use the same snapshot of the two files.
-#[derive(Clone, PartialEq)]
+/// Derive each component's settings from one snapshot on the settings worker.
 pub struct Settings {
+    pub files: Arc<config::Snapshot>,
     pub logo: logo::Logo,
     pub workspaces: logo::BarConfig,
     pub layout: logo::Layout,
+    pub notifications: logo::NotifsConfig,
+    pub battery: battery::Settings,
+    pub idle: idling::Settings,
+    pub background: crate::background::Settings,
 }
 
 impl Settings {
     pub fn read() -> Settings {
-        Self::from_files(&config::Snapshot::read())
+        Self::from_files(config::Snapshot::read())
     }
 
-    pub fn from_files(files: &config::Snapshot) -> Settings {
+    fn from_files(files: config::Snapshot) -> Settings {
+        let (logo, workspaces, layout) = logo::bar_from(&files.shell, &files.prefs);
+        let notifications = logo::notifs_config_from(&files.shell);
         Settings {
-            logo: logo::read_from(&files.shell, &files.prefs),
-            workspaces: logo::bar_config_from(&files.shell),
-            layout: logo::layout_from(&files.shell, &files.prefs),
+            logo, workspaces, layout, notifications,
+            battery: battery::Settings::said_by(&files.shell),
+            idle: idling::Settings::said_by(&files.shell),
+            background: crate::background::Settings::from_files(&files),
+            files: Arc::new(files),
         }
     }
 }
@@ -54,10 +65,11 @@ pub struct Feeds {
     pub hypr: Entity<Feed<hypr::State>>,
     pub system: Entity<Feed<system::Snapshot>>,
     pub services: Entity<Feed<services::Snapshot>>,
-    pub tray: Entity<Feed<Vec<tray::Item>>>,
+    pub tray: Entity<Feed<Arc<[tray::Item]>>>,
     pub media: Entity<Feed<Option<media::NowPlaying>>>,
     pub spectrum: Entity<Feed<Spectrum>>,
     pub settings: Entity<Feed<Settings>>,
+    pub settings_changed: Sooner,
     /// Every notification there is, newest first, and what state the centre
     /// and do-not-disturb are in. The bell reads a summary of it.
     pub notifs: Entity<Feed<notifs::Feed>>,
@@ -125,64 +137,25 @@ pub fn act(cx: &mut App, work: impl FnOnce() + Send + 'static) {
 /// from a button on a panel is not handed down a tree the way a bar is.
 impl Global for Feeds {}
 
-/// How often the readouts are re-read. A second is the rate at which a CPU
-/// percentage means anything.
-const TICK: Duration = Duration::from_secs(1);
-
-/// The slow tick. Everything on it is a question put to somebody else, so it
-/// runs at the rate a person would notice a stale answer at.
-const SLOW_TICK: Duration = Duration::from_secs(5);
-
 /// How often the shell looks for a newer release of itself. Rarely: it is a
 /// fetch over the network, and a release is a thing that happens on a good
 /// day, not on a good minute.
 const UPDATE_CHECK: Duration = Duration::from_secs(3 * 60 * 60);
 
-/// Land changes on the UI thread until the feed goes away.
-fn deliver<T: 'static>(cx: &mut App, entity: &Entity<Feed<T>>, mut values: impl Stream<Item = T> + Unpin + 'static) {
-    let entity = entity.downgrade();
-    cx.spawn(async move |cx| {
-        while let Some(value) = values.next().await {
-            let landed = entity.update(cx, |feed, cx| {
-                feed.value = value;
-                cx.notify();
-            });
-            if landed.is_err() {
-                break;
-            }
-        }
-    })
-    .detach();
-}
-
-/// Ordered feeds deliver every change, including intermediate transitions.
-fn pump<T: Send + 'static>(
-    cx: &mut App,
-    entity: &Entity<Feed<T>>,
-    produce: impl FnOnce(UnboundedSender<T>) + Send + 'static,
-) {
-    let (tx, rx) = unbounded();
-    std::thread::spawn(move || produce(tx));
-    deliver(cx, entity, rx);
-}
-
-/// For feeds that already skip intermediate frames, replace the pending
-/// snapshot at the producer. Only the empty-to-full transition queues a
-/// wakeup, so even a stalled UI holds at most one waiting frame.
-fn latest<T: Send>() -> (impl Fn(T) + Clone + Send, impl Stream<Item = T> + Unpin) {
-    let slot = Arc::new(Mutex::new(None));
-    let pending = slot.clone();
-    let (wake, changes) = unbounded::<()>();
-    let send = move |value| {
-        if slot.lock().unwrap().replace(value).is_none() {
-            let _ = wake.unbounded_send(());
-        }
-    };
-    let values = changes.map(move |()| pending.lock().unwrap().take().expect("a wakeup has a pending value"));
-    (send, values)
+/// Subscribe before taking the snapshot. Changes after the read then
+/// reach the UI even if they arrive while the other feeds are starting.
+fn notification_feed(server: &notifs::Notifs) -> (notifs::Feed, impl Stream<Item = notifs::Feed> + Unpin + use<>) {
+    let (publish, notifications) = latest();
+    server.on_change(move |feed| publish(feed.clone()));
+    (server.feed(), notifications)
 }
 
 impl Feeds {
+    /// Settings for panels that read their options only when opening.
+    pub fn shell<'a>(&self, cx: &'a App) -> &'a serde_json::Value {
+        &self.settings.read(cx).value.files.shell
+    }
+
     /// `serving` is whether this process is the desktop's notification
     /// server and tray watcher. A shell run beside the real one, to look at
     /// it, must not be: there is one bus name for each, and one socket, and
@@ -191,18 +164,28 @@ impl Feeds {
     pub fn start(cx: &mut App, serving: bool) -> Feeds {
         let watcher = Arc::new(guards::Watcher::start());
         let server = if serving { notifs::start() } else { notifs::Notifs::new() };
+        let (initial_notifications, notifications) = notification_feed(&server);
         let (sooner, asked) = std::sync::mpsc::sync_channel(1);
+        let (settings_changed, saved) = std::sync::mpsc::sync_channel(1);
 
+        let (initial_desktop, desktop_changes) = hypr::subscribe();
+
+        // The tray, media and service workers all deliver an initial snapshot.
+        // Querying D-Bus here as well would hold up the first frame.
+        // Stamp before reading so a change during startup is picked up by
+        // the first poll, even if the worker has not started yet.
+        let initial_stamp = logo::stamp();
         let feeds = Feeds {
-            hypr: cx.new(|_| Feed { value: hypr::read_state() }),
+            hypr: cx.new(|_| Feed { value: initial_desktop }),
             system: cx.new(|_| Feed { value: system::Snapshot::default() }),
-            services: cx.new(|_| Feed { value: services::read(watcher.read()) }),
-            tray: cx.new(|_| Feed { value: tray::items() }),
-            media: cx.new(|_| Feed { value: media::now() }),
+            services: cx.new(|_| Feed { value: services::Snapshot::default() }),
+            tray: cx.new(|_| Feed { value: Arc::default() }),
+            media: cx.new(|_| Feed { value: None }),
             spectrum: cx.new(|_| Feed { value: Spectrum::default() }),
             settings: cx.new(|_| Feed { value: Settings::read() }),
-            notifs: cx.new(|_| Feed { value: server.feed() }),
-            server: server.clone(),
+            settings_changed: Sooner(settings_changed),
+            notifs: cx.new(|_| Feed { value: initial_notifications }),
+            server,
             serving,
             guards: cx.new(|_| Feed { value: watcher.detail() }),
             watcher: watcher.clone(),
@@ -212,19 +195,25 @@ impl Feeds {
             sooner: Sooner(sooner),
         };
 
-        pump(cx, &feeds.hypr, |tx| hypr::watch(move |state| drop(tx.unbounded_send(state))));
-        pump(cx, &feeds.tray, move |tx| {
-            if serving {
-                cae_core::watcher::serve();
+        pump(cx, &feeds.hypr, move |send| {
+            for state in desktop_changes {
+                if !send(state) {
+                    break;
+                }
             }
-            tray::watch(move |items| drop(tx.unbounded_send(items)))
         });
-        pump(cx, &feeds.media, |tx| media::watch(move |now| drop(tx.unbounded_send(now))));
+        // Each tray update replaces the entire list, including its icons.
+        let (icons, snapshots) = latest();
+        deliver(cx, &feeds.tray, snapshots);
+        std::thread::spawn(move || tray::watch(serving, icons));
+        pump(cx, &feeds.media, |send| media::watch(|now| {
+            send(now);
+        }));
         let wanted = feeds.spectrum_wanted.clone();
         let (frame, frames) = latest();
         deliver(cx, &feeds.spectrum, frames);
         std::thread::spawn(move || spectrum::watch(&wanted, move |bars, live| frame(Spectrum { bars, live })));
-        pump(cx, &feeds.system, sample_system);
+        pump(cx, &feeds.system, |send| system::watch(|sample| send(sample.clone())));
 
         // The daemon threads own the callback. A parked thread and a strong
         // reference from the callback back to its watcher are unnecessary.
@@ -240,7 +229,9 @@ impl Feeds {
         // Catch changes between the initial read and registering the callback.
         refresh();
 
-        pump(cx, &feeds.services, move |tx| sample_services(tx, watcher, asked));
+        pump(cx, &feeds.services, move |send| {
+            services::watch(&watcher, Some(asked), |state| send(state.clone()));
+        });
         // A single subscription keeps already-open panels in sync, including
         // those with no other reason to listen to bar preferences.
         let layout = &feeds.settings.read(cx).value.layout;
@@ -253,7 +244,7 @@ impl Feeds {
                 cx.refresh_windows();
             }
         }).detach();
-        pump(cx, &feeds.settings, watch_settings);
+        pump(cx, &feeds.settings, move |send| watch_settings(send, initial_stamp, saved));
         // Nothing draws this: it says so once, the way the shell it replaced
         // did, and the settings show what there is to know.
         if serving {
@@ -261,79 +252,9 @@ impl Feeds {
         }
         // Each update contains the full history and popup state. A burst of
         // progress updates needs only one pending snapshot on the UI thread.
-        let (publish, notifications) = latest();
-        server.on_change(move |feed| publish(feed.clone()));
         deliver(cx, &feeds.notifs, notifications);
 
         feeds
-    }
-}
-
-/// The readouts, once a second, and the volume the moment it moves.
-fn sample_system(tx: UnboundedSender<system::Snapshot>) {
-    let (moved, moves) = std::sync::mpsc::channel();
-    std::thread::spawn(move || volume::watch(|levels| drop(moved.send(levels))));
-
-    let mut sampler = system::Sampler::new();
-    let mut levels = volume::Levels::default();
-    let mut shown: Option<system::Snapshot> = None;
-    let mut due = Instant::now() + TICK;
-    loop {
-        let snapshot = match moves.recv_timeout(due.saturating_duration_since(Instant::now())) {
-            // Only the volume is new, and the rest stays as it was read: a
-            // CPU percentage averaged over the moment since a volume key was
-            // pressed is noise.
-            Ok(now) => {
-                levels = now;
-                let Some(shown) = &shown else { continue };
-                system::Snapshot {
-                    volume: levels.volume.clone(),
-                    microphone: levels.microphone.clone(),
-                    ..shown.clone()
-                }
-            }
-            Err(_) => {
-                // A watcher that has gone lands here at once rather than on
-                // time, and must not turn the tick into a spin.
-                std::thread::sleep(due.saturating_duration_since(Instant::now()));
-                due = Instant::now() + TICK;
-                sampler.sample(&levels)
-            }
-        };
-        // Nothing to draw differently, nothing to wake the bar for. At rest
-        // this is most of the ticks.
-        if shown.as_ref() == Some(&snapshot) {
-            continue;
-        }
-        shown = Some(snapshot.clone());
-        if tx.unbounded_send(snapshot).is_err() {
-            return;
-        }
-    }
-}
-
-/// The slow feed: power profile, the two guards, feature modes, bluetooth.
-fn sample_services(
-    tx: UnboundedSender<services::Snapshot>,
-    watcher: Arc<guards::Watcher>,
-    asked: std::sync::mpsc::Receiver<()>,
-) {
-    let mut last = None;
-    loop {
-        let snapshot = services::read(watcher.read());
-        if last.as_ref() != Some(&snapshot) {
-            last = Some(snapshot.clone());
-            if tx.unbounded_send(snapshot).is_err() {
-                return;
-            }
-        }
-        // A tick, or sooner if somebody changed one of these themselves. A
-        // nudge that arrives while the answers are being read is not lost:
-        // the channel holds it and the next wait returns at once.
-        match asked.recv_timeout(SLOW_TICK) {
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-        }
     }
 }
 
@@ -345,7 +266,7 @@ fn watch_for_a_release() {
         // Not at startup: the session has enough to do, and the checkout was
         // just as old a minute ago.
         std::thread::sleep(UPDATE_CHECK);
-        let Ok(found) = cae_core::updates::check() else { continue };
+        let Ok(found) = cae_core::updates::summary() else { continue };
         if found.behind == 0 || found.release == mentioned {
             continue;
         }
@@ -359,18 +280,34 @@ fn watch_for_a_release() {
     }
 }
 
-/// Re-reads the settings when somebody changes them, so that turning the logo
-/// off in Settings takes it off the bar without restarting anything.
-fn watch_settings(tx: UnboundedSender<Settings>) {
-    let mut last = logo::stamp();
+/// One publisher for both local and external edits. A delayed save
+/// acknowledgement can only wake this reader, never replay older settings.
+fn watch_settings(
+    send: &mut dyn FnMut(Settings) -> bool,
+    mut last: logo::Stamp,
+    saved: std::sync::mpsc::Receiver<()>,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
     loop {
-        std::thread::sleep(Duration::from_secs(2));
+        // A rejected write leaves the stamp unchanged. The editor still
+        // needs the saved value to undo its optimistic update.
+        let reconcile = match saved.recv_timeout(Duration::from_secs(2)) {
+            Ok(()) => true,
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
         let now = logo::stamp();
-        if now == last {
+        if !reconcile && now == last {
+            continue;
+        }
+        let settings = Settings::read();
+        // Even a wallpaper lookup may block. Leave the stamp pending
+        // if the files changed during the read.
+        if now != logo::stamp() {
             continue;
         }
         last = now;
-        if tx.unbounded_send(Settings::read()).is_err() {
+        if !send(settings) {
             return;
         }
     }
@@ -379,20 +316,31 @@ fn watch_settings(tx: UnboundedSender<Settings>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::FutureExt;
+    use futures::{FutureExt, StreamExt};
 
     #[test]
-    fn one_snapshot_sets_every_part_of_the_bar() {
+    fn the_desktop_uses_one_settings_snapshot() {
         let files = config::Snapshot {
             shell: serde_json::json!({
-                "general": {"logo": "caelestia"},
+                "general": {
+                    "logo": "caelestia",
+                    "battery": {"criticalLevel": 7, "warnLevels": []},
+                    "idle": {"timeouts": [], "lockBeforeSleep": false}
+                },
+                "background": {"enabled": false},
                 "bar": {"workspaces": {"shown": 7}, "visualiser": {"mode": "ribbon"}},
-                "services": {"visualiserBars": 98}
+                "services": {"visualiserBars": 98},
+                "notifs": {"expire": false}
             }),
             prefs: serde_json::json!({"barLogoShow": false, "barShowRam": false}),
         };
-        let settings = Settings::from_files(&files);
+        let settings = Settings::from_files(files);
+        assert_eq!(settings.battery.critical, 7);
+        assert!(settings.battery.levels.is_empty());
+        assert!(!settings.idle.lock_before_sleep);
+        assert!(settings.idle.timeouts.is_empty());
         assert!(!settings.logo.show);
+        assert!(!settings.notifications.expire);
         assert_eq!(settings.workspaces.shown, 7);
         assert!(!settings.layout.stats.ram);
         assert_eq!(settings.layout.visualiser.mode, logo::VisualMode::Ribbon);
@@ -400,16 +348,26 @@ mod tests {
     }
 
     #[test]
-    fn an_unread_frame_is_replaced_without_queuing_another_wakeup() {
-        let (send, mut values) = latest();
-        for n in 0..10_000 {
-            send(n);
-        }
-        assert_eq!(values.next().now_or_never(), Some(Some(9_999)));
-        assert_eq!(values.next().now_or_never(), None);
-        send(10_000);
-        drop(send);
-        assert_eq!(values.next().now_or_never(), Some(Some(10_000)));
-        assert_eq!(values.next().now_or_never(), Some(None));
+    fn changes_during_feed_startup_are_waiting_for_the_first_poll() {
+        let server = notifs::Notifs::new();
+        server.set_centre("first");
+        let (initial, mut changes) = notification_feed(&server);
+        server.set_centre("second");
+        assert_eq!(initial.centre, "first");
+        assert_eq!(changes.next().now_or_never().flatten().unwrap().centre, "second");
+        assert!(changes.next().now_or_never().is_none());
+    }
+
+    #[test]
+    fn stalled_tray_releases_superseded_icon_data() {
+        let (publish, mut snapshots) = latest();
+        let first = Arc::<[tray::Item]>::from([tray::Item { icon: "first".into(), ..Default::default() }]);
+        let old = Arc::downgrade(&first);
+        publish(first);
+        let last = Arc::<[tray::Item]>::default();
+        publish(last.clone());
+        assert!(old.upgrade().is_none());
+        let shown = snapshots.next().now_or_never().flatten().unwrap();
+        assert!(Arc::ptr_eq(&shown, &last));
     }
 }

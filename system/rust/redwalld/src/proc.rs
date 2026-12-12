@@ -11,7 +11,7 @@
 //! system, and it is reused until it goes stale or misses. An app opening
 //! twenty connections at once costs one scan, not twenty.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::time::{Duration, Instant};
 
@@ -105,7 +105,7 @@ impl Attributor {
     /// connections when an app is denied.
     pub fn ports_for_exe(&mut self, exe: &str) -> Vec<(String, u16)> {
         self.rescan();
-        let inodes: Vec<u64> = self
+        let inodes: HashSet<u64> = self
             .inode_to_pid
             .iter()
             .filter(|(_, &pid)| procfs::exe(pid).is_some_and(|e| e.path == exe))
@@ -116,12 +116,10 @@ impl Attributor {
         }
 
         let mut out = Vec::new();
-        for proto in ["tcp", "udp"] {
-            for fam in [proto.to_string(), format!("{proto}6")] {
-                for (port, inode) in procfs::net_sockets(&fam) {
-                    if inodes.contains(&inode) {
-                        out.push((proto.to_string(), port));
-                    }
+        for (proto, family) in procfs::NET_FAMILIES {
+            for (port, inode) in procfs::NetTable::read(family).sockets() {
+                if inodes.contains(&inode) {
+                    out.push((proto.to_string(), port));
                 }
             }
         }
@@ -130,15 +128,14 @@ impl Attributor {
 }
 
 fn inode_for_local_port(proto: &str, sport: u16) -> Option<u64> {
-    for fam in [proto.to_string(), format!("{proto}6")] {
-        if let Some((_, inode)) = procfs::net_sockets(&fam)
-            .into_iter()
-            .find(|&(port, _)| port == sport)
-        {
-            return Some(inode);
-        }
-    }
-    None
+    procfs::NET_FAMILIES
+        .into_iter()
+        .filter(|&(protocol, _)| protocol == proto)
+        .find_map(|(_, family)| {
+            procfs::NetTable::read(family)
+                .sockets()
+                .find_map(|(port, inode)| (port == sport).then_some(inode))
+        })
 }
 
 #[cfg(test)]
@@ -197,6 +194,16 @@ mod tests {
         assert_eq!(who.pid, std::process::id());
         assert!(who.exe.contains("redwalld"), "our test binary: {}", who.exe);
         assert!(!who.name.is_empty());
+    }
+
+    #[test]
+    fn collects_tcp_and_udp_ports_for_the_same_executable() {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let exe = procfs::exe(std::process::id()).unwrap();
+        let ports = Attributor::new().ports_for_exe(&exe.path);
+        assert!(ports.contains(&("tcp".into(), tcp.local_addr().unwrap().port())));
+        assert!(ports.contains(&("udp".into(), udp.local_addr().unwrap().port())));
     }
 
     #[test]

@@ -2,9 +2,9 @@
 //! switches that would otherwise be a panel each.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
-use cae_core::{gamemode, network, recorder, services, volume};
+use cae_core::{gamemode, notifs, recorder, services, volume};
 use gpui::{AnyElement, App, AppContext, Context, FontWeight, IntoElement, Render, SharedString, Styled, Window, div, prelude::*, px};
 
 use crate::feeds::Feeds;
@@ -54,11 +54,13 @@ fn saying(what: &'static str, doing: impl Into<SharedString>) -> gpui::Div {
 }
 
 /// Keeping the machine awake: one switch, and since when.
-pub struct KeepAwake;
+pub struct KeepAwake {
+    _changes: gpui::Subscription,
+}
 
 impl KeepAwake {
-    pub fn new(_: &mut Context<Self>) -> KeepAwake {
-        KeepAwake
+    pub fn new(cx: &mut Context<Self>) -> KeepAwake {
+        KeepAwake { _changes: awake::observe(cx) }
     }
 }
 
@@ -75,10 +77,7 @@ impl Render for KeepAwake {
                 <div
                     id="keep-awake"
                     class="flex flex-none items-center gap-[12px] cursor-pointer"
-                    onClick={cx.listener(move |_, _, _, cx| {
-                        awake::keep(!on, cx);
-                        cx.notify();
-                    })}
+                    onClick={|_, _, cx| awake::toggle(cx)}
                 >
                     {mark("coffee", on)}
                     {saying("Keep awake", doing)}
@@ -95,6 +94,7 @@ impl Render for KeepAwake {
 pub struct Recorder {
     now: Option<recorder::Recording>,
     made: Vec<recorder::Made>,
+    listed: Option<(SystemTime, Instant)>,
     /// What the next recording will be of.
     region: bool,
     sound: bool,
@@ -104,14 +104,36 @@ pub struct Recorder {
     asking: Option<PathBuf>,
 }
 
+/// Only filenames and their count are displayed. Directory changes catch
+/// adds, renames and removals. Periodically retry even on a coarse filesystem
+/// or after a transient failure reading the directory.
+fn recordings_due(last: Option<(SystemTime, Instant)>, modified: Option<SystemTime>, now: Instant) -> bool {
+    match (last, modified) {
+        (Some((before, read)), Some(current)) => current != before || now.duration_since(read) >= Duration::from_secs(30),
+        _ => true,
+    }
+}
+
 impl Recorder {
     pub fn new(cx: &mut Context<Self>) -> Recorder {
         let poll = cx.spawn(async move |card, cx| {
             loop {
-                let (now, made) = cx.background_spawn(async { (recorder::now(), recorder::made()) }).await;
+                let Ok(last) = card.read_with(cx, |card: &Recorder, _| card.listed) else { return };
+                let (now, updated) = cx.background_spawn(async move {
+                    let modified = std::fs::metadata(recorder::folder()).and_then(|dir| dir.modified()).ok();
+                    let at = Instant::now();
+                    let updated = recordings_due(last, modified, at).then(|| (modified.map(|time| (time, at)), recorder::made()));
+                    (recorder::now(), updated)
+                }).await;
                 let landed = card.update(cx, |card: &mut Recorder, cx| {
-                    if card.now.as_ref() != Some(&now) || card.made != made {
-                        (card.now, card.made) = (Some(now), made);
+                    let mut changed = card.now.as_ref() != Some(&now);
+                    card.now = Some(now);
+                    if let Some((listed, made)) = updated {
+                        card.listed = listed;
+                        changed |= card.made != made;
+                        card.made = made;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 });
@@ -123,26 +145,25 @@ impl Recorder {
         });
         // Never run pidof on the UI thread, or poll after this pane closes.
         cx.on_release(move |_, _| drop(poll)).detach();
-        Recorder { now: None, made: Vec::new(), region: false, sound: false, listing: false, asking: None }
+        Recorder { now: None, made: Vec::new(), listed: None, region: false, sound: false, listing: false, asking: None }
     }
 
     fn start(&self, cx: &mut App) {
-        let how: Vec<&str> = match (self.region, self.sound) {
-            (true, true) => vec!["-sr"],
-            (true, false) => vec!["-r"],
-            (false, true) => vec!["-s"],
-            (false, false) => Vec::new(),
+        let how: &[&str] = match (self.region, self.sound) {
+            (true, true) => &["-sr"],
+            (true, false) => &["-r"],
+            (false, true) => &["-s"],
+            (false, false) => &[],
         };
-        cx.background_spawn(async move { recorder::start(&how) }).detach();
+        cx.background_spawn(async move { recorder::start(how) }).detach();
     }
 
     /// One recording in the list: when it was made, and what can be done
     /// with it.
     fn row(&self, at: usize, made: &recorder::Made, cx: &mut Context<Self>) -> AnyElement {
-        let path = made.path.clone();
-        let asking = self.asking.as_deref() == Some(path.as_path());
-        let playing = path.clone();
-        let (bin, forget) = (path.clone(), path.clone());
+        let asking = self.asking.as_deref() == Some(made.path.as_path());
+        let playing = made.path.clone();
+        let bin = made.path.clone();
         rsx! {
             <div class="flex flex-none items-center gap-[8px] h-[30px]">
                 <div class="flex-1 min-w-[0px] truncate" text_size={px(12.)} text_color={theme::text_dim()}>
@@ -161,13 +182,10 @@ impl Recorder {
                     id={("delete", at)}
                     onClick={cx.listener(move |card: &mut Recorder, _, _, cx| {
                         if card.asking.as_deref() == Some(bin.as_path()) {
-                            let going = forget.clone();
-                            cx.background_spawn({
-                                let going = going.clone();
-                                async move { recorder::delete(&going) }
-                            })
-                            .detach();
-                            card.made.retain(|made| made.path != going);
+                            let going = bin.clone();
+                            cx.background_spawn(async move { recorder::delete(&going) }).detach();
+                            card.made.retain(|made| made.path != bin);
+                            card.listed = None;
                             card.asking = None;
                         } else {
                             card.asking = Some(bin.clone());
@@ -274,8 +292,11 @@ impl Render for Recorder {
 
 /// The switches: the radios, the microphone, the modes.
 pub struct Toggles {
-    feeds: Feeds,
-    wifi: bool,
+    server: notifs::Notifs,
+    muted: bool,
+    bluetooth: bool,
+    quiet: bool,
+    wifi: Option<bool>,
     playing: bool,
     // Closing the pane or changing a radio again cancels a stale check.
     check: Option<gpui::Task<()>>,
@@ -283,10 +304,12 @@ pub struct Toggles {
 
 impl Toggles {
     pub fn new(feeds: &Feeds, cx: &mut Context<Self>) -> Toggles {
-        crate::ui::redraw_when(cx, &feeds.system, |feed| feed.value.microphone.as_ref().is_some_and(|mic| mic.muted));
-        crate::ui::redraw_when(cx, &feeds.services, |feed| feed.value.bluetooth.powered);
-        crate::ui::redraw_when(cx, &feeds.notifs, |feed| feed.value.dnd);
-        let mut toggles = Toggles { feeds: feeds.clone(), wifi: false, playing: false, check: None };
+        let muted = crate::ui::watch_value(cx, &feeds.system, |feed| {
+            feed.value.microphone.as_ref().is_some_and(|mic| mic.muted)
+        }, |card| &mut card.muted);
+        let bluetooth = crate::ui::watch_value(cx, &feeds.services, |feed| feed.value.bluetooth.powered, |card| &mut card.bluetooth);
+        let quiet = crate::ui::watch_value(cx, &feeds.notifs, |feed| feed.value.dnd, |card| &mut card.quiet);
+        let mut toggles = Toggles { server: feeds.server.clone(), muted, bluetooth, quiet, wifi: None, playing: false, check: None };
         toggles.look(Duration::ZERO, cx);
         toggles
     }
@@ -294,36 +317,30 @@ impl Toggles {
     /// Ask immediately on open. After a press give the service a moment
     /// to apply the change before confirming the optimistic state.
     fn look(&mut self, wait: Duration, cx: &mut Context<Self>) {
-        self.check = Some(cx.spawn(async move |card, cx| {
-            if !wait.is_zero() {
-                cx.background_executor().timer(wait).await;
+        let read = || (services::wifi_enabled(), gamemode::enabled());
+        self.check = Some(crate::ui::read_after(cx, wait, read, |card, state| {
+            if (card.wifi, card.playing) == state {
+                return false;
             }
-            let (wifi, playing) = cx.background_spawn(async { (network::wifi_enabled(), gamemode::enabled()) }).await;
-            let _ = card.update(cx, |card: &mut Toggles, cx| {
-                if (card.wifi, card.playing) != (wifi, playing) {
-                    (card.wifi, card.playing) = (wifi, playing);
-                    cx.notify();
-                }
-            });
+            (card.wifi, card.playing) = state;
+            true
         }));
     }
 }
 
 impl Render for Toggles {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let system = &self.feeds.system.read(cx).value;
-        let muted = system.microphone.as_ref().is_some_and(|microphone| microphone.muted);
-        let bluetooth = self.feeds.services.read(cx).value.bluetooth.powered;
-        let quiet = self.feeds.notifs.read(cx).value.dnd;
+        let (muted, bluetooth, quiet) = (self.muted, self.bluetooth, self.quiet);
         let (wifi, playing) = (self.wifi, self.playing);
-        let quietening = self.feeds.server.clone();
+        let quietening = self.server.clone();
 
         let mut switches = vec![
-            switch("wifi", "Wi-Fi", "wifi", wifi, cx.listener(move |card: &mut Toggles, _, _, cx| {
+            switch("wifi", "Wi-Fi", "wifi", wifi == Some(true), cx.listener(|card: &mut Toggles, _, _, cx| {
+                let Some(wifi) = card.wifi else { return };
                 cx.background_spawn(async move { services::set_wifi(!wifi) }).detach();
                 // Shown at once, and asked about again in a moment: a radio
                 // takes its time, and may refuse.
-                card.wifi = !wifi;
+                card.wifi = Some(!wifi);
                 card.look(Duration::from_millis(600), cx);
                 cx.notify();
             })),
@@ -404,5 +421,22 @@ impl gpui::RenderOnce for Tile {
                 })}
             </div>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_listing_refreshes_on_directory_changes_and_retries() {
+        let start = Instant::now();
+        let stamp = SystemTime::UNIX_EPOCH;
+        let last = Some((stamp, start));
+        assert!(recordings_due(None, Some(stamp), start));
+        assert!(!recordings_due(last, Some(stamp), start + TICK));
+        assert!(recordings_due(last, Some(stamp + TICK), start + TICK));
+        assert!(recordings_due(last, None, start + TICK));
+        assert!(recordings_due(last, Some(stamp), start + Duration::from_secs(30)));
     }
 }

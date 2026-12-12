@@ -1,16 +1,10 @@
 <script setup>
-import { computed } from "vue";
-
 import { openLink } from "./api.js";
-import { runs } from "./markup.js";
 
-const props = defineProps({
-    body: { type: String, default: "" }
+// Render only text segments from markup.js, never HTML supplied by the sender.
+defineProps({
+    parts: { type: Array, required: true }
 });
-
-// Runs of plain text with their styling beside them. No markup from the body
-// reaches the page as markup; see markup.js for why that matters here.
-const parts = computed(() => runs(props.body));
 </script>
 
 <template>

@@ -1,6 +1,7 @@
 <script setup>
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { describe } from "./features.js";
+import { useListen } from "./listen.js";
 import { computed, onMounted, onUnmounted, ref, shallowRef } from "vue";
 
 // The security centre and the feature menu, in one window with two tabs —
@@ -8,7 +9,7 @@ import { computed, onMounted, onUnmounted, ref, shallowRef } from "vue";
 const tab = ref("firewall");
 
 const guards = shallowRef([]);
-const features = shallowRef([]);
+const modes = shallowRef([]);
 const startup = shallowRef([]);
 
 // Adding an entry by hand, which is the one thing this panel writes rather
@@ -20,75 +21,60 @@ const firewall = computed(() => guards.value.find(guard => guard.name === "firew
 const protection = computed(() => guards.value.find(guard => guard.name === "protection"));
 const current = computed(() => (tab.value === "protection" ? protection.value : firewall.value));
 
-// The modes, described the way the shell's own menu describes them: a switch
-// with no explanation is a switch nobody touches.
-const descriptions = {
-    maxPerf: {
-        name: "Maximum performance",
-        glyph: "bolt",
-        detail: "Pins CPU and GPU at their limits, tuned to this machine"
-    },
-    antiHeat: {
-        name: "Anti-Heat",
-        glyph: "ac_unit",
-        detail: "Runs cooler at full speed: undervolt and early fans, never power caps"
-    },
-    lidStay: {
-        name: "Stay awake on lid close",
-        glyph: "laptop",
-        detail: "The lid stops suspending the machine; the screen still turns off"
-    },
-    caffeine: {
-        name: "Caffeine",
-        glyph: "coffee",
-        detail: "Nothing idles, blanks or locks while this is on"
-    },
-};
+// The two guard tabs share a response. Other tabs need only their own
+// list, and a slow response must not replace a more recent selection.
+const lists = { firewall: guards, protection: guards, features: modes, startup };
+let reading = 0;
+let disposed = false;
 
-function describe(id) {
-    return descriptions[id] ?? { name: id, glyph: "tune", detail: "" };
+async function refresh(name = tab.value) {
+    if (disposed || !Object.hasOwn(lists, name)) return;
+    tab.value = name;
+    const list = lists[name];
+    const request = ++reading;
+    const command = list === guards ? "guards_detail" : list === modes ? "feature_list" : "startup_list";
+    const items = await invoke(command);
+    if (request === reading) list.value = items;
 }
 
-// The feature hub's own modes, and only those. Bed mode is a fan curve, not
-// a feature mode — the shell keeps its switch in the battery popout and so
-// does this bar.
-const modes = computed(() => features.value.map(feature => ({ ...feature, own: false })));
+// A helper may return before its change takes effect. Keep one follow-up
+// per list so switching away and back still sees the settled result.
+const rescans = new Map();
 
-async function refresh() {
-    guards.value = await invoke("guards_detail");
-    const [, services] = await invoke("snapshot");
-    features.value = services.features;
-    if (tab.value === "startup") startup.value = await invoke("startup_list");
-}
-
-// The helper writes files and systemctl enables units; both are
-// fire-and-forget, so the list is re-read a beat later rather than racing the
-// write — the same wait the shell's own service uses.
-function rescanLater() {
-    setTimeout(async () => (startup.value = await invoke("startup_list")), 400);
+function rescanLater(list, delay) {
+    if (disposed) return;
+    clearTimeout(rescans.get(list));
+    rescans.set(list, setTimeout(() => {
+        rescans.delete(list);
+        if (lists[tab.value] === list) refresh();
+    }, delay));
 }
 
 async function toggleStartup(entry) {
     await invoke("startup_set", { source: entry.source, key: entry.key, enabled: !entry.enabled });
-    rescanLater();
+    rescanLater(startup, 400);
 }
 
 async function removeStartup(entry) {
     await invoke("startup_remove", { source: entry.source, key: entry.key });
-    rescanLater();
+    rescanLater(startup, 400);
 }
 
 async function addStartup() {
-    if (!newName.value || !newExec.value) return;
-    await invoke("startup_add", { name: newName.value, exec: newExec.value });
-    newName.value = "";
-    newExec.value = "";
-    rescanLater();
+    const name = newName.value;
+    const exec = newExec.value;
+    if (!name || !exec) return;
+    await invoke("startup_add", { name, exec });
+    if (newName.value === name && newExec.value === exec) {
+        newName.value = "";
+        newExec.value = "";
+    }
+    rescanLater(startup, 400);
 }
 
 async function toggleMode(mode) {
     await invoke("feature_toggle", { id: mode.id });
-    setTimeout(refresh, 250);
+    rescanLater(modes, 250);
 }
 
 async function answer(prompt, action, remember) {
@@ -98,7 +84,7 @@ async function answer(prompt, action, remember) {
         action,
         remember
     });
-    refresh();
+    if (lists[tab.value] === guards) refresh();
 }
 
 async function setRule(rule, action) {
@@ -108,17 +94,17 @@ async function setRule(rule, action) {
         action,
         name: rule.name ?? ""
     });
-    setTimeout(refresh, 200);
+    rescanLater(guards, 200);
 }
 
 async function forget(rule) {
     await invoke("guards_delete_rule", { which: tab.value, exe: rule.exe });
-    setTimeout(refresh, 200);
+    rescanLater(guards, 200);
 }
 
 async function toggleEnforcing() {
     await invoke("guards_set_enabled", { which: tab.value, enabled: !current.value?.enabled });
-    setTimeout(refresh, 200);
+    rescanLater(guards, 200);
 }
 
 // Rules are a long list on a machine that has been used for a while, so the
@@ -143,24 +129,22 @@ function onKeydown(event) {
     if (event.key === "Escape") invoke("close_panel");
 }
 
-let stop = null;
+const listen = useListen();
 
 onMounted(async () => {
     window.addEventListener("keydown", onKeydown);
-    await refresh();
-    // Opened again while already open: the shield and the wrench each say
-    // which tab they meant.
-    stop = await listen("panel-tab", event => {
-        tab.value = event.payload;
-        refresh();
-    });
+    await listen("panel-tab", event => refresh(event.payload));
+    // A user click or host event always takes precedence over startup.
+    if (reading) return;
     const initial = await invoke("panel_tab");
-    if (initial) tab.value = initial;
+    if (!reading) await refresh(initial || tab.value);
 });
 
 onUnmounted(() => {
+    disposed = true;
+    reading++;
+    for (const timer of rescans.values()) clearTimeout(timer);
     window.removeEventListener("keydown", onKeydown);
-    if (stop) stop();
 });
 </script>
 
@@ -179,7 +163,7 @@ onUnmounted(() => {
                         :key="entry.id"
                         class="tab"
                         :class="{ on: tab === entry.id }"
-                        @click="((tab = entry.id), refresh())"
+                        @click="refresh(entry.id)"
                     >
                         <span class="glyph material-symbols-rounded">{{ entry.glyph }}</span>
                         {{ entry.name }}

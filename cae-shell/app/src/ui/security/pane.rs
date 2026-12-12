@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use cae_core::startup;
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, IntoElement, KeyBinding, MouseButton, Render,
+    AnyElement, App, AppContext, Context, FocusHandle, Focusable, IntoElement, KeyBinding, MouseButton, Render,
     Styled, Task, WeakEntity, Window, actions, div, prelude::*, px,
 };
 
 use super::{Centre, Tab, pages};
-use crate::ease::{Curve, Tween};
+use crate::ease::Tween;
 use crate::feeds::Feeds;
 use crate::theme;
 use crate::ui::glyph::glyph;
@@ -31,12 +31,11 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// What every page is handed.
-#[derive(Clone)]
 pub struct Reach {
     pub feeds: Feeds,
     /// What starts itself, as last read. Kept here rather than in the page,
     /// so that turning to it and back does not blank the list.
-    pub starts: Entity<Vec<startup::Entry>>,
+    pub starts: Vec<startup::Entry>,
 }
 
 pub struct Pane {
@@ -44,43 +43,60 @@ pub struct Pane {
     centre: WeakEntity<Centre>,
     tab: Tab,
     shown: Tween,
-    leaving: bool,
     focus: FocusHandle,
-    _scanning: Task<()>,
+    scanning: Option<Task<()>>,
 }
 
 impl Pane {
     pub fn new(tab: Tab, feeds: &Feeds, centre: WeakEntity<Centre>, window: &mut Window, cx: &mut Context<Self>) -> Pane {
-        crate::ui::redraw_on(cx, &feeds.guards);
-        let mut shown = Tween::still(0.);
-        shown.go(1., ENTER, Curve::Arrive);
+        let guards = cx.observe(&feeds.guards, |pane: &mut Pane, _, cx| {
+            if pane.tab != Tab::Startup {
+                cx.notify();
+            }
+        });
+        cx.on_release(move |_, _| drop(guards)).detach();
+        let shown = Tween::arrive(ENTER);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
-        let starts = cx.new(|_| Vec::new());
-        cx.observe(&starts, |_, _, cx| cx.notify()).detach();
-        let scanning = cx.spawn({
-            let starts = starts.clone();
-            async move |_, cx| {
+        let mut pane = Pane {
+            reach: Reach { feeds: feeds.clone(), starts: Vec::new() },
+            centre,
+            tab,
+            shown,
+            focus,
+            scanning: None,
+        };
+        pane.watch_startup(cx);
+        pane
+    }
+
+    fn watch_startup(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.tab, Tab::Overview | Tab::Startup) {
+            self.scanning = None;
+        } else if self.scanning.is_none() {
+            self.scanning = Some(cx.spawn(async move |pane, cx| {
                 loop {
                     let read = cx.background_spawn(async { startup::scan() }).await;
-                    starts.update(cx, |kept, cx| {
-                        if *kept != read {
-                            *kept = read;
+                    let landed = pane.update(cx, |pane: &mut Pane, cx| {
+                        if pane.reach.starts != read {
+                            pane.reach.starts = read;
                             cx.notify();
                         }
                     });
+                    if landed.is_err() {
+                        break;
+                    }
                     cx.background_executor().timer(RESCAN).await;
                 }
-            }
-        });
-
-        Pane { reach: Reach { feeds: feeds.clone(), starts }, centre, tab, shown, leaving: false, focus, _scanning: scanning }
+            }));
+        }
     }
 
     /// Turns to a page, which is what the overview's own rows do.
     pub fn turn(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
+        self.watch_startup(cx);
         cx.notify();
     }
 
@@ -91,26 +107,12 @@ impl Pane {
             self.leave(window, cx);
             return false;
         }
-        self.tab = tab;
-        cx.notify();
+        self.turn(tab, cx);
         true
     }
 
     fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.leaving, true) {
-            return;
-        }
-        self.shown.go(0., LEAVE, Curve::In);
-        cx.notify();
-        let centre = self.centre.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            cx.background_executor().timer(LEAVE).await;
-            let _ = cx.update(|window, cx| {
-                window.remove_window();
-                let _ = centre.update(cx, |centre, _| centre.gone());
-            });
-        })
-        .detach();
+        crate::ui::surface::dismiss(window, cx, &mut self.shown, LEAVE, &self.centre, |centre| &mut centre.open);
     }
 }
 
@@ -122,10 +124,10 @@ impl Focusable for Pane {
 
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.shown.done() {
+        let (shown, done) = self.shown.sample();
+        if !done {
             window.request_animation_frame();
         }
-        let shown = self.shown.value();
         let tab = self.tab;
 
         let tabs: Vec<AnyElement> = Tab::ALL
@@ -140,10 +142,7 @@ impl Render for Pane {
                         text_color={if here { theme::text() } else { theme::text_dim() }}
                         text_size={px(12.5)}
                         hover={|style| style.text_color(theme::text())}
-                        onClick={cx.listener(move |pane: &mut Pane, _, _, cx| {
-                            pane.tab = which;
-                            cx.notify();
-                        })}
+                        onClick={cx.listener(move |pane: &mut Pane, _, _, cx| pane.turn(which, cx))}
                     >
                         {glyph(which.glyph(), px(16.))}
                         {which.title()}
@@ -156,7 +155,7 @@ impl Render for Pane {
         let page = match tab {
             Tab::Overview => pages::overview(&self.reach, cx),
             Tab::Protection | Tab::Firewall => pages::guard(tab, &self.reach, cx),
-            Tab::Startup => pages::startup(&self.reach, cx),
+            Tab::Startup => pages::startup(&self.reach),
         };
 
         rsx! {

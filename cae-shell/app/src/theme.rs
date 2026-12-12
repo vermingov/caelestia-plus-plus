@@ -5,7 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use cae_core::logo::Glass;
 use gpui::{Background, BoxShadow, FontFeatures, Hsla, Pixels, hsla, linear_color_stop, linear_gradient, px, rgba};
@@ -56,44 +56,41 @@ pub fn text_faint() -> Hsla {
     white(0.62)
 }
 
-/// GPUI paints on the UI thread. Keep converted colours there and check
-/// the timestamp at most once per 400ms of drawing.
+/// GPUI paints on the UI thread. A draw needs just one of six roles.
+/// Keep the cached colours inline and check the file at most every 400 ms.
+#[inline]
 pub(crate) fn coloured(key: &str, fallback: u32) -> Hsla {
     thread_local! {
-        static KEPT: RefCell<Palette> = RefCell::new(Palette::read(cae_core::scheme::modified()));
+        static KEPT: RefCell<Palette> = RefCell::new(Palette::read(cae_core::scheme::revision()));
     }
+    let Some(index) = cae_core::scheme::role_index(key) else { return rgba(fallback).into() };
     KEPT.with_borrow_mut(|palette| {
         if palette.checked.elapsed() >= Duration::from_millis(400) {
-            let modified = cae_core::scheme::modified();
-            if palette.modified != modified || modified.is_none() || palette.values.is_empty() {
-                *palette = Palette::read(modified);
+            let revision = cae_core::scheme::revision();
+            if palette.revision != revision || (revision.is_some() && palette.values.is_none()) {
+                *palette = Palette::read(revision);
             } else {
                 palette.checked = Instant::now();
             }
         }
-        palette.values.get(key).copied().unwrap_or_else(|| rgba(fallback).into())
+        palette.values.as_ref().and_then(|values| values[index]).unwrap_or_else(|| rgba(fallback).into())
     })
 }
 
 struct Palette {
     checked: Instant,
-    modified: Option<SystemTime>,
-    values: std::collections::HashMap<String, Hsla>,
+    revision: Option<u64>,
+    values: Option<[Option<Hsla>; 6]>,
 }
 
 impl Palette {
-    fn read(modified: Option<SystemTime>) -> Palette {
-        Palette {
-            checked: Instant::now(),
-            modified,
-            values: cae_core::scheme::colours()
-                .into_iter()
-                .filter_map(|(name, hex)| {
-                    let hex = hex.strip_prefix('#').unwrap_or(&hex);
-                    u32::from_str_radix(hex, 16).ok().map(|rgb| (name, rgba(rgb << 8 | 0xff).into()))
-                })
-                .collect(),
-        }
+    fn read(revision: Option<u64>) -> Palette {
+        let values = cae_core::scheme::swatches().map(|palette| palette.map(|value| {
+            let hex = value.as_str()?;
+            let rgb = u32::from_str_radix(hex.strip_prefix('#').unwrap_or(hex), 16).ok()?;
+            Some(rgba(rgb << 8 | 0xff).into())
+        }));
+        Palette { checked: Instant::now(), revision, values }
     }
 }
 

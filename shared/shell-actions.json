@@ -1,0 +1,16 @@
+{
+    "launcher": "cae-shell launcher",
+    "session": "cae-shell session",
+    "sidebar": "cae-shell centre",
+    "clearNotifs": "cae-shell notifs clear",
+    "showall": "cae-shell showall",
+    "lock": "cae-shell lock",
+    "brightnessUp": "cae-shell brightness up",
+    "brightnessDown": "cae-shell brightness down",
+    "mediaToggle": "cae-shell media play",
+    "mediaNext": "cae-shell media next",
+    "mediaPrev": "cae-shell media previous",
+    "mediaStop": "cae-shell media stop",
+    "screenshot": "caelestia screenshot -r",
+    "screenshotFreeze": "caelestia screenshot -r -f"
+}

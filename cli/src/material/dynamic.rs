@@ -6,11 +6,9 @@
 //! "the neutral palette, far enough from the surface to read", and what that
 //! comes out as depends on the surface, the contrast setting and the mode.
 //!
-//! The fields are closures because that is what they are in the library this
-//! is ported from: every one of them takes the scheme. Keeping the same shape
-//! keeps the port checkable line by line against the original.
-
-use std::rc::Rc;
+//! All role callbacks read their inputs from the scheme. Plain function
+//! pointers keep the tables close to the original without allocating a
+//! closure each time a background or paired role is constructed.
 
 use super::contrast;
 use super::hct::Hct;
@@ -55,16 +53,14 @@ pub enum TonePolarity {
     Darker,
     Lighter,
     Nearer,
-    Farther,
     RelativeDarker,
     RelativeLighter,
 }
 
-/// Whether the gap between a pair is held exactly, or only as a floor/ceiling.
+/// Whether the gap between a pair is held exactly, or as a minimum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaConstraint {
     Exact,
-    Nearer,
     Farther,
 }
 
@@ -93,18 +89,18 @@ impl ToneDeltaPair {
     }
 }
 
-type PaletteFn = Rc<dyn Fn(&DynamicScheme) -> TonalPalette>;
-type NumberFn = Rc<dyn Fn(&DynamicScheme) -> f64>;
-type ColourFn = Rc<dyn Fn(&DynamicScheme) -> Option<DynamicColor>>;
-type CurveFn = Rc<dyn Fn(&DynamicScheme) -> Option<ContrastCurve>>;
-type PairFn = Rc<dyn Fn(&DynamicScheme) -> Option<ToneDeltaPair>>;
+type PaletteFn = fn(&DynamicScheme) -> TonalPalette;
+type NumberFn = fn(&DynamicScheme) -> f64;
+type ColourFn = fn(&DynamicScheme) -> Option<DynamicColor>;
+type CurveFn = fn(&DynamicScheme) -> Option<ContrastCurve>;
+type PairFn = fn(&DynamicScheme) -> Option<ToneDeltaPair>;
 
 #[derive(Clone)]
 pub struct DynamicColor {
     pub name: &'static str,
     pub is_background: bool,
     pub palette: PaletteFn,
-    pub tone: NumberFn,
+    pub tone: Option<NumberFn>,
     pub chroma_multiplier: Option<NumberFn>,
     pub background: Option<ColourFn>,
     pub second_background: Option<ColourFn>,
@@ -121,6 +117,15 @@ impl DynamicColor {
         match scheme.spec_version {
             SpecVersion::V2021 => hct_2021(scheme, self),
             SpecVersion::V2025 => hct_2025(scheme, self),
+        }
+    }
+
+    /// Before contrast and pair rules, a role with no tone of its own
+    /// starts at its background, or 50 if there is no background.
+    pub fn initial_tone(&self, scheme: &DynamicScheme) -> f64 {
+        match self.tone {
+            Some(tone) => tone(scheme),
+            None => call(self.background, scheme).map_or(50.0, |bg| bg.get_tone(scheme)),
         }
     }
 
@@ -166,11 +171,13 @@ impl DynamicColor {
         round_half_to_even(tone) < 60.0
     }
 
-    pub fn tone_allows_light_foreground(tone: f64) -> bool {
+    #[cfg(test)]
+    fn tone_allows_light_foreground(tone: f64) -> bool {
         round_half_to_even(tone) <= 49.0
     }
 
-    pub fn enable_light_foreground(tone: f64) -> f64 {
+    #[cfg(test)]
+    fn enable_light_foreground(tone: f64) -> f64 {
         if DynamicColor::tone_prefers_light_foreground(tone) && !DynamicColor::tone_allows_light_foreground(tone) {
             49.0
         } else {
@@ -183,35 +190,32 @@ impl DynamicColor {
 /// are rather than like eight-argument constructor calls.
 pub struct Builder {
     colour: DynamicColor,
-    tone_set: bool,
 }
 
-pub fn colour(name: &'static str, palette: impl Fn(&DynamicScheme) -> TonalPalette + 'static) -> Builder {
+pub fn colour(name: &'static str, palette: PaletteFn) -> Builder {
     Builder {
         colour: DynamicColor {
             name,
             is_background: false,
-            palette: Rc::new(palette),
-            tone: Rc::new(|_| 50.0),
+            palette,
+            tone: None,
             chroma_multiplier: None,
             background: None,
             second_background: None,
             contrast_curve: None,
             tone_delta_pair: None,
         },
-        tone_set: false,
     }
 }
 
 impl Builder {
-    pub fn tone(mut self, tone: impl Fn(&DynamicScheme) -> f64 + 'static) -> Builder {
-        self.colour.tone = Rc::new(tone);
-        self.tone_set = true;
+    pub fn tone(mut self, tone: NumberFn) -> Builder {
+        self.colour.tone = Some(tone);
         self
     }
 
-    pub fn chroma_multiplier(mut self, multiplier: impl Fn(&DynamicScheme) -> f64 + 'static) -> Builder {
-        self.colour.chroma_multiplier = Some(Rc::new(multiplier));
+    pub fn chroma_multiplier(mut self, multiplier: NumberFn) -> Builder {
+        self.colour.chroma_multiplier = Some(multiplier);
         self
     }
 
@@ -220,41 +224,33 @@ impl Builder {
         self
     }
 
-    pub fn background(mut self, background: impl Fn(&DynamicScheme) -> Option<DynamicColor> + 'static) -> Builder {
-        self.colour.background = Some(Rc::new(background));
+    pub fn background(mut self, background: ColourFn) -> Builder {
+        self.colour.background = Some(background);
         self
     }
 
-    pub fn second_background(mut self, second: impl Fn(&DynamicScheme) -> Option<DynamicColor> + 'static) -> Builder {
-        self.colour.second_background = Some(Rc::new(second));
+    pub fn second_background(mut self, second: ColourFn) -> Builder {
+        self.colour.second_background = Some(second);
         self
     }
 
-    pub fn contrast_curve(mut self, curve: impl Fn(&DynamicScheme) -> Option<ContrastCurve> + 'static) -> Builder {
-        self.colour.contrast_curve = Some(Rc::new(curve));
+    pub fn contrast_curve(mut self, curve: CurveFn) -> Builder {
+        self.colour.contrast_curve = Some(curve);
         self
     }
 
-    pub fn tone_delta_pair(mut self, pair: impl Fn(&DynamicScheme) -> Option<ToneDeltaPair> + 'static) -> Builder {
-        self.colour.tone_delta_pair = Some(Rc::new(pair));
+    pub fn tone_delta_pair(mut self, pair: PairFn) -> Builder {
+        self.colour.tone_delta_pair = Some(pair);
         self
     }
 
-    pub fn build(mut self) -> DynamicColor {
-        // No tone of its own means "sit where the background sits" — the
-        // contrast rule then moves it off from there.
-        if !self.tone_set {
-            self.colour.tone = match self.colour.background.clone() {
-                Some(background) => Rc::new(move |s| background(s).map(|bg| bg.get_tone(s)).unwrap_or(50.0)),
-                None => Rc::new(|_| 50.0),
-            };
-        }
+    pub fn build(self) -> DynamicColor {
         self.colour
     }
 }
 
-fn call<T>(f: &Option<Rc<dyn Fn(&DynamicScheme) -> Option<T>>>, scheme: &DynamicScheme) -> Option<T> {
-    f.as_ref().and_then(|f| f(scheme))
+fn call<T>(f: Option<fn(&DynamicScheme) -> Option<T>>, scheme: &DynamicScheme) -> Option<T> {
+    f.and_then(|f| f(scheme))
 }
 
 fn hct_2021(scheme: &DynamicScheme, colour: &DynamicColor) -> Hct {
@@ -266,14 +262,14 @@ fn hct_2021(scheme: &DynamicScheme, colour: &DynamicColor) -> Hct {
 fn hct_2025(scheme: &DynamicScheme, colour: &DynamicColor) -> Hct {
     let palette = (colour.palette)(scheme);
     let tone = colour.get_tone(scheme);
-    let multiplier = colour.chroma_multiplier.as_ref().map_or(1.0, |f| f(scheme));
+    let multiplier = colour.chroma_multiplier.map_or(1.0, |f| f(scheme));
     Hct::from_hct(palette.hue, palette.chroma * multiplier, tone)
 }
 
 fn tone_2021(scheme: &DynamicScheme, colour: &DynamicColor) -> f64 {
     let decreasing_contrast = scheme.contrast_level < 0.0;
 
-    if let Some(pair) = call(&colour.tone_delta_pair, scheme) {
+    if let Some(pair) = call(colour.tone_delta_pair, scheme) {
         let ToneDeltaPair { role_a, role_b, delta, polarity, stay_together, .. } = pair;
 
         let a_is_nearer = polarity == TonePolarity::Nearer
@@ -282,26 +278,22 @@ fn tone_2021(scheme: &DynamicScheme, colour: &DynamicColor) -> f64 {
         let (nearer, farther) = if a_is_nearer { (&role_a, &role_b) } else { (&role_b, &role_a) };
         let am_nearer = colour.name == nearer.name;
         let expansion_dir = if scheme.is_dark { 1.0 } else { -1.0 };
-        let mut n_tone = (nearer.tone)(scheme);
-        let mut f_tone = (farther.tone)(scheme);
+        let mut n_tone = nearer.initial_tone(scheme);
+        let mut f_tone = farther.initial_tone(scheme);
 
         if colour.background.is_some() && nearer.contrast_curve.is_some() && farther.contrast_curve.is_some() {
-            let bg = call(&colour.background, scheme);
-            let n_curve = call(&nearer.contrast_curve, scheme);
-            let f_curve = call(&farther.contrast_curve, scheme);
+            let bg = call(colour.background, scheme);
+            let n_curve = call(nearer.contrast_curve, scheme);
+            let f_curve = call(farther.contrast_curve, scheme);
             if let (Some(bg), Some(n_curve), Some(f_curve)) = (bg, n_curve, f_curve) {
                 let bg_tone = bg.get_tone(scheme);
                 let n_contrast = n_curve.get(scheme.contrast_level);
                 let f_contrast = f_curve.get(scheme.contrast_level);
 
-                if contrast::ratio_of_tones(bg_tone, n_tone) < n_contrast {
+                if decreasing_contrast || contrast::ratio_of_tones(bg_tone, n_tone) < n_contrast {
                     n_tone = DynamicColor::foreground_tone(bg_tone, n_contrast);
                 }
-                if contrast::ratio_of_tones(bg_tone, f_tone) < f_contrast {
-                    f_tone = DynamicColor::foreground_tone(bg_tone, f_contrast);
-                }
-                if decreasing_contrast {
-                    n_tone = DynamicColor::foreground_tone(bg_tone, n_contrast);
+                if decreasing_contrast || contrast::ratio_of_tones(bg_tone, f_tone) < f_contrast {
                     f_tone = DynamicColor::foreground_tone(bg_tone, f_contrast);
                 }
             }
@@ -316,7 +308,8 @@ fn tone_2021(scheme: &DynamicScheme, colour: &DynamicColor) -> f64 {
 
         // 50..60 is the band where nothing reads well against it either way,
         // so the pair is pushed out of it rather than left straddling it.
-        if (50.0..60.0).contains(&n_tone) {
+        let far_in_band = (50.0..60.0).contains(&f_tone);
+        if (50.0..60.0).contains(&n_tone) || (stay_together && far_in_band) {
             if expansion_dir > 0.0 {
                 n_tone = 60.0;
                 f_tone = f_tone.max(n_tone + delta * expansion_dir);
@@ -324,86 +317,83 @@ fn tone_2021(scheme: &DynamicScheme, colour: &DynamicColor) -> f64 {
                 n_tone = 49.0;
                 f_tone = f_tone.min(n_tone + delta * expansion_dir);
             }
-        } else if (50.0..60.0).contains(&f_tone) {
-            if stay_together {
-                if expansion_dir > 0.0 {
-                    n_tone = 60.0;
-                    f_tone = f_tone.max(n_tone + delta * expansion_dir);
-                } else {
-                    n_tone = 49.0;
-                    f_tone = f_tone.min(n_tone + delta * expansion_dir);
-                }
-            } else if expansion_dir > 0.0 {
-                f_tone = 60.0;
-            } else {
-                f_tone = 49.0;
-            }
+        } else if far_in_band {
+            f_tone = if expansion_dir > 0.0 { 60.0 } else { 49.0 };
         }
 
         return if am_nearer { n_tone } else { f_tone };
     }
 
-    let mut answer = (colour.tone)(scheme);
-    let (Some(background), Some(curve)) = (call(&colour.background, scheme), call(&colour.contrast_curve, scheme))
+    single_tone(scheme, colour)
+}
+
+/// Outside a delta pair the two specs differ only in which background
+/// tones they allow. Resolve each background once, including for fixed roles.
+fn single_tone(scheme: &DynamicScheme, colour: &DynamicColor) -> f64 {
+    let (Some(background), Some(curve)) = (call(colour.background, scheme), call(colour.contrast_curve, scheme))
     else {
-        return answer;
+        return colour.initial_tone(scheme);
+    };
+    let bg = background.get_tone(scheme);
+    let ratio = curve.get(scheme.contrast_level);
+    let mut answer = if scheme.contrast_level < 0.0 {
+        DynamicColor::foreground_tone(bg, ratio)
+    } else {
+        let tone = colour.tone.map_or(bg, |tone| tone(scheme));
+        if contrast::ratio_of_tones(bg, tone) < ratio {
+            DynamicColor::foreground_tone(bg, ratio)
+        } else {
+            tone
+        }
     };
 
-    let bg_tone = background.get_tone(scheme);
-    let desired_ratio = curve.get(scheme.contrast_level);
-
-    if contrast::ratio_of_tones(bg_tone, answer) < desired_ratio {
-        answer = DynamicColor::foreground_tone(bg_tone, desired_ratio);
+    match scheme.spec_version {
+        SpecVersion::V2021 if colour.is_background && (50.0..60.0).contains(&answer) => {
+            answer = if contrast::ratio_of_tones(49.0, bg) >= ratio { 49.0 } else { 60.0 };
+        }
+        SpecVersion::V2025 => answer = background_2025(colour, answer),
+        _ => {}
     }
-    if decreasing_contrast {
-        answer = DynamicColor::foreground_tone(bg_tone, desired_ratio);
-    }
+    let Some(second) = call(colour.second_background, scheme) else { return answer };
+    on_both_backgrounds(answer, bg, second.get_tone(scheme), ratio)
+}
 
-    if colour.is_background && (50.0..60.0).contains(&answer) {
-        answer = if contrast::ratio_of_tones(49.0, bg_tone) >= desired_ratio { 49.0 } else { 60.0 };
-    }
-
-    let Some(second) = call(&colour.second_background, scheme) else {
-        return answer;
-    };
-
-    // Two backgrounds: the tone has to read on both, so it is squeezed between
-    // them or pushed past whichever end still works.
-    let bg_tone1 = background.get_tone(scheme);
-    let bg_tone2 = second.get_tone(scheme);
-    let upper = bg_tone1.max(bg_tone2);
-    let lower = bg_tone1.min(bg_tone2);
-
-    if contrast::ratio_of_tones(upper, answer) >= desired_ratio
-        && contrast::ratio_of_tones(lower, answer) >= desired_ratio
-    {
+fn on_both_backgrounds(answer: f64, first: f64, second: f64, ratio: f64) -> f64 {
+    let upper = first.max(second);
+    let lower = first.min(second);
+    if contrast::ratio_of_tones(upper, answer) >= ratio && contrast::ratio_of_tones(lower, answer) >= ratio {
         return answer;
     }
 
-    let light_option = contrast::lighter(upper, desired_ratio);
-    let dark_option = contrast::darker(lower, desired_ratio);
-    let availables: Vec<f64> = [light_option, dark_option].into_iter().filter(|o| *o != -1.0).collect();
-
-    if DynamicColor::tone_prefers_light_foreground(bg_tone1)
-        || DynamicColor::tone_prefers_light_foreground(bg_tone2)
-    {
-        return if light_option < 0.0 { 100.0 } else { light_option };
+    if DynamicColor::tone_prefers_light_foreground(first) || DynamicColor::tone_prefers_light_foreground(second) {
+        return contrast::lighter_unsafe(upper, ratio);
     }
-    if availables.len() == 1 {
-        return availables[0];
-    }
-    if dark_option < 0.0 { 0.0 } else { dark_option }
+    // Prefer dark when both work. With neither available, use black.
+    let dark = contrast::darker(lower, ratio);
+    if dark >= 0.0 { dark } else { contrast::lighter(upper, ratio).max(0.0) }
 }
 
 /// The `*FixedDim` roles are backgrounds that are deliberately allowed to sit
 /// in the 50..60 band, so the band-avoidance below skips them by name.
 fn is_fixed_dim_name(name: &str) -> bool {
-    let lowered = name.to_ascii_lowercase();
-    lowered.ends_with("_fixed_dim") || lowered.ends_with("fixeddim")
+    let ends = |suffix: &str| {
+        name.get(name.len().saturating_sub(suffix.len())..).is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+    };
+    ends("_fixed_dim") || ends("fixeddim")
+}
+
+fn background_2025(colour: &DynamicColor, tone: f64) -> f64 {
+    if !colour.is_background || is_fixed_dim_name(colour.name) {
+        tone
+    } else if tone >= 57.0 {
+        clamp_double(65.0, 100.0, tone)
+    } else {
+        clamp_double(0.0, 49.0, tone)
+    }
 }
 
 fn tone_2025(scheme: &DynamicScheme, colour: &DynamicColor) -> f64 {
-    if let Some(pair) = call(&colour.tone_delta_pair, scheme) {
+    if let Some(pair) = call(colour.tone_delta_pair, scheme) {
         let ToneDeltaPair { role_a, role_b, delta, polarity, constraint, .. } = pair;
 
         let absolute_delta = if polarity == TonePolarity::Darker
@@ -417,20 +407,13 @@ fn tone_2025(scheme: &DynamicScheme, colour: &DynamicColor) -> f64 {
 
         let am_role_a = colour.name == role_a.name;
         let (self_role, ref_role) = if am_role_a { (&role_a, &role_b) } else { (&role_b, &role_a) };
-        let mut self_tone = (self_role.tone)(scheme);
         let ref_tone = ref_role.get_tone(scheme);
         let relative_delta = absolute_delta * if am_role_a { 1.0 } else { -1.0 };
 
-        self_tone = match constraint {
+        let mut self_tone = match constraint {
             DeltaConstraint::Exact => clamp_double(0.0, 100.0, ref_tone + relative_delta),
-            DeltaConstraint::Nearer => {
-                if relative_delta > 0.0 {
-                    clamp_double(0.0, 100.0, clamp_double(ref_tone, ref_tone + relative_delta, self_tone))
-                } else {
-                    clamp_double(0.0, 100.0, clamp_double(ref_tone + relative_delta, ref_tone, self_tone))
-                }
-            }
             DeltaConstraint::Farther => {
+                let self_tone = self_role.initial_tone(scheme);
                 if relative_delta > 0.0 {
                     clamp_double(ref_tone + relative_delta, 100.0, self_tone)
                 } else {
@@ -439,74 +422,19 @@ fn tone_2025(scheme: &DynamicScheme, colour: &DynamicColor) -> f64 {
             }
         };
 
-        if let (Some(background), Some(curve)) = (call(&colour.background, scheme), call(&colour.contrast_curve, scheme))
+        if let (Some(background), Some(curve)) = (call(colour.background, scheme), call(colour.contrast_curve, scheme))
         {
             let bg_tone = background.get_tone(scheme);
             let self_contrast = curve.get(scheme.contrast_level);
-            if contrast::ratio_of_tones(bg_tone, self_tone) < self_contrast || scheme.contrast_level < 0.0 {
+            if scheme.contrast_level < 0.0 || contrast::ratio_of_tones(bg_tone, self_tone) < self_contrast {
                 self_tone = DynamicColor::foreground_tone(bg_tone, self_contrast);
             }
         }
 
-        if colour.is_background && !is_fixed_dim_name(colour.name) {
-            self_tone = if self_tone >= 57.0 {
-                clamp_double(65.0, 100.0, self_tone)
-            } else {
-                clamp_double(0.0, 49.0, self_tone)
-            };
-        }
-        return self_tone;
+        return background_2025(colour, self_tone);
     }
 
-    let mut answer = (colour.tone)(scheme);
-    let (Some(background), Some(curve)) = (call(&colour.background, scheme), call(&colour.contrast_curve, scheme))
-    else {
-        return answer;
-    };
-
-    let bg_tone = background.get_tone(scheme);
-    let desired_ratio = curve.get(scheme.contrast_level);
-
-    if contrast::ratio_of_tones(bg_tone, answer) < desired_ratio || scheme.contrast_level < 0.0 {
-        answer = DynamicColor::foreground_tone(bg_tone, desired_ratio);
-    }
-
-    if colour.is_background && !is_fixed_dim_name(colour.name) {
-        answer = if answer >= 57.0 {
-            clamp_double(65.0, 100.0, answer)
-        } else {
-            clamp_double(0.0, 49.0, answer)
-        };
-    }
-
-    let Some(second) = call(&colour.second_background, scheme) else {
-        return answer;
-    };
-
-    let bg_tone1 = background.get_tone(scheme);
-    let bg_tone2 = second.get_tone(scheme);
-    let upper = bg_tone1.max(bg_tone2);
-    let lower = bg_tone1.min(bg_tone2);
-
-    if contrast::ratio_of_tones(upper, answer) >= desired_ratio
-        && contrast::ratio_of_tones(lower, answer) >= desired_ratio
-    {
-        return answer;
-    }
-
-    let light_option = contrast::lighter(upper, desired_ratio);
-    let dark_option = contrast::darker(lower, desired_ratio);
-    let availables: Vec<f64> = [light_option, dark_option].into_iter().filter(|o| *o != -1.0).collect();
-
-    if DynamicColor::tone_prefers_light_foreground(bg_tone1)
-        || DynamicColor::tone_prefers_light_foreground(bg_tone2)
-    {
-        return if light_option < 0.0 { 100.0 } else { light_option };
-    }
-    if availables.len() == 1 {
-        return availables[0];
-    }
-    if dark_option < 0.0 { 0.0 } else { dark_option }
+    single_tone(scheme, colour)
 }
 
 #[cfg(test)]
@@ -545,9 +473,18 @@ mod tests {
     }
 
     #[test]
+    fn two_backgrounds_keep_an_existing_match_or_choose_a_readable_end() {
+        assert_eq!(on_both_backgrounds(98.0, 10.0, 20.0, 4.5), 98.0);
+        assert_eq!(on_both_backgrounds(45.0, 10.0, 80.0, 7.0), 100.0);
+        assert_eq!(on_both_backgrounds(75.0, 80.0, 95.0, 4.5), contrast::darker(80.0, 4.5));
+        assert_eq!(on_both_backgrounds(75.0, 95.0, 80.0, 21.0), 0.0);
+    }
+
+    #[test]
     fn fixed_dim_roles_are_recognised_by_name() {
         assert!(is_fixed_dim_name("primaryFixedDim"));
         assert!(is_fixed_dim_name("primary_fixed_dim"));
+        assert!(is_fixed_dim_name("ON_PRIMARY_FIXED_DIM"));
         assert!(!is_fixed_dim_name("primaryFixed"));
         assert!(!is_fixed_dim_name("surfaceDim"));
     }

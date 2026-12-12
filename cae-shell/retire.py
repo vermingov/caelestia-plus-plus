@@ -26,10 +26,14 @@ Putting it back is `cae revert`, or pacman on the three packages in
 """
 
 import argparse
+from contextlib import contextmanager
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from bar_ready import UNIT, drawing_pid
 
 # The QML shell first: it is what depends on the runtime, and pacman will not
 # take a package something else still needs.
@@ -49,12 +53,6 @@ ROOT_LEFTOVERS = [
 # if something starts it, finds cae holding the socket, and exits.
 OURS = Path.home() / ".local/bin"
 STALE_BINARIES = [OURS / "caelestia-bar", OURS / "caelestia-launcher"]
-
-UNIT = "cae-shell.service"
-# cae kept Quickshell's layer namespaces, so that the compositor rules written
-# for them still apply. That means the name on a layer says nothing about
-# which shell put it there, and the pid beside it is the only thing that does.
-DRAWING = "caelestia-bar"
 
 
 def ran(*command, **kept):
@@ -76,19 +74,9 @@ def cae_is_drawing():
     """
     if ran("systemctl", "--user", "is-enabled", UNIT).returncode != 0:
         return False, f"{UNIT} is not enabled — run standalone.py --apply first"
-    if ran("systemctl", "--user", "is-active", UNIT).returncode != 0:
-        return False, f"{UNIT} is not running — `cae restart`, then try again"
-
-    mine = ran("systemctl", "--user", "show", "-p", "MainPID", "--value", UNIT).stdout.strip()
-    if not mine or mine == "0":
-        return False, f"{UNIT} has no process — look at `journalctl --user -u cae-shell`"
-
-    # `namespace: caelestia-bar, pid: 1234` — the bar has to be on the screen
-    # and it has to be this unit's, or what is drawing it is Quickshell.
-    for line in ran("hyprctl", "layers").stdout.splitlines():
-        if DRAWING in line and f"pid: {mine}" in line:
-            return True, ""
-    return False, f"the bar on screen is not {UNIT}'s (pid {mine}) — Quickshell is still drawing it"
+    if not drawing_pid():
+        return False, f"cannot verify a bar drawn by {UNIT} — check `journalctl --user -u cae-shell`"
+    return True, ""
 
 
 def others_needing_quickshell():
@@ -112,7 +100,39 @@ def others_needing_quickshell():
 # own cache is cleaned on a timer on most machines, and a package installed
 # from a release download was never in it to begin with.
 PACKAGE_CACHE = Path.home() / ".cache/caelestia/packages"
+PACMAN_CACHE = Path("/var/cache/pacman/pkg")
 RELEASES = "https://api.github.com/repos/vermingov/caelestia-plus-plus/releases/latest"
+
+
+def latest_package(name):
+    return max(PACKAGE_CACHE.glob(f"{name}-*.pkg.tar.zst"),
+               key=lambda p: p.lstat().st_mtime_ns, default=None)
+
+
+def usable_package(path):
+    if not path.is_file() or not path.stat().st_size:
+        return False
+    # An interrupted older updater could leave a truncated archive. Older
+    # installations without bsdtar can still use their cached packages.
+    if not shutil.which("bsdtar"):
+        return True
+    return subprocess.run(["bsdtar", "-tf", path], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, check=False).returncode == 0
+
+
+@contextmanager
+def keeping(label, size):
+    # Revert selects the newest file by mtime. A failed transfer must
+    # never take that slot, even if the next attempt is offline.
+    with TemporaryDirectory(dir=PACKAGE_CACHE) as tmp:
+        staged = Path(tmp) / label
+        yield staged
+        if (size is not None and staged.stat().st_size != size) or not usable_package(staged):
+            raise OSError("incomplete or unreadable package")
+        latest = latest_package(label.rsplit("-", 3)[0])
+        if latest and latest.name != label and latest.lstat().st_mtime_ns >= staged.stat().st_mtime_ns:
+            raise OSError(f"revert may still select {latest.name}")
+        staged.replace(PACKAGE_CACHE / label)
 
 
 def kept_for_a_way_back(packages):
@@ -126,14 +146,24 @@ def kept_for_a_way_back(packages):
     Returns what could not be secured, which is what stops the removal.
     """
     PACKAGE_CACHE.mkdir(parents=True, exist_ok=True)
-    have = {path.name.rsplit("-", 3)[0] for path in PACKAGE_CACHE.glob("*.pkg.tar.zst")}
-    wanted = [name for name in packages if name not in have]
+    wanted = []
+    for name in packages:
+        latest = latest_package(name)
+        if latest is None or latest.name.rsplit("-", 3)[0] != name or not usable_package(latest):
+            wanted.append(name)
     if not wanted:
         return []
 
     for name in list(wanted):
-        for cached in Path("/var/cache/pacman/pkg").glob(f"{name}-*.pkg.tar.zst"):
-            shutil.copy2(cached, PACKAGE_CACHE / cached.name)
+        for cached in PACMAN_CACHE.glob(f"{name}-*.pkg.tar.zst"):
+            if cached.name.rsplit("-", 3)[0] != name:
+                continue
+            try:
+                with keeping(cached.name, cached.stat().st_size) as staged:
+                    shutil.copyfile(cached, staged)
+            except OSError as trouble:
+                print(f"    could not keep {cached.name}: {trouble}")
+                continue
             print(f"    kept {cached.name} (from pacman's cache)")
             wanted.remove(name)
             break
@@ -155,10 +185,11 @@ def kept_for_a_way_back(packages):
     for name in list(wanted):
         for asset in assets:
             label = asset.get("name", "").replace("%2B", "+").replace("%2b", "+")
-            if not label.startswith(f"{name}-") or not label.endswith(".pkg.tar.zst"):
+            if Path(label).name != label or label.rsplit("-", 3)[0] != name or not label.endswith(".pkg.tar.zst"):
                 continue
             try:
-                urllib.request.urlretrieve(asset["browser_download_url"], PACKAGE_CACHE / label)
+                with keeping(label, asset.get("size")) as staged:
+                    urllib.request.urlretrieve(asset["browser_download_url"], staged)
             except Exception as trouble:
                 print(f"    could not download {label}: {trouble}")
                 break

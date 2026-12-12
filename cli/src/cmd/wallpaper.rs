@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::material::hct::Hct;
 use crate::material::jpeg;
-use crate::{image, paths, proc, scheme, sha256, theme};
+use crate::{image, paths, scheme, sha256, theme};
 
 pub struct Args {
     /// `-p [PATH]`: print a wallpaper's scheme rather than setting it. The
@@ -111,37 +111,31 @@ fn set(wall: &Path, args: &Args, argv: &[String]) -> i32 {
         return crate::hand_over(argv); // making one needs a decoder for this format
     }
 
-    let state = paths::caelestia_state_dir().join("wallpaper");
-    let _ = std::fs::create_dir_all(&state);
-    if let Err(e) = std::fs::write(wallpaper_path_file(), wall.to_string_lossy().as_bytes()) {
-        eprintln!("caelestia: cannot record the wallpaper: {e}");
-        return 1;
-    }
-    relink(&wallpaper_link(), &wall);
-    relink(&paths::wallpaper_thumbnail_path(), &thumbnail);
+    let current = match theme::change(|| {
+        let (mut current, _) = scheme::Scheme::read_or_default()?;
+        std::fs::create_dir_all(paths::caelestia_state_dir().join("wallpaper"))
+            .and_then(|_| std::fs::write(wallpaper_path_file(), wall.to_string_lossy().as_bytes()))
+            .map_err(|e| format!("cannot record the wallpaper: {e}"))?;
+        relink(&wallpaper_link(), &wall);
+        relink(&paths::wallpaper_thumbnail_path(), &thumbnail);
 
-    let mut current = match scheme::Scheme::load() {
+        // A generated scheme follows the wallpaper: how colourful it is picks the
+        // variant, how bright it is picks light or dark.
+        if current.name == scheme::DYNAMIC && !args.no_smart {
+            if let Some(smart) = smart_options(&thumbnail, &cache) {
+                current.mode = smart.mode;
+                current.variant = smart.variant;
+            }
+        }
+        current.update_colours()?;
+        Ok(current)
+    }) {
         Ok(scheme) => scheme,
         Err(e) => {
             eprintln!("caelestia: {e}");
             return 1;
         }
     };
-
-    // A generated scheme follows the wallpaper: how colourful it is picks the
-    // variant, how bright it is picks light or dark.
-    if current.name == scheme::DYNAMIC && !args.no_smart {
-        if let Some(smart) = smart_options(&thumbnail, &cache) {
-            current.mode = smart.mode;
-            current.variant = smart.variant;
-        }
-    }
-    if let Err(e) = current.update_colours() {
-        eprintln!("caelestia: {e}");
-        return 1;
-    }
-
-    theme::apply_colours(&current.colours, &current.mode);
     run_post_hook(&wall, &thumbnail, &current);
     0
 }
@@ -161,7 +155,7 @@ fn print_scheme(wall: &Path, args: &Args, argv: &[String]) -> i32 {
     }
 
     let Ok(current) = scheme::Scheme::load() else { return crate::hand_over(argv) };
-    let (mut mode, mut variant) = (current.mode.clone(), current.variant.clone());
+    let (mut mode, mut variant) = (current.mode, current.variant);
     if !args.no_smart {
         if let Some(smart) = smart_options(&thumbnail, &cache) {
             mode = smart.mode;
@@ -176,20 +170,20 @@ fn print_scheme(wall: &Path, args: &Args, argv: &[String]) -> i32 {
             return 1;
         }
     };
-    let body: Vec<String> =
-        colours.iter().map(|(name, colour)| format!("\"{name}\": \"{colour}\"")).collect();
-    println!(
-        "{{\"name\": \"{}\", \"flavour\": \"{}\", \"mode\": \"{mode}\", \"variant\": \"{variant}\", \"colours\": {{{}}}}}",
-        scheme::DYNAMIC,
-        current.flavour,
-        body.join(", ")
-    );
+    let preview = scheme::Scheme {
+        name: scheme::DYNAMIC.to_owned(),
+        flavour: current.flavour,
+        mode,
+        variant,
+        colours,
+    };
+    println!("{}", preview.json());
     0
 }
 
 fn set_random(dir: &Path, args: &Args, argv: &[String]) -> i32 {
     let mut candidates = Vec::new();
-    collect_images(dir, &mut candidates);
+    image::wallpapers::walk(dir, |_| {}, |path| candidates.push(path));
 
     if !args.no_filter {
         if let Some((width, height)) = smallest_monitor() {
@@ -219,18 +213,6 @@ fn set_random(dir: &Path, args: &Args, argv: &[String]) -> i32 {
         .unwrap_or(0);
     let chosen = candidates[nanos % candidates.len()].clone();
     set(&chosen, args, argv)
-}
-
-fn collect_images(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_images(&path, out);
-        } else if image::is_wallpaper(&path) {
-            out.push(path);
-        }
-    }
 }
 
 fn smallest_monitor() -> Option<(i64, i64)> {
@@ -348,24 +330,33 @@ fn run_post_hook(wall: &Path, thumbnail: &Path, current: &scheme::Scheme) {
         return;
     };
 
-    let body: Vec<String> =
-        current.colours.iter().map(|(name, colour)| format!("\"{name}\": \"{colour}\"")).collect();
-    let _ = std::process::Command::new("sh")
-        .args(["-c", hook])
-        .env("WALLPAPER_PATH", wall)
-        .env("SCHEME_NAME", &current.name)
-        .env("SCHEME_FLAVOUR", &current.flavour)
-        .env("SCHEME_MODE", &current.mode)
-        .env("SCHEME_VARIANT", &current.variant)
-        .env("SCHEME_COLOURS", format!("{{{}}}", body.join(", ")))
-        .env("THUMBNAIL_PATH", thumbnail)
-        .stderr(std::process::Stdio::null())
-        .status();
+    theme::run_post_hook(hook, current, Some((wall, thumbnail)));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_candidates_keep_aliases_but_skip_directory_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("caelestia-walls-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let album = root.join("album");
+        std::fs::create_dir(&album).unwrap();
+        std::fs::write(album.join("day.JPG"), []).unwrap();
+        symlink(".", album.join("again")).unwrap();
+        symlink("album", root.join("alias")).unwrap();
+        symlink("album/day.JPG", root.join("link.png")).unwrap();
+        symlink("missing", root.join("broken.jpg")).unwrap();
+
+        let mut found = Vec::new();
+        image::wallpapers::walk(&root, |_| {}, |path| found.push(path));
+        std::fs::remove_dir_all(&root).unwrap();
+        found.sort();
+        assert_eq!(found, [album.join("day.JPG"), root.join("alias/day.JPG"), root.join("link.png")]);
+    }
 
     fn image_of(pixels: &[[u8; 3]]) -> jpeg::Image {
         jpeg::Image {

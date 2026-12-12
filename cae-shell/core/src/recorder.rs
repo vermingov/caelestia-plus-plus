@@ -8,6 +8,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::paths;
+
 /// What is recording, as far as anyone outside it can tell.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Recording {
@@ -29,14 +31,9 @@ pub struct Made {
 
 const RECORDER: &str = "gpu-screen-recorder";
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
-}
-
 /// Where the CLI writes while it records, before it moves the file.
 fn in_progress() -> PathBuf {
-    let state = std::env::var_os("XDG_STATE_HOME").map_or_else(|| home().join(".local/state"), PathBuf::from);
-    state.join("caelestia/record/recording.mp4")
+    paths::state_dir_for(paths::home()).join("record/recording.mp4")
 }
 
 /// Where finished recordings go, by the same rules the CLI uses.
@@ -44,7 +41,7 @@ pub fn folder() -> PathBuf {
     let said = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
     said("CAELESTIA_RECORDINGS_DIR")
         .or_else(|| said("XDG_VIDEOS_DIR").map(|videos| videos.join("Recordings")))
-        .unwrap_or_else(|| home().join("Videos/Recordings"))
+        .unwrap_or_else(|| paths::home().join("Videos/Recordings"))
 }
 
 pub fn now() -> Recording {
@@ -53,11 +50,13 @@ pub fn now() -> Recording {
         .stdout(std::process::Stdio::null())
         .status()
         .is_ok_and(|status| status.success());
+    if !running {
+        return Recording::default();
+    }
     let elapsed = std::fs::metadata(in_progress())
         .ok()
         .and_then(|file| file.created().ok())
         .and_then(|made| made.elapsed().ok())
-        .filter(|_| running)
         .unwrap_or_default();
     Recording { running, elapsed }
 }
@@ -107,11 +106,11 @@ pub fn made() -> Vec<Made> {
         .filter_map(Result::ok)
         .filter_map(|file| {
             let path = file.path();
-            let name = path.file_stem()?.to_str()?.to_string();
+            let name = path.file_stem()?.to_str()?;
             if !name.starts_with("recording_") || path.extension()? != "mp4" {
                 return None;
             }
-            Some(Made { when: file.metadata().ok().and_then(|file| file.modified().ok()), name, path })
+            Some(Made { when: file.metadata().ok().and_then(|file| file.modified().ok()), name: name.to_string(), path })
         })
         .collect();
     // By name, which is the time it was made, and is right whatever has

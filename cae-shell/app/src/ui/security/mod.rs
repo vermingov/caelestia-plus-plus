@@ -10,20 +10,15 @@ mod pane;
 
 pub use pane::bind_keys;
 
-use gpui::{
-    App, AppContext, Bounds, Context, Entity, Global, Size, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, layer_shell::*, point, px,
-};
+use gpui::{App, AppContext, Context, Entity, Global, WindowHandle, layer_shell::KeyboardInteractivity};
 
 use crate::feeds::Feeds;
 use crate::ours;
-use crate::ui::screen::{self, STRETCH};
+use crate::ui::{screen, surface};
 use pane::Pane;
 
 /// What Quickshell is asked about before this is drawn.
 const PIECE: &str = "security";
-
-const NAMESPACE: &str = "caelestia-panel";
 
 /// Which page it is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,30 +115,11 @@ impl Centre {
             }
         }
         let (feeds, centre) = (self.feeds.clone(), cx.weak_entity());
-        let display = screen::focused_display(cx).or_else(|| screen::outputs(cx).first().map(|(_, display)| *display));
-        let options = WindowOptions {
-            titlebar: None,
-            display_id: display,
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), Size::new(STRETCH, STRETCH)))),
-            app_id: Some(NAMESPACE.to_string()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: NAMESPACE.to_string(),
-                layer: Layer::Overlay,
-                anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-                exclusive_zone: Some(px(-1.)),
-                keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                ..Default::default()
-            }),
-            ..crate::ui::surface::options()
-        };
+        let display = screen::focused_or_first(cx);
+        let options = surface::panel(display, KeyboardInteractivity::OnDemand);
         let opened = cx.open_window(options, move |window, cx| cx.new(|cx| Pane::new(tab, &feeds, centre, window, cx)));
         self.open = opened.map_err(|error| eprintln!("cae: cannot open the security centre: {error}")).ok();
         // Anything frozen and waiting stays in front of it.
         cx.defer(crate::ui::guard::raise);
-    }
-
-    fn gone(&mut self) {
-        self.open = None;
     }
 }

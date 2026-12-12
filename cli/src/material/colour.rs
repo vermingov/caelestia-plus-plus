@@ -112,10 +112,6 @@ pub fn lstar_from_y(y: f64) -> f64 {
     lab_f(y / 100.0) * 116.0 - 16.0
 }
 
-pub fn lstar_from_argb(argb: u32) -> f64 {
-    116.0 * lab_f(xyz_from_argb(argb)[1] / 100.0) - 16.0
-}
-
 pub fn argb_from_lstar(lstar: f64) -> u32 {
     let component = delinearized(y_from_lstar(lstar));
     argb_from_rgb(component, component, component)
@@ -136,8 +132,8 @@ mod tests {
     fn black_and_white_land_where_they_should() {
         assert_eq!(argb_from_lstar(0.0), 0xff000000);
         assert_eq!(argb_from_lstar(100.0), 0xffffffff);
-        assert!((lstar_from_argb(0xffffffff) - 100.0).abs() < 1e-9);
-        assert!(lstar_from_argb(0xff000000).abs() < 1e-9);
+        assert!((lstar_from_y(xyz_from_argb(0xffffffff)[1]) - 100.0).abs() < 1e-9);
+        assert!(lstar_from_y(xyz_from_argb(0xff000000)[1]).abs() < 1e-9);
     }
 
     #[test]

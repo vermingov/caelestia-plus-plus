@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use cae_core::{services, volume};
+use cae_core::{services, system, volume};
 use gpui::{AppContext, Context, IntoElement, Render, Window, prelude::*};
 
 use super::pieces::{caption, column, detail, entry, headline, list, wide};
@@ -18,36 +18,43 @@ pub enum End {
     Input,
 }
 
+impl End {
+    fn level(self, system: &system::Snapshot) -> Option<volume::Volume> {
+        match self {
+            End::Output => system.volume.clone(),
+            End::Input => system.microphone.clone(),
+        }
+    }
+}
+
 pub struct Audio {
     end: End,
-    feeds: Feeds,
+    level: Option<volume::Volume>,
     /// The devices at this end. Asked for when the panel opens rather than
     /// kept: it costs a process, and is only worth having while looked at.
     nodes: Vec<services::AudioNode>,
     slide: Slide,
+    reading: Option<gpui::Task<()>>,
 }
 
 impl Audio {
     pub fn new(end: End, feeds: &Feeds, cx: &mut Context<Self>) -> Audio {
-        crate::ui::redraw_on(cx, &feeds.system);
-        let mut audio = Audio { end, feeds: feeds.clone(), nodes: Vec::new(), slide: Slide::default() };
+        let level = crate::ui::watch_value(cx, &feeds.system, move |feed| end.level(&feed.value), |audio| &mut audio.level);
+        let mut audio = Audio { end, level, nodes: Vec::new(), slide: Slide::default(), reading: None };
         audio.look(Duration::ZERO, cx);
         audio
     }
 
     fn look(&mut self, after: Duration, cx: &mut Context<Self>) {
         let end = self.end;
-        cx.spawn(async move |audio, cx| {
-            cx.background_executor().timer(after).await;
-            let nodes = cx
-                .background_spawn(async move { if end == End::Output { services::sinks() } else { services::sources() } })
-                .await;
-            let _ = audio.update(cx, |audio, cx| {
-                audio.nodes = nodes;
-                cx.notify();
-            });
-        })
-        .detach();
+        let nodes = move || if end == End::Output { services::sinks() } else { services::sources() };
+        self.reading = Some(super::read_after(cx, after, nodes, |audio, nodes| {
+            if audio.nodes == nodes {
+                return false;
+            }
+            audio.nodes = nodes;
+            true
+        }));
     }
 
     fn choose(&mut self, name: String, cx: &mut Context<Self>) {
@@ -59,9 +66,8 @@ impl Audio {
 
 impl Render for Audio {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let system = &self.feeds.system.read(cx).value;
         let output = self.end == End::Output;
-        let Some(level) = (if output { system.volume.clone() } else { system.microphone.clone() }) else {
+        let Some(level) = &self.level else {
             return rsx! { <div base={column()}>{headline(if output { "No output" } else { "No microphone" })}</div> };
         };
 
@@ -72,9 +78,8 @@ impl Render for Audio {
             (false, true) => "Microphone muted".to_string(),
             (false, false) => format!("Microphone {saying}%"),
         };
-        let set = move |value: i64, cx: &mut gpui::App| {
-            cx.background_spawn(async move { if output { volume::set(value, 100) } else { volume::set_microphone(value) } })
-                .detach();
+        let set = move |value| {
+            if output { volume::set(value, 100) } else { volume::set_microphone(value) }
         };
 
         rsx! {
@@ -100,5 +105,30 @@ impl Render for Audio {
                 })}
             </div>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::replace_if_changed;
+
+    #[test]
+    fn only_the_shown_end_follows_mute_and_device_changes() {
+        let mut sample = system::Snapshot {
+            volume: Some(volume::Volume { level: 78, muted: false }),
+            ..Default::default()
+        };
+        let mut output = End::Output.level(&sample);
+        let mut input = End::Input.level(&sample);
+        sample.microphone = Some(volume::Volume { level: 35, muted: true });
+        assert!(!replace_if_changed(&mut output, End::Output.level(&sample)));
+        assert!(replace_if_changed(&mut input, End::Input.level(&sample)));
+        sample.volume.as_mut().unwrap().muted = true;
+        assert!(replace_if_changed(&mut output, End::Output.level(&sample)));
+        assert!(output.unwrap().muted);
+        sample.microphone = None;
+        assert!(replace_if_changed(&mut input, End::Input.level(&sample)));
+        assert!(input.is_none());
     }
 }

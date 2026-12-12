@@ -22,6 +22,7 @@ mod setup;
 mod theme;
 mod ui;
 
+use cae_core::commands;
 use gpui::App;
 use gpui_platform::application;
 
@@ -84,33 +85,6 @@ fn with_first(path: Option<&std::ffi::OsStr>, home: &std::path::Path) -> Option<
     std::env::join_paths(std::iter::once(home.to_path_buf()).chain(std::env::split_paths(path))).ok()
 }
 
-/// Asks the kernel to end this process when the shell that started it dies.
-///
-/// While cae is taking Quickshell's place a piece at a time, Quickshell is
-/// what starts it, and a bar left on screen with nothing behind it is worse
-/// than no bar: half of what it opens belongs to a shell that is not there.
-/// Quickshell ending its children covers the orderly cases. This covers the
-/// rest, being killed outright included, because the signal comes from the
-/// kernel rather than from anything the dying process still has to run.
-///
-/// Only when the shell says it started this. Run by hand from a terminal the
-/// parent is that terminal, and dying with it would be a surprise.
-fn die_with_the_shell() {
-    if std::env::var_os("CAELESTIA_SHELL_MANAGED").is_none() {
-        return;
-    }
-    // SAFETY: `prctl` with PR_SET_PDEATHSIG only sets a flag on this process,
-    // and a failed call leaves it unset, which is how it was before.
-    unsafe {
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-    }
-    // The parent may already have died between forking and here, in which
-    // case the signal has been and gone and nothing will send another.
-    if unsafe { libc::getppid() } == 1 {
-        std::process::exit(0);
-    }
-}
-
 /// Makes sure this is the only cae serving the desktop, and exits if not.
 ///
 /// Two of them is two bars reserving two strips, and the second taking the
@@ -119,24 +93,21 @@ fn die_with_the_shell() {
 /// The lock is the kernel's, so it goes when the process does, however it
 /// went, and there is never a stale one to clear.
 ///
-/// The exit is a failure on purpose. Whatever started this restarts a shell
-/// that exits cleanly, and a second one turned away politely would be started
-/// again for ever.
+/// The service skips retries for exit 3 only when another shell owns the
+/// lock. Other errors still get the usual restart policy.
 fn be_the_only_one() -> std::fs::File {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(|| "/tmp".into(), std::path::PathBuf::from);
-    let path = runtime.join("cae-shell.lock");
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path);
-    let Ok(lock) = lock else {
-        eprintln!("cae: cannot open {}, so cannot tell whether another is running", path.display());
-        std::process::exit(3);
-    };
-    // SAFETY: `flock` on a descriptor this function owns, which outlives it.
-    let taken = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) };
-    if taken != 0 {
-        eprintln!("cae: another cae-shell is already this desktop's shell");
-        std::process::exit(3);
+    let path = commands::path("cae-shell.lock");
+    match commands::try_lock(&path) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            eprintln!("cae: another cae-shell is already this desktop's shell");
+            std::process::exit(3);
+        }
+        Err(error) => {
+            eprintln!("cae: cannot lock {}: {error}", path.display());
+            std::process::exit(1);
+        }
     }
-    lock
 }
 
 fn main() {
@@ -153,7 +124,7 @@ fn main() {
     find_our_own_first();
     say::start();
     tame_the_heap();
-    die_with_the_shell();
+    cae_core::children::die_with_the_shell();
 
     // `--preview` draws the bar under the one that is in use, over everything
     // and reserving nothing, and leaves the notification service alone: a way
@@ -223,6 +194,20 @@ mod tests {
 
     fn first(path: &str) -> Option<String> {
         with_first(Some(OsStr::new(path)), Path::new(HOME)).map(|path| path.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn only_a_held_lock_counts_as_another_shell() {
+        let dir = std::env::temp_dir().join(format!("cae-shell-lock-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("test.lock");
+        let owner = commands::try_lock(&path).unwrap().unwrap();
+        assert!(commands::try_lock(&path).unwrap().is_none());
+        drop(owner);
+        assert!(commands::try_lock(&path).unwrap().is_some());
+        assert!(commands::try_lock(&dir).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

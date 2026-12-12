@@ -1,6 +1,8 @@
 # Caelestia++
 
-A heavily modified, self-owned fork of the [caelestia](https://github.com/caelestia-dots/shell) desktop shell for quickshell. Detached from upstream and from the AUR — updates ship from this repo only, straight into the shell's Settings → Updates tab.
+Caelestia++ is a desktop shell for Hyprland, originally forked from [Caelestia](https://github.com/caelestia-dots/shell). The [native shell](cae-shell/README.md) uses Rust and GPUI. Updates come from releases in this repository.
+
+See the [architecture and test guide](ARCHITECTURE.md) for the native app, Linux services, webviews, CLI and installers.
 
 ## Install (Arch)
 
@@ -10,7 +12,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/vermingov/caelestia-plus-plu
 
 The installer sets up an AUR helper if needed, installs dependencies, installs the `caelestia++-shell` / `caelestia++-cli` packages from the latest release, and clones this repo to `~/.config/quickshell/caelestia`.
 
-Start with `caelestia shell -d` (Hyprland: `exec-once = caelestia shell -d`).
+Run `cae status` to check which shell starts your session. On a Quickshell installation, `cae migrate` offers the native handover. Review the proposed changes before applying them. The native session uses `cae-shell.service` and the `cae-session` login helper.
 
 ## Updating
 
@@ -45,7 +47,11 @@ git merge --ff-only --no-autostash "$tag^{commit}" &&
 
 If Git lists files that would be overwritten, inspect them with `git status --short`. To set local edits and untracked files aside, run `git stash push --include-untracked -m "before cae update"` in the checkout, then retry the commands above. The edits stay in `git stash list` for review. A lock, permissions error or diverged history needs a separate fix. Avoid a hard reset, which can discard local changes.
 
-## If the shell is gone after a system update
+## Troubleshooting startup
+
+Use `cae status`, `cae log` and `cae doctor` to check the session and its logs. For the native service, `cae restart` requests a restart through systemd.
+
+### Older Quickshell installations
 
 Quickshell links against Qt private API, so a Qt patch release can leave the
 binary unable to start (`qs --version` fails with `undefined symbol ...
@@ -63,7 +69,7 @@ the installer runs it automatically when needed.
 ## Notable differences from upstream
 
 - Floating pill top bar with logo endcap, bar visualiser, workspace numbers
-- Resident preloaded panels (no first-open jank)
+- On-demand native panels with shared desktop services
 - Firewall and features modules, DNA shader background, power-aware blur
 - Nexus settings: implemented Updates tab wired to this repo
 

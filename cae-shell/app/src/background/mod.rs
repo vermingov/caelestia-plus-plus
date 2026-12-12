@@ -7,6 +7,7 @@ mod clock;
 mod easel;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use cae_core::launcher::wallpapers;
 use cae_core::{config, scheme};
@@ -26,23 +27,24 @@ const RED: [f32; 3] = [1., 0.329, 0.286];
 /// A wallpaper that is asked for and is not there is not a reason for a bare
 /// desktop: the helix stands in for it, as it does for one that was never
 /// asked for.
-fn asked_for() -> Option<easel::Showing> {
-    let files = config::Snapshot::read();
-    let flag = |root: &serde_json::Value, path: &str, otherwise: bool| {
-        config::lookup(root, path).and_then(serde_json::Value::as_bool).unwrap_or(otherwise)
-    };
+fn asked_for(files: &config::Snapshot) -> Option<easel::Showing> {
+    use config::flag;
     if !flag(&files.shell, "background.enabled", true) {
         return None;
     }
-    let wallpaper = wallpapers::current().map(PathBuf::from).filter(|picture| picture.is_file());
-    if let Some(picture) = wallpaper.filter(|_| flag(&files.shell, "background.wallpaperEnabled", true)) {
+    if flag(&files.shell, "background.wallpaperEnabled", true)
+        && let Some(picture) = wallpapers::current().map(PathBuf::from).filter(|picture| picture.is_file())
+    {
         return Some(easel::Showing::Picture(picture));
     }
     if !flag(&files.prefs, "dnaEnabled", true) {
         return None;
     }
-    let own = config::lookup(&files.prefs, "dnaCustomColor").and_then(serde_json::Value::as_str).and_then(rgb);
-    let accent = if flag(&files.prefs, "dnaUseThemeColor", true) { scheme::primary().and_then(|hex| rgb(&hex)) } else { own };
+    let accent = if flag(&files.prefs, "dnaUseThemeColor", true) {
+        scheme::primary().and_then(|hex| rgb(&hex))
+    } else {
+        config::lookup(&files.prefs, "dnaCustomColor").and_then(serde_json::Value::as_str).and_then(rgb)
+    };
     Some(easel::Showing::Helix(shades(accent.unwrap_or(RED))))
 }
 
@@ -99,11 +101,23 @@ fn shades(accent: [f32; 3]) -> easel::Colours {
     }
 }
 
+#[derive(Clone, PartialEq)]
+pub struct Settings {
+    showing: Option<easel::Showing>,
+    clock: clock::Settings,
+}
+
+impl Settings {
+    pub fn from_files(files: &config::Snapshot) -> Self {
+        Self { showing: asked_for(files), clock: clock::Settings::said_by(&files.shell) }
+    }
+}
+
 struct Background {
-    feeds: Feeds,
-    asked_for: Option<easel::Showing>,
+    desktops: Vec<String>,
+    settings: Settings,
     easel: Option<easel::Easel>,
-    wished: Option<easel::Wishes>,
+    wished: Option<Arc<easel::Wishes>>,
     /// The clock on top of it, which is off unless asked for.
     clocks: gpui::Entity<clock::Clocks>,
 }
@@ -113,17 +127,21 @@ impl Background {
     /// settings and the desktop ask for now.
     fn follow(&mut self, cx: &mut Context<Self>) {
         let ours = ours::is_ours(PIECE, cx);
-        self.clocks.update(cx, |clocks, cx| clocks.follow(ours, cx));
-        let Some(showing) = self.asked_for.clone().filter(|_| ours) else {
+        self.clocks.update(cx, |clocks, cx| clocks.follow(ours, self.settings.clock, cx));
+        let Some(showing) = self.settings.showing.as_ref().filter(|_| ours) else {
             (self.easel, self.wished) = (None, None);
             return;
         };
-        // Locked, nothing of the desktop is seen, whatever lies on it.
-        let seen = if lock::is_locked(cx) { Vec::new() } else { self.feeds.hypr.read(cx).value.desktops.clone() };
-        let wishes = easel::Wishes { showing, seen };
-        if self.wished.as_ref() == Some(&wishes) {
+        // Only animation depends on visibility. A covered wallpaper stays
+        // put without waking the renderer on every workspace change.
+        let seen = match showing {
+            easel::Showing::Helix(_) if !lock::is_locked(cx) => self.desktops.as_slice(),
+            _ => &[],
+        };
+        if self.wished.as_ref().is_some_and(|last| &last.showing == showing && last.seen == seen) {
             return;
         }
+        let wishes = Arc::new(easel::Wishes { showing: showing.clone(), seen: seen.to_vec() });
         match &self.easel {
             Some(easel) => easel.wish(wishes.clone()),
             None => self.easel = easel::Easel::start(wishes.clone()).map_err(|error| eprintln!("cae: cannot start the background: {error}")).ok(),
@@ -137,22 +155,32 @@ pub fn keep(cx: &mut App, screens: &gpui::Entity<crate::ui::screen::Screens>, fe
     let background = cx.new(|cx| {
         // A title, keyboard or workspace label change has no bearing
         // on the wallpaper. Display discovery can also finish later.
-        let mut seen = feeds.hypr.read(cx).value.desktops.clone();
-        cx.observe(&feeds.hypr, move |background: &mut Background, hypr, cx| {
+        cx.observe(&feeds.hypr, |background: &mut Background, hypr, cx| {
             let desktops = &hypr.read(cx).value.desktops;
-            if *desktops != seen {
-                seen.clone_from(desktops);
-                background.follow(cx);
+            if *desktops != background.desktops {
+                background.desktops.clone_from(desktops);
+                if matches!(background.settings.showing, Some(easel::Showing::Helix(_))) {
+                    background.follow(cx);
+                }
             }
         })
         .detach();
         cx.observe(screens, |background: &mut Background, _, cx| background.follow(cx)).detach();
-        cx.observe(&feeds.settings, |background: &mut Background, _, cx| {
-            background.asked_for = asked_for();
-            background.follow(cx);
+        cx.observe(&feeds.settings, |background: &mut Background, settings, cx| {
+            let next = &settings.read(cx).value.background;
+            if &background.settings != next {
+                background.settings.clone_from(next);
+                background.follow(cx);
+            }
         })
         .detach();
-        Background { feeds: feeds.clone(), asked_for: asked_for(), easel: None, wished: None, clocks: clock::keep(cx, feeds) }
+        Background {
+            desktops: feeds.hypr.read(cx).value.desktops.clone(),
+            settings: feeds.settings.read(cx).value.background.clone(),
+            easel: None,
+            wished: None,
+            clocks: cx.new(|_| clock::Clocks::default()),
+        }
     });
 
     background.update(cx, |background, cx| background.follow(cx));
@@ -162,7 +190,7 @@ pub fn keep(cx: &mut App, screens: &gpui::Entity<crate::ui::screen::Screens>, fe
     ours::once_ours(PIECE, cx, move |cx| drop(later.update(cx, |background, cx| background.follow(cx))));
     // Nor when the session is locked, which hides every desktop at once.
     let locking = background.downgrade();
-    lock::observe(cx, move |cx| drop(locking.update(cx, |background, cx| background.follow(cx))));
+    lock::observe(cx, move |cx| drop(locking.update(cx, |background, cx| background.follow(cx)))).detach();
     cx.set_global(Kept { _background: background });
 }
 
@@ -180,6 +208,17 @@ mod tests {
     fn hex([red, green, blue]: [f32; 3]) -> String {
         let byte = |part: f32| (part * 255.).round() as u8;
         format!("{:02x}{:02x}{:02x}", byte(red), byte(green), byte(blue))
+    }
+
+    #[test]
+    fn a_disabled_wallpaper_uses_the_configured_fallback() {
+        let mut files = config::Snapshot {
+            shell: serde_json::json!({"background": {"wallpaperEnabled": false}}),
+            prefs: serde_json::json!({"dnaUseThemeColor": false, "dnaCustomColor": "#12ab34"}),
+        };
+        assert_eq!(asked_for(&files), Some(easel::Showing::Helix(shades(rgb("12ab34").unwrap()))));
+        files.prefs["dnaEnabled"] = false.into();
+        assert_eq!(asked_for(&files), None);
     }
 
     #[test]

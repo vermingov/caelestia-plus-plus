@@ -52,8 +52,8 @@ pub fn is_locked(cx: &App) -> bool {
 }
 
 /// Calls `changed` each time the session is locked or unlocked.
-pub fn observe(cx: &mut App, mut changed: impl FnMut(&mut App) + 'static) {
-    cx.observe_global::<Locked>(move |cx| changed(cx)).detach();
+pub fn observe(cx: &mut App, changed: impl FnMut(&mut App) + 'static) -> gpui::Subscription {
+    cx.observe_global::<Locked>(changed)
 }
 
 /// What Quickshell is asked about before this is drawn: two session locks
@@ -75,12 +75,20 @@ pub fn lock(cx: &mut App, feeds: &Feeds) {
     });
 }
 
+/// Open the focused output first. The first surface that actually opens
+/// gets the field, including when focus disappeared during a monitor change.
+fn focus_first(outputs: &mut [(String, DisplayId)], focused: Option<DisplayId>) {
+    if let Some(at) = outputs.iter().position(|(_, display)| Some(*display) == focused) {
+        outputs.swap(0, at);
+    }
+}
+
 fn lock_ours(feeds: &Feeds, cx: &mut App) {
     if is_locked(cx) {
         return;
     }
-    // Which screen the person is at, so the box is where they are looking.
-    let asking_on = screen::focused_display(cx);
+    let mut outputs = screen::outputs(cx);
+    focus_first(&mut outputs, screen::focused_display(cx));
     // Share one decoded wallpaper between all displays and release it on unlock.
     let wallpaper = cae_core::launcher::wallpapers::current()
         .map(PathBuf::from)
@@ -88,7 +96,7 @@ fn lock_ours(feeds: &Feeds, cx: &mut App) {
         .map(|picture| (picture, RetainAllImageCache::new(cx)));
 
     let mut up = HashMap::new();
-    for (name, display) in screen::outputs(cx) {
+    for (name, display) in outputs {
         let options = WindowOptions {
             titlebar: None,
             display_id: Some(display),
@@ -98,7 +106,7 @@ fn lock_ours(feeds: &Feeds, cx: &mut App) {
             kind: WindowKind::SessionLock(SessionLockOptions::default()),
             ..crate::ui::surface::options()
         };
-        let asking = asking_on.is_none_or(|focused| focused == display) && up.is_empty();
+        let asking = up.is_empty();
         let (feeds, wallpaper) = (feeds.clone(), wallpaper.clone());
         let opened = cx.open_window(options, move |window, cx| cx.new(|cx| Face::new(asking, wallpaper, &feeds, window, cx)));
         match opened {
@@ -217,7 +225,9 @@ impl Focusable for Face {
 impl Render for Face {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (date, time) = clock::now();
-        let playing = self.feeds.media.read(cx).value.clone().filter(|now| !now.title.is_empty());
+        let playing = self.feeds.media.read(cx).value.as_ref().filter(|now| !now.title.is_empty()).map(|now| {
+            if now.artist.is_empty() { now.title.clone() } else { format!("{} — {}", now.artist, now.title) }
+        });
         let said = if self.checking {
             "Asking…"
         } else if self.wrong {
@@ -250,7 +260,7 @@ impl Render for Face {
                     <div text_size={px(15.)} text_color={theme::text_dim()}>{date}</div>
                 </div>
 
-                {...playing.map(|now| rsx! {
+                {...playing.map(|title| rsx! {
                     <div
                         class="relative flex items-center gap-[9px] py-[7px] px-[13px]"
                         rounded={px(999.)}
@@ -260,7 +270,7 @@ impl Render for Face {
                     >
                         {glyph("music_note", px(15.))}
                         <div class="max-w-[420px] truncate">
-                            {if now.artist.is_empty() { now.title.clone() } else { format!("{} — {}", now.artist, now.title) }}
+                            {title}
                         </div>
                     </div>
                 })}
@@ -283,6 +293,29 @@ impl Render for Face {
                     </div>
                 })}
             </div>
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_prefers_the_focused_output_even_when_listed_last() {
+        let mut outputs = [("left".into(), DisplayId::new(1)), ("right".into(), DisplayId::new(2))];
+        focus_first(&mut outputs, Some(DisplayId::new(2)));
+        assert_eq!(outputs[0].0, "right");
+        assert_eq!(outputs[1].0, "left");
+    }
+
+    #[test]
+    fn missing_focus_preserves_the_first_available_output() {
+        let mut outputs = [("left".into(), DisplayId::new(1)), ("right".into(), DisplayId::new(2))];
+        for focus in [None, Some(DisplayId::new(3))] {
+            focus_first(&mut outputs, focus);
+            assert_eq!(outputs[0].0, "left");
+            focus_first(&mut [], focus);
         }
     }
 }

@@ -16,6 +16,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use ash::vk;
 use wayland_client::Dispatch;
@@ -50,7 +51,7 @@ impl Painter {
     pub unsafe fn canvas(&self, display: NonNull<c_void>, surface: NonNull<c_void>) -> Result<Canvas, String> {
         // SAFETY: the caller's promise is the one this asks for.
         let drawn = unsafe { card::Canvas::new(self.vulkan, display, surface) }?;
-        Ok(Canvas { drawn, hung: None, hung_from: None })
+        Ok(Canvas { drawn, hung: None, hung_from: None, retry: None })
     }
 
     /// Whether the card has refused something, which is the end of the
@@ -77,6 +78,7 @@ impl Painter {
         };
         canvas.drawn.idle();
         (canvas.hung, canvas.hung_from) = (None, None);
+        canvas.retry = None;
         canvas.drawn.fit(&card, pixels, wayland, &kit.spec).map_err(|fault| self.fault(fault))
     }
 
@@ -121,23 +123,27 @@ impl Painter {
         })
     }
 
-    /// Hangs `pixels` on `canvas`, which they were cut to the size of. What
-    /// hung there before stays beside it until `settle`.
-    pub fn hang(&mut self, canvas: &mut Canvas, pixels: &image::RgbaImage) {
+    /// One immutable upload for canvases of the same pixel size. Each
+    /// keeps its own previous picture and descriptor set until it settles.
+    pub fn hang(&mut self, canvases: &mut [&mut Canvas], pixels: &image::RgbaImage) {
         let (Some(card), Some(kit)) = (self.card.clone(), self.kit.clone()) else { return };
-        let black = match self.black() {
-            Ok(black) => black,
-            Err(error) => return drop(self.fault(error)),
-        };
-        let picture = match card.picture(pixels) {
-            Ok(picture) => Rc::new(picture),
-            Err(error) => return drop(self.fault(error)),
-        };
-        canvas.drawn.idle();
-        let before = canvas.hung.take().map_or(black, |hung| hung.picture.clone());
-        match kit.bind_pictures(before.view, picture.view) {
-            Ok(set) => canvas.hung = Some(Hung { kit, set, before: Some(before), picture }),
-            Err(error) => drop(self.fault(error)),
+        let mut uploaded = None;
+        for canvas in canvases {
+            let Ok(black) = self.black().map_err(|error| self.fault(error)) else { continue };
+            // A failed upload must not prevent the next output trying.
+            let picture = match &uploaded {
+                Some(picture) => Rc::clone(picture),
+                None => {
+                    let Ok(image) = card.picture(pixels).map_err(|error| self.fault(error)) else { continue };
+                    uploaded.insert(Rc::new(image)).clone()
+                }
+            };
+            canvas.drawn.idle();
+            let before = canvas.hung.take().map_or(black, |hung| hung.picture.clone());
+            match kit.bind_pictures(before.view, picture.view) {
+                Ok(set) => canvas.hung = Some(Hung { kit: kit.clone(), set, before: Some(before), started: None, picture }),
+                Err(error) => drop(self.fault(error)),
+            }
         }
     }
 
@@ -206,9 +212,22 @@ pub struct Canvas {
     hung: Option<Hung>,
     /// The picture that has been hung on it, or that could not be.
     pub hung_from: Option<PathBuf>,
+    pub(super) retry: Option<super::Retry>,
 }
 
 impl Canvas {
+    pub fn has_picture(&self) -> bool {
+        self.hung.is_some()
+    }
+
+    /// Start after the last crop has been uploaded. A different display
+    /// receiving a new picture must not restart this one.
+    pub fn changing_since(&mut self, now: Instant) -> Option<Instant> {
+        let hung = self.hung.as_mut()?;
+        hung.before.as_ref()?;
+        Some(*hung.started.get_or_insert(now))
+    }
+
     pub fn size(&self) -> (u32, u32) {
         self.drawn.size()
     }
@@ -219,6 +238,7 @@ struct Hung {
     kit: Rc<Kit>,
     set: vk::DescriptorSet,
     before: Option<Rc<Picture>>,
+    started: Option<Instant>,
     picture: Rc<Picture>,
 }
 

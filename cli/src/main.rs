@@ -6,11 +6,9 @@
 //! clipboard pick, because those are keybinds a person is waiting on.
 //! Everything here is the same work without the interpreter.
 //!
-//! It is a front-end, not a fork. Subcommands it implements it answers
-//! itself; everything else — scheme, wallpaper, install, update — is handed
-//! to the Python CLI with the arguments untouched, so there is exactly one
-//! definition of what those do. The same goes for anything it fails to parse:
-//! unknown flags are somebody else's to understand, not ours to guess at.
+//! Unknown commands and flags go to the installed Python CLI unchanged.
+//! Scheme and wallpaper commands can also fall back when required data
+//! is missing.
 
 mod args;
 mod clock;
@@ -22,10 +20,13 @@ mod material;
 mod paths;
 mod proc;
 mod scheme;
+#[path = "../../shared/sha256.rs"]
 mod sha256;
 mod theme;
 
-use std::os::unix::process::CommandExt;
+use std::io::{Error, ErrorKind};
+use std::os::unix::{fs::MetadataExt, process::CommandExt};
+use std::path::Path;
 use std::process::Command;
 
 /// The CLI this one defers to. Overridable so the two can be compared, and
@@ -61,26 +62,60 @@ fn main() {
 /// second process in the tree for the 200 µs this took.
 pub fn hand_over(argv: &[String]) -> i32 {
     let target = python_cli();
-
-    // Installed over the top of the very CLI we defer to, every call would
-    // recurse until the machine ran out of processes. Refuse instead.
-    if same_file(&target, std::env::current_exe().ok().as_deref()) {
-        eprintln!(
-            "caelestia: {target} is this program — install the Rust CLI somewhere earlier on PATH \
-             (e.g. /usr/local/bin) and leave the Python one where it is"
-        );
-        return 127;
-    }
-
-    let error = Command::new(&target).args(argv).exec();
+    let error = try_fallback(&target, argv);
     eprintln!("caelestia: cannot run {target}: {error}");
     127
 }
 
-fn same_file(path: &str, other: Option<&std::path::Path>) -> bool {
-    let Some(other) = other else { return false };
-    match (std::fs::canonicalize(path), std::fs::canonicalize(other)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+fn try_fallback(target: &str, argv: &[String]) -> Error {
+    let running = match std::fs::metadata("/proc/self/exe") {
+        Ok(file) => file,
+        Err(error) => return error,
+    };
+    let recursive = || Error::other("this program — point CAELESTIA_PYTHON_CLI at the Python CLI");
+    let replace = |path: &Path, skipped_self: bool| {
+        let file = match path.metadata() {
+            Ok(file) => file,
+            Err(error) => return Some(error),
+        };
+        if file.dev() == running.dev() && file.ino() == running.ino() {
+            return None;
+        }
+        let mut command = Command::new(path);
+        if skipped_self {
+            // A second installed copy must not search PATH back to this one.
+            command.env("CAELESTIA_PYTHON_CLI", path);
+        }
+        Some(command.arg0(target).args(argv).exec())
+    };
+    if target.contains('/') || target.is_empty() {
+        return replace(Path::new(target), false).unwrap_or_else(recursive);
     }
+
+    // Check exactly the candidate we execute. A bare name can find us
+    // through PATH even after an executable with a missing interpreter.
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
+    let mut missing = Error::from(ErrorKind::NotFound);
+    let mut skipped_self = false;
+    for mut dir in std::env::split_paths(&path) {
+        // An empty entry denotes cwd. Keep a slash so exec won't search again.
+        if dir.as_os_str().is_empty() {
+            dir.push(".");
+        }
+        dir.push(target);
+        let Some(error) = replace(&dir, skipped_self) else {
+            skipped_self = true;
+            missing = recursive();
+            continue;
+        };
+        match error.kind() {
+            ErrorKind::PermissionDenied => missing = error,
+            ErrorKind::NotFound
+            | ErrorKind::NotADirectory
+            | ErrorKind::StaleNetworkFileHandle
+            | ErrorKind::TimedOut => {}
+            _ => return error,
+        }
+    }
+    missing
 }

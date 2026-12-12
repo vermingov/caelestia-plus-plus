@@ -4,7 +4,7 @@
 
 use std::f64::consts::PI;
 
-use super::colour::{argb_from_xyz, blue_from_argb, green_from_argb, linearized, red_from_argb};
+use super::colour::{argb_from_xyz, xyz_from_argb};
 use super::math::{sanitize_degrees_double, signum};
 use super::viewing::{self, ViewingConditions};
 
@@ -13,26 +13,11 @@ pub struct Cam16 {
     pub hue: f64,
     pub chroma: f64,
     pub j: f64,
-    pub q: f64,
-    pub m: f64,
-    pub s: f64,
-    pub jstar: f64,
-    pub astar: f64,
-    pub bstar: f64,
 }
 
 impl Cam16 {
-    pub fn from_int(argb: u32) -> Cam16 {
-        Cam16::from_int_in(argb, viewing::standard())
-    }
-
     pub fn from_int_in(argb: u32, vc: &ViewingConditions) -> Cam16 {
-        let r = linearized(red_from_argb(argb));
-        let g = linearized(green_from_argb(argb));
-        let b = linearized(blue_from_argb(argb));
-        let x = 0.41233895 * r + 0.35762064 * g + 0.18051042 * b;
-        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        let z = 0.01932141 * r + 0.11916382 * g + 0.95034478 * b;
+        let [x, y, z] = xyz_from_argb(argb);
         Cam16::from_xyz_in(x, y, z, vc)
     }
 
@@ -59,11 +44,9 @@ impl Cam16 {
         let p2 = (40.0 * r_a + 20.0 * g_a + b_a) / 20.0;
 
         let hue = sanitize_degrees_double(b.atan2(a) * 180.0 / PI);
-        let hue_radians = hue * PI / 180.0;
 
         let ac = p2 * vc.nbb;
         let j = 100.0 * (ac / vc.aw).powf(vc.c * vc.z);
-        let q = (4.0 / vc.c) * (j / 100.0).sqrt() * (vc.aw + 4.0) * vc.f_l_root;
 
         // The hue wheel is cut at 20.14 degrees, not at zero.
         let hue_prime = if hue < 20.14 { hue + 360.0 } else { hue };
@@ -71,46 +54,19 @@ impl Cam16 {
         let p1 = (50000.0 / 13.0) * e_hue * vc.nc * vc.ncb;
         let t = (p1 * (a * a + b * b).sqrt()) / (u + 0.305);
         let alpha = t.powf(0.9) * (1.64 - 0.29f64.powf(vc.n)).powf(0.73);
-        let c = alpha * (j / 100.0).sqrt();
-        let m = c * vc.f_l_root;
-        let s = 50.0 * ((alpha * vc.c) / (vc.aw + 4.0)).sqrt();
-
-        let jstar = ((1.0 + 100.0 * 0.007) * j) / (1.0 + 0.007 * j);
-        let mstar = (1.0 / 0.0228) * (1.0 + 0.0228 * m).ln();
-
-        Cam16 {
-            hue,
-            chroma: c,
-            j,
-            q,
-            m,
-            s,
-            jstar,
-            astar: mstar * hue_radians.cos(),
-            bstar: mstar * hue_radians.sin(),
-        }
+        let chroma = alpha * (j / 100.0).sqrt();
+        Cam16 { hue, chroma, j }
     }
 
-    /// From lightness, chroma and hue rather than from a colour.
-    pub fn from_jch_in(j: f64, c: f64, h: f64, vc: &ViewingConditions) -> Cam16 {
-        let q = (4.0 / vc.c) * (j / 100.0).sqrt() * (vc.aw + 4.0) * vc.f_l_root;
-        let m = c * vc.f_l_root;
-        let alpha = c / (j / 100.0).sqrt();
-        let s = 50.0 * ((alpha * vc.c) / (vc.aw + 4.0)).sqrt();
-        let hue_radians = h * PI / 180.0;
+    /// Only blending needs uniform coordinates. HCT stops at hue and chroma.
+    pub fn ucs_from_int(argb: u32) -> [f64; 3] {
+        let vc = viewing::standard();
+        let Cam16 { hue, chroma, j } = Cam16::from_int_in(argb, vc);
+        let hue_radians = hue * PI / 180.0;
+        let m = chroma * vc.f_l_root;
         let jstar = ((1.0 + 100.0 * 0.007) * j) / (1.0 + 0.007 * j);
         let mstar = (1.0 / 0.0228) * (1.0 + 0.0228 * m).ln();
-        Cam16 {
-            hue: h,
-            chroma: c,
-            j,
-            q,
-            m,
-            s,
-            jstar,
-            astar: mstar * hue_radians.cos(),
-            bstar: mstar * hue_radians.sin(),
-        }
+        [jstar, mstar * hue_radians.cos(), mstar * hue_radians.sin()]
     }
 
     /// From a point in CAM16-UCS, which is the space blending happens in.
@@ -121,13 +77,13 @@ impl Cam16 {
     pub fn from_ucs_in(jstar: f64, astar: f64, bstar: f64, vc: &ViewingConditions) -> Cam16 {
         let m = (astar * astar + bstar * bstar).sqrt();
         let big_m = ((m * 0.0228).exp() - 1.0) / 0.0228;
-        let c = big_m / vc.f_l_root;
-        let mut h = bstar.atan2(astar).to_degrees();
-        if h < 0.0 {
-            h += 360.0;
+        let chroma = big_m / vc.f_l_root;
+        let mut hue = bstar.atan2(astar).to_degrees();
+        if hue < 0.0 {
+            hue += 360.0;
         }
         let j = jstar / (1.0 - (jstar - 100.0) * 0.007);
-        Cam16::from_jch_in(j, c, h, vc)
+        Cam16 { hue, chroma, j }
     }
 
     pub fn to_int(&self) -> u32 {
@@ -175,14 +131,5 @@ impl Cam16 {
             0.38752654 * r_f + 0.62144744 * g_f - 0.00897398 * b_f,
             -0.01584150 * r_f - 0.03412294 * g_f + 1.04996444 * b_f,
         ]
-    }
-
-    /// CAM16-UCS distance, which is what blending interpolates along.
-    pub fn distance(&self, other: &Cam16) -> f64 {
-        let d_j = self.jstar - other.jstar;
-        let d_a = self.astar - other.astar;
-        let d_b = self.bstar - other.bstar;
-        let d_e_prime = (d_j * d_j + d_a * d_a + d_b * d_b).sqrt();
-        1.41 * d_e_prime.powf(0.63)
     }
 }

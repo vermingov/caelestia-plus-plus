@@ -19,6 +19,7 @@ mod helix;
 mod kit;
 mod paint;
 
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -96,17 +97,25 @@ pub struct Easel {
 }
 
 impl Easel {
-    pub fn start(wishes: Wishes) -> std::io::Result<Easel> {
-        let (wake, woken) = UnixStream::pair()?;
-        woken.set_nonblocking(true)?;
-        let told = Arc::new(Mutex::new(Told { wishes: Arc::new(wishes), stop: false }));
-        let heard = told.clone();
+    pub fn start(wishes: Arc<Wishes>) -> std::io::Result<Easel> {
+        let (easel, woken) = Self::channel(wishes)?;
+        let heard = easel.told.clone();
         std::thread::Builder::new().name("background".to_string()).spawn(move || keep_running(&heard, woken))?;
-        Ok(Easel { told, wake })
+        Ok(easel)
     }
 
-    pub fn wish(&self, wishes: Wishes) {
-        self.tell(|told| told.wishes = Arc::new(wishes));
+    fn channel(wishes: Arc<Wishes>) -> std::io::Result<(Easel, UnixStream)> {
+        let (wake, woken) = UnixStream::pair()?;
+        // A full socket already guarantees a wakeup. The latest request
+        // lives in Told, so the UI never needs to wait for the renderer.
+        wake.set_nonblocking(true)?;
+        woken.set_nonblocking(true)?;
+        let told = Arc::new(Mutex::new(Told { wishes, stop: false }));
+        Ok((Easel { told, wake }, woken))
+    }
+
+    pub fn wish(&self, wishes: Arc<Wishes>) {
+        self.tell(|told| told.wishes = wishes);
     }
 
     fn tell(&self, change: impl FnOnce(&mut Told)) {
@@ -164,10 +173,39 @@ fn next_frame(visible: bool, pending: bool, changed: bool) -> Frame {
     }
 }
 
+/// A static frame has no animation callback to draw it again. Keep the
+/// retry on its own output so a busy display never wakes the others to paint.
+#[derive(Clone, Copy)]
+struct Retry {
+    at: Instant,
+    delay: Duration,
+}
+
+impl Retry {
+    fn next(previous: Option<Self>, now: Instant) -> Self {
+        let delay = previous.map_or(card::LOOK_AGAIN, |p| (p.delay * 2).min(Duration::from_secs(1)));
+        Self { at: now + delay, delay }
+    }
+
+    fn due(self, now: Instant, again: &mut Option<Instant>) -> bool {
+        if self.at <= now {
+            return true;
+        }
+        *again = sooner(*again, Some(self.at));
+        false
+    }
+}
+
 /// `picture` cut to fill `size` exactly: scaled until it covers, and what
 /// hangs over the edges taken off evenly.
-fn cut(picture: &image::DynamicImage, (width, height): (u32, u32)) -> image::RgbaImage {
-    picture.resize_to_fill(width, height, image::imageops::FilterType::CatmullRom).into_rgba8()
+fn cut(picture: &image::DynamicImage, (width, height): (u32, u32)) -> Cow<'_, image::RgbaImage> {
+    if picture.width() == width && picture.height() == height {
+        return match picture {
+            image::DynamicImage::ImageRgba8(pixels) => Cow::Borrowed(pixels),
+            _ => Cow::Owned(picture.to_rgba8()),
+        };
+    }
+    Cow::Owned(picture.resize_to_fill(width, height, image::imageops::FilterType::CatmullRom).into_rgba8())
 }
 
 /// What the thread keeps between one frame and the next.
@@ -179,8 +217,6 @@ struct Work {
     /// What was shown last time round, to know what is new this time.
     shown: Option<Showing>,
     turning: Turning,
-    /// When one picture began taking over from another, until it has.
-    changing_since: Option<Instant>,
     /// When to look again without being asked: the end of a picture taking
     /// over from another, which nothing else would wake the thread for.
     again: Option<Instant>,
@@ -218,7 +254,10 @@ impl Work {
             let visible = wishes.seen.contains(&screen.name);
             moving |= visible;
             let resized = std::mem::take(&mut sheet.resized);
-            let frame = next_frame(visible, sheet.asked, resized || recoloured);
+            let retry = sheet.canvas.as_ref().and_then(|canvas| canvas.retry);
+            let changed = resized || recoloured
+                || ((!visible || sheet.asked) && retry.is_some_and(|r| r.due(Instant::now(), &mut self.again)));
+            let frame = next_frame(visible, sheet.asked, changed);
             if frame == Frame::Wait {
                 continue;
             }
@@ -267,56 +306,42 @@ impl Work {
             sheet.ask(&self.queue, global);
             asked.set(true);
         }
-        self.again = sooner(self.again, keep_track(sheet, painted, asked.get()));
+        self.again = sooner(self.again, keep_track(sheet, painted, asked.get(), !turning));
     }
 
     /// The picture on every screen, cut for each, taking over from whatever
     /// was there before it. Drawn while that lasts, and then left alone.
     fn show_picture(&mut self, desk: &mut Desk, path: &Path) -> Result<(), String> {
-        let mut redraw = false;
         for screen in &mut desk.screens {
             let Some(sheet) = screen.sheet.as_mut().filter(|sheet| sheet.size != (0, 0)) else { continue };
-            if std::mem::take(&mut sheet.resized) {
-                // Every pixel the screen has: a picture is sharp.
+            if sheet.resized {
                 let pixels = sheet.pixels(screen.scale);
                 self.fit(sheet, pixels, &desk.compositor, desk.dmabuf.as_ref().filter(|_| desk.takes_plain))?;
-                redraw = true;
             }
         }
-        let hung = self.hang(desk, path);
-        // Read after the hanging, which for a large photograph is most of a
-        // second: the change is timed from when there is something to show.
+        self.hang(desk, path);
         let now = Instant::now();
-        if hung {
-            self.changing_since = Some(now);
-        }
-
-        let done = self.changing_since.map_or(1., |since| now.duration_since(since).as_secs_f32() / CHANGE.as_secs_f32());
-        if done >= 1. && self.changing_since.take().is_some() {
-            for sheet in desk.sheets() {
-                if let Some(canvas) = sheet.canvas.as_mut() {
-                    self.painter.settle(canvas);
-                }
-            }
-            redraw = true;
-        }
-        let changing = self.changing_since.is_some();
-        if let Some(since) = self.changing_since {
-            // Woken for the end of it whether or not the compositor asks for
-            // frames in between: a screen that is not shown asks for none.
-            self.again = Some(since + CHANGE);
-        }
-        if !redraw && !changing {
-            return Ok(());
-        }
-        // Quick to leave and slow to arrive, as everything the shell fades is.
-        let eased = 1. - (1. - done.clamp(0., 1.)).powi(3);
         for screen in &mut desk.screens {
             let Some(sheet) = screen.sheet.as_mut() else { continue };
-            if changing && sheet.asked && !redraw {
-                continue;
-            }
-            let Some(canvas) = sheet.canvas.as_mut() else { continue };
+            let resized = std::mem::take(&mut sheet.resized);
+            let Some(canvas) = sheet.canvas.as_mut().filter(|canvas| canvas.has_picture()) else { continue };
+            let (changing, eased) = match canvas.changing_since(now) {
+                Some(since) if now < since + CHANGE => {
+                    // A hidden output may get no callbacks before its fade ends.
+                    self.again = sooner(self.again, Some(since + CHANGE));
+                    if sheet.asked && !resized {
+                        continue;
+                    }
+                    let done = now.duration_since(since).as_secs_f32() / CHANGE.as_secs_f32();
+                    (true, 1. - (1. - done).powi(3))
+                }
+                Some(_) => {
+                    self.painter.settle(canvas);
+                    (false, 1.)
+                }
+                None if canvas.retry.is_some_and(|retry| retry.due(now, &mut self.again)) => (false, 1.),
+                None => continue,
+            };
             let (surface, queue, global) = (&sheet.surface, &self.queue, screen.global);
             let asked = std::cell::Cell::new(false);
             let painted = self.painter.paint_picture(canvas, eased, || {
@@ -325,18 +350,17 @@ impl Work {
                     asked.set(true);
                 }
             });
-            self.again = sooner(self.again, keep_track(sheet, painted, asked.get()));
+            self.again = sooner(self.again, keep_track(sheet, painted, asked.get(), !changing));
         }
         Ok(())
     }
 
-    /// Hangs the picture at `path` on every screen that does not have it,
-    /// and says whether that was any of them.
-    fn hang(&mut self, desk: &mut Desk, path: &Path) -> bool {
+    /// Hangs the picture at `path` on every screen that does not have it.
+    fn hang(&mut self, desk: &mut Desk, path: &Path) {
         let mut without: Vec<&mut Canvas> =
             desk.sheets().filter_map(|sheet| sheet.canvas.as_mut()).filter(|canvas| canvas.hung_from.as_deref() != Some(path)).collect();
         if without.is_empty() {
-            return false;
+            return;
         }
         // Whatever comes of it: a picture that cannot be opened is not
         // opened again with every frame.
@@ -347,14 +371,16 @@ impl Work {
             Ok(picture) => picture,
             Err(error) => {
                 eprintln!("cae: the background: {}: {error}", path.display());
-                return false;
+                return;
             }
         };
-        for canvas in without {
-            let pixels = cut(&picture, canvas.size());
-            self.painter.hang(canvas, &pixels);
+        // Equal pixel sizes need the same crop. Keep only one resized image
+        // live at a time, even when the monitors have different resolutions.
+        without.sort_unstable_by_key(|canvas| canvas.size());
+        for group in without.chunk_by_mut(|left, right| left.size() == right.size()) {
+            let pixels = cut(&picture, group[0].size());
+            self.painter.hang(group, &pixels);
         }
-        true
     }
 
     /// Gives `sheet` something of `pixels` to draw on, its first if it has
@@ -386,7 +412,14 @@ impl Work {
 
 /// Keeps track of a frame that was drawn, or has to be tried again, and
 /// says when to look again where nothing else will wake the thread for it.
-fn keep_track(sheet: &mut Sheet, painted: Painted, asked: bool) -> Option<Instant> {
+fn keep_track(sheet: &mut Sheet, painted: Painted, asked: bool, still: bool) -> Option<Instant> {
+    let canvas = sheet.canvas.as_mut()?;
+    if still && painted == Painted::NotNow {
+        let retry = Retry::next(canvas.retry, Instant::now());
+        canvas.retry = Some(retry);
+        return Some(retry.at);
+    }
+    canvas.retry = None;
     match painted {
         Painted::Shown => {
             sheet.drawn = Some(Instant::now());
@@ -462,7 +495,6 @@ fn run(told: &Mutex<Told>, woken: &mut UnixStream) -> Result<(), String> {
         helix: Helix::default(),
         shown: None,
         turning: Turning::default(),
-        changing_since: None,
         again: None,
     };
 
@@ -486,6 +518,40 @@ fn run(told: &Mutex<Told>, woken: &mut UnixStream) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_wakeups_keep_only_the_latest_wish_and_still_stop() {
+        let picture = |path: &str| Arc::new(Wishes { showing: Showing::Picture(path.into()), seen: Vec::new() });
+        let first = picture("first");
+        let (easel, _woken) = Easel::channel(first.clone()).unwrap();
+        let told = easel.told.clone();
+        // Keep the receiver idle and fill the socket. A regression must not
+        // hang the test indefinitely.
+        easel.wake.set_write_timeout(Some(Duration::from_millis(100))).unwrap();
+        let full = std::io::copy(&mut std::io::repeat(0), &mut &easel.wake).unwrap_err();
+        assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
+        let last = picture("last");
+        easel.wish(last.clone());
+        assert_eq!(Arc::strong_count(&first), 1);
+        drop(easel);
+        let told = told.lock().unwrap();
+        assert!(Arc::ptr_eq(&told.wishes, &last));
+        assert!(told.stop);
+    }
+
+    #[test]
+    fn a_native_rgba_wallpaper_is_borrowed_and_other_crops_are_unchanged() {
+        let rgba = image::RgbaImage::from_fn(11, 7, |x, y| image::Rgba([x as u8, y as u8, 63, 173]));
+        let picture = image::DynamicImage::ImageRgba8(rgba);
+        assert!(matches!(cut(&picture, (11, 7)), Cow::Borrowed(_)));
+        let rgb = image::DynamicImage::ImageRgb8(picture.to_rgb8());
+        for source in [&picture, &rgb] {
+            for (w, h) in [(11, 7), (5, 5), (18, 7)] {
+                let expected = source.resize_to_fill(w, h, image::imageops::FilterType::CatmullRom).into_rgba8();
+                assert_eq!(*cut(source, (w, h)), expected);
+            }
+        }
+    }
 
     #[test]
     fn a_slow_display_does_not_limit_a_faster_one_or_redraw_on_its_callbacks() {
@@ -513,6 +579,23 @@ mod tests {
         assert_eq!(next_frame(false, false, true), Frame::Still);
         assert_eq!(next_frame(true, true, true), Frame::Still);
         assert_eq!(next_frame(true, false, true), Frame::Animate);
+    }
+
+    #[test]
+    fn a_busy_still_retries_without_following_another_displays_refresh_rate() {
+        let start = Instant::now();
+        let mut retry = Retry::next(None, start);
+        let mut wake = None;
+        assert_eq!(retry.at, start + card::LOOK_AGAIN);
+        assert!(!retry.due(start, &mut wake));
+        assert_eq!(wake, Some(retry.at));
+        assert!(retry.due(retry.at, &mut None));
+        for _ in 0..20 {
+            retry = Retry::next(Some(retry), retry.at);
+        }
+        assert_eq!(retry.delay, Duration::from_secs(1));
+        assert!(!retry.due(start, &mut wake));
+        assert_eq!(wake, Some(start + card::LOOK_AGAIN));
     }
 
     #[test]

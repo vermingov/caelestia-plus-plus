@@ -1,12 +1,15 @@
 //! The page that is only a list of settings, whichever list it is.
 
+use std::sync::Arc;
+
+use cae_core::{gpus::Gpu, system::Snapshot};
 use gpui::{AnyElement, Context, Entity, Focusable, IntoElement, Render, Window, div, prelude::*, px};
 use serde_json::Value;
 
 use super::frame::{Commit, Reach};
 use super::rows::{chosen_mark, figure, figure_text, group, leads, page, pick, press, pressable, row, rule, section_title, step, typed};
 use super::schema::{CLOCK_POSITION, Control, Item, Row, Section};
-use super::store::Source;
+use super::store::{Source, Store};
 use crate::theme;
 use crate::ui::controls::{segment, switch, transition, warning};
 use crate::ui::field::Field;
@@ -37,6 +40,30 @@ impl gpui::RenderOnce for ClockMarker {
     }
 }
 
+/// Only the available cards and the sampler's selection affect the picker.
+#[derive(Default)]
+struct GpuChoices {
+    cards: Arc<[Gpu]>,
+    index: Option<usize>,
+    preference: String,
+}
+
+impl GpuChoices {
+    fn update(&mut self, system: &Snapshot) -> bool {
+        if self.cards == system.gpus && self.index == system.gpu_index && self.preference == system.gpu_type {
+            return false;
+        }
+        self.cards = system.gpus.clone();
+        self.index = system.gpu_index;
+        self.preference.clone_from(&system.gpu_type);
+        true
+    }
+
+    fn current(&self, preference: &str) -> Option<&Gpu> {
+        self.cards.get(self.index?).filter(|_| self.preference == preference)
+    }
+}
+
 pub struct ListPage {
     reach: Reach,
     sections: &'static [Section],
@@ -46,6 +73,7 @@ pub struct ListPage {
     /// The box for each row that is typed into, by where the row keeps its
     /// value. Made once: a field is somewhere a caret lives.
     fields: Vec<(Source, Entity<Field>)>,
+    gpus: GpuChoices,
     gpu_open: bool,
     reveal_gpu: bool,
 }
@@ -77,25 +105,20 @@ impl ListPage {
             .iter()
             .flat_map(|section| section.items)
             .any(|item| matches!(item, Item::Row(Row { at: Source::Knob(_), .. })));
+        if compositor {
+            reach.store.update(cx, Store::request_compositor);
+        }
+        let mut gpus = GpuChoices::default();
         if sections.iter().flat_map(|section| section.items).any(|item| matches!(item, Item::Row(Row { control: Control::Gpu, .. }))) {
-            // A new reading doesn't change the list. Only redraw when cards
-            // or the sampler's choice change.
-            let system = &reach.feeds.system.read(cx).value;
-            let mut cards = system.gpus.clone();
-            let mut selected = system.gpu_index;
-            let mut preference = system.gpu_type.clone();
-            let watch = cx.observe(&reach.feeds.system, move |_, feed, cx| {
-                let system = &feed.read(cx).value;
-                if cards != system.gpus || selected != system.gpu_index || preference != system.gpu_type {
-                    cards = system.gpus.clone();
-                    selected = system.gpu_index;
-                    preference.clone_from(&system.gpu_type);
+            gpus.update(&reach.feeds.system.read(cx).value);
+            let watch = cx.observe(&reach.feeds.system, |page: &mut ListPage, feed, cx| {
+                if page.gpus.update(&feed.read(cx).value) {
                     cx.notify();
                 }
             });
             cx.on_release(move |_, _| drop(watch)).detach();
         }
-        let mut page = ListPage { reach: reach.clone(), sections, compositor, fields, gpu_open: false, reveal_gpu: false };
+        let mut page = ListPage { reach: reach.clone(), sections, compositor, fields, gpus, gpu_open: false, reveal_gpu: false };
         page.follow(cx);
         page
     }
@@ -105,12 +128,12 @@ impl ListPage {
     /// the page is up, and the other shell writes the same files.
     fn follow(&mut self, cx: &mut Context<Self>) {
         for (at, field) in &self.fields {
-            let kept = self.reach.store.read(cx).text(*at, "");
-            field.update(cx, |field, cx| {
-                if !field.is_focused() && field.text() != kept {
-                    field.set_text(kept, cx);
-                }
-            });
+            let current = field.read(cx);
+            let kept = self.reach.store.read(cx).get(*at).and_then(Value::as_str).unwrap_or_default();
+            if !current.is_focused() && current.text() != kept {
+                let kept = kept.to_string();
+                field.update(cx, |field, cx| field.set_text(kept, cx));
+            }
         }
     }
 
@@ -140,7 +163,13 @@ impl ListPage {
             }
             Item::Row(setting) => {
                 let live = setting.needs.is_none_or(|(switch, otherwise)| store.flag(switch, otherwise));
-                let line = self.setting(index, setting, live, cx);
+                // Keep the search anchor in the layout while waiting for the
+                // real values. Defaults must never be clickable during a read.
+                let line = if self.compositor && store.knows_compositor().is_none() {
+                    row(setting.label, setting.note, false).child("…").into_any_element()
+                } else {
+                    self.setting(index, setting, live, cx)
+                };
                 if self.reach.target.get() == Some(setting.at) {
                     div()
                         .id("matched-setting")
@@ -266,10 +295,9 @@ impl ListPage {
                 .into_any_element()
             }
             Control::Gpu => {
-                let system = &self.reach.feeds.system.read(cx).value;
+                let cards = &self.gpus.cards;
                 let preference = store.get(at).and_then(Value::as_str).unwrap_or(gpu::AUTO).trim();
-                let current = system.gpu_card().filter(|_| system.gpu_type == preference);
-                let (selected, label) = gpu::selection(preference, &system.gpus, current);
+                let (selected, label) = gpu::selection(preference, cards, self.gpus.current(preference));
                 let option = |index: usize, value: &str, icon: &'static str, name: String| {
                     let chosen = value == selected;
                     let slot = if matches!(value, gpu::AUTO | gpu::OFF) { String::new() } else { value.to_owned() };
@@ -308,10 +336,10 @@ impl ListPage {
                         {...self.gpu_open.then(|| rsx! {
                             <div class="flex flex-col flex-none gap-[2px] pb-[8px]">
                                 {option(0, gpu::AUTO, "auto_mode", "Auto".into())}
-                                {for (i, card) in system.gpus.iter().enumerate() {
-                                    {option(i + 1, &card.slot, "memory", gpu::model(&system.gpus, card))}
+                                {for (i, card) in cards.iter().enumerate() {
+                                    {option(i + 1, &card.slot, "memory", gpu::model(cards, card))}
                                 }}
-                                {option(system.gpus.len() + 1, gpu::OFF, "visibility_off", "Off".into())}
+                                {option(cards.len() + 1, gpu::OFF, "visibility_off", "Off".into())}
                             </div>
                         })}
                     </div>
@@ -339,7 +367,7 @@ impl Render for ListPage {
         }
 
         let mut index = 0;
-        let mut body: Vec<AnyElement> = Vec::new();
+        let mut body = Vec::with_capacity(self.sections.len() * 2);
         for (position, section) in self.sections.iter().enumerate() {
             if !section.title.is_empty() {
                 body.push(section_title(section.title, position == 0).into_any_element());
@@ -380,10 +408,31 @@ impl Render for ListPage {
     }
 }
 
-
 #[cfg(test)]
-mod position_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_choices_follow_hotplug_and_wait_for_the_selected_preference() {
+        let card = |slot: &str| Gpu { slot: slot.into(), name: "Twin".into(), driver: "test".into() };
+        let mut sample = Snapshot { gpus: Arc::from([card("A"), card("B")]), gpu_index: Some(1), ..Snapshot::default() };
+        let mut choices = GpuChoices::default();
+        assert!(choices.update(&sample));
+        assert_eq!(choices.current(gpu::AUTO).unwrap().slot, "B");
+        sample.gpu = Some(18.);
+        sample.cpu = 34.;
+        assert!(!choices.update(&sample));
+        assert!(choices.current("A").is_none());
+        sample.gpu_type = "A".into();
+        sample.gpu_index = Some(0);
+        assert!(choices.update(&sample));
+        assert_eq!(choices.current("A").unwrap().slot, "A");
+        sample.gpus = Arc::from([card("B")]);
+        sample.gpu_index = None;
+        assert!(choices.update(&sample));
+        assert!(choices.current("A").is_none());
+        assert_eq!(choices.cards.len(), 1);
+    }
 
     #[test]
     fn clock_slots_fill_three_rows_of_three() {

@@ -67,7 +67,7 @@ impl Settings {
         Settings::said_by(&config::read(config::File::Shell))
     }
 
-    fn said_by(shell: &Value) -> Settings {
+    pub fn said_by(shell: &Value) -> Settings {
         let at = |path: &str| config::lookup(shell, path);
         let mut levels: Vec<Level> = match at("general.battery.warnLevels").and_then(Value::as_array) {
             Some(listed) => listed.iter().filter_map(Level::said).collect(),

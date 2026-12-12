@@ -222,17 +222,15 @@ fn strip_relaxations(text: &str) -> String {
     while i < bytes.len() {
         let ch = bytes[i];
         if in_string {
-            out.push(ch as char);
+            let mut len = char_len(ch);
             if ch == b'\\' && i + 1 < bytes.len() {
                 // An escaped character cannot end the string, whatever it is.
-                out.push_str(&text[i + 1..i + 1 + char_len(bytes[i + 1])]);
-                i += 1 + char_len(bytes[i + 1]);
-                continue;
-            }
-            if ch == b'"' {
+                len += char_len(bytes[i + 1]);
+            } else if ch == b'"' {
                 in_string = false;
             }
-            i += 1;
+            out.push_str(&text[i..i + len]);
+            i += len;
             continue;
         }
         match ch {
@@ -510,6 +508,12 @@ mod tests {
         assert!(parse(text).is_err());
         let value = parse_tolerant(text).unwrap();
         assert_eq!(value.dump(), r#"{"a": 1, "b": [1, 2]}"#);
+    }
+
+    #[test]
+    fn tolerant_repairs_preserve_unicode_keys_and_values() {
+        let value = parse_tolerant(r#"{/* keep */ "東京": "café \"🎶\"",}"#).unwrap();
+        assert_eq!(value.get("東京").unwrap().as_str(), Some("café \"🎶\""));
     }
 
     #[test]

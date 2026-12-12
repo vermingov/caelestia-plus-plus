@@ -19,8 +19,12 @@ fn output_of(window: &WebviewWindow, outputs: &State<'_, Mutex<Outputs>>) -> Str
 /// The list as it stands, for a window that has only just loaded and has not
 /// been pushed anything yet.
 #[tauri::command(async)]
-pub fn notifs(server: State<'_, Notifs>) -> Feed {
-    server.feed()
+pub fn notifs(server: State<'_, Notifs>, window: WebviewWindow) -> Feed {
+    let feed = server.feed();
+    match window::output(window.label()) {
+        Some(output) => super::surface_feed(&feed, output, &mut None).clone(),
+        None => feed,
+    }
 }
 
 /// The same for a bar, which only draws a bell.
@@ -96,9 +100,12 @@ pub fn notif_centre(
         return;
     }
     let output = output_of(&window, &outputs);
+    if output.is_empty() {
+        return; // The surface went away while this command was queued.
+    }
     match open {
         Some(true) => server.set_centre(&output),
-        Some(false) => server.set_centre(""),
+        Some(false) => server.move_centre_if(&output, ""),
         None => server.toggle_centre(&output),
     }
 }
@@ -113,7 +120,7 @@ pub fn notifs_reach(boxes: Vec<Rect>, window: WebviewWindow) {
 /// Where the pointer is on the asking surface, from the compositor.
 #[tauri::command(async)]
 pub fn notifs_pointer(window: WebviewWindow, outputs: State<'_, Mutex<Outputs>>) -> Option<(i32, i32)> {
-    window::pointer(&window, &output_of(&window, &outputs))
+    crate::windows::pointer(window.label(), &outputs)
 }
 
 /// Opens a link from a notification's body in the browser.

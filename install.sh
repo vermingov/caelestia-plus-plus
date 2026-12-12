@@ -61,12 +61,10 @@ fi
 # Only the shell and the CLI are swept up. Add-ons that merely sit alongside
 # (the SDDM themes, caelestia-gif, caelestia-rgb-sync) share no files with us
 # and are none of our business.
-old_pkgs=$(pacman -Qq 2>/dev/null \
-    | grep -E '^caelestia-(shell|cli)(-[a-z0-9.]+)*$|^caelestia-meta$' || true)
-# Ours provides quickshell and conflicts with quickshell/quickshell-git, but a
-# third-party build under any other name would surface as a file conflict.
-old_qs=$(pacman -Qq 2>/dev/null | grep -E '^quickshell' || true)
-doomed=$(printf '%s\n%s\n' "$old_pkgs" "$old_qs" | { grep -v '^$' || true; } | sort -u)
+# Our package also provides Quickshell. Catch third-party builds with that prefix.
+doomed=$({ pacman -Qq 2>/dev/null || true; } \
+    | { grep -E '^caelestia-(shell|cli)(-[a-z0-9.]+)*$|^caelestia-meta$|^quickshell' || true; } \
+    | sort -u)
 
 if [[ -n $doomed ]]; then
     echo ":: replacing the existing caelestia install:" $doomed

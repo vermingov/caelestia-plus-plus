@@ -1,7 +1,7 @@
 //! What is playing, and the three things to do about it.
 
 use cae_core::media;
-use gpui::{AppContext, Context, Div, IntoElement, Render, Stateful, Styled, Window, div, prelude::*, px};
+use gpui::{AppContext, Context, Div, IntoElement, Render, SharedString, Stateful, Styled, Window, div, prelude::*, px};
 
 use super::pieces::{column, detail, headline};
 use crate::feeds::Feeds;
@@ -10,13 +10,39 @@ use crate::ui::glyph::glyph;
 use crate::ui::rsx;
 
 pub struct Media {
-    feeds: Feeds,
+    controls: Option<Controls>,
+}
+
+#[derive(PartialEq)]
+struct Controls {
+    title: SharedString,
+    artist: SharedString,
+    identity: SharedString,
+    playing: bool,
+    can_go_next: bool,
+    can_go_previous: bool,
+}
+
+impl From<&media::NowPlaying> for Controls {
+    fn from(now: &media::NowPlaying) -> Self {
+        Self {
+            title: now.display_title().into(),
+            artist: (&now.artist).into(),
+            identity: (&now.identity).into(),
+            playing: now.playing,
+            can_go_next: now.can_go_next,
+            can_go_previous: now.can_go_previous,
+        }
+    }
 }
 
 impl Media {
     pub fn new(feeds: &Feeds, cx: &mut Context<Self>) -> Media {
-        crate::ui::redraw_on(cx, &feeds.media);
-        Media { feeds: feeds.clone() }
+        let controls = crate::ui::watch_value(cx, &feeds.media,
+            |feed| feed.value.as_ref().map(Controls::from),
+            |panel| &mut panel.controls,
+        );
+        Media { controls }
     }
 }
 
@@ -46,15 +72,14 @@ fn control(action: &'static str, symbol: &'static str, primary: bool, enabled: b
 }
 
 impl Render for Media {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(playing) = self.feeds.media.read(cx).value.clone() else {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(playing) = &self.controls else {
             return rsx! { <div base={column()}>{headline("Nothing playing")}</div> };
         };
-        let title = if playing.title.is_empty() { playing.identity.clone() } else { playing.title.clone() };
 
         rsx! {
             <div base={column()}>
-                {headline(title)}
+                {headline(playing.title.clone())}
                 {...(!playing.artist.is_empty()).then(|| detail(playing.artist.clone()))}
                 <div class="flex flex-none items-center justify-center gap-[6px]">
                     {control("Previous", "skip_previous", false, playing.can_go_previous)}

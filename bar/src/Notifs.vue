@@ -8,7 +8,6 @@ import { useFeed } from "./notifs/feed.js";
 import Toast from "./notifs/Toast.vue";
 
 const { feed, config, output } = useFeed();
-const now = useNow();
 
 // For the drag thresholds, which every swipeable thing on the page reads.
 provide("notifsConfig", config);
@@ -25,8 +24,12 @@ const centreOpen = computed(() => feed.value.centre !== "" && feed.value.centre 
 // the two would cross: the pane is glass, and toasts leaving behind it showed
 // through it.
 const popups = computed(() => (centreOpen.value ? [] : feed.value.list.filter(notif => notif.popup)));
-const shown = computed(() => popups.value.slice(0, MOST_TOASTS));
+
+// Keep an idle stack stable so unrelated pushes do not remeasure its boxes.
+const NO_TOASTS = [];
+const shown = computed(() => (popups.value.length ? popups.value.slice(0, MOST_TOASTS) : NO_TOASTS));
 const waiting = computed(() => popups.value.length - shown.value.length);
+const now = useNow(() => (centreOpen.value ? feed.value.list.length > 0 : shown.value.length > 0));
 
 const stack = ref(null);
 const centre = ref(null);
@@ -45,18 +48,55 @@ function laidOut(element) {
     return { x, y, width: element.offsetWidth, height: element.offsetHeight };
 }
 
+// A repeated region makes GTK repaint the surface even if no toast moved.
+function sameRegion(a, b) {
+    return a.length === b?.length && a.every(({ x, y, width, height }, i) =>
+        x === b[i].x && y === b[i].y && width === b[i].width && height === b[i].height
+    );
+}
+
+let pending = null;
+let sent = null;
+
 // The surface runs the height of the screen and is empty nearly all of the
 // time. The compositor is told exactly which boxes have something in them,
 // and everywhere else the pointer goes straight through to what is underneath.
 function report() {
+    if (!stack.value) return;
     const boxes = [];
-    for (const toast of stack.value?.querySelectorAll(".toast:not(.toast-leave-active)") ?? []) {
+    for (const toast of stack.value.querySelectorAll(".toast:not(.toast-leave-active)")) {
         boxes.push(laidOut(toast));
     }
     const panel = centre.value?.root;
     if (panel) boxes.push(laidOut(panel));
     if (corner.value) boxes.push(laidOut(corner.value));
-    reach(boxes.filter(box => box.width > 0 && box.height > 0));
+
+    return sendRegion(boxes.filter(box => box.width > 0 && box.height > 0));
+}
+
+// Keep only the newest geometry while the previous command is in flight.
+async function sendRegion(boxes) {
+    const busy = pending !== null;
+    pending = boxes;
+    if (busy) return;
+    try {
+        while (pending && !sameRegion(pending, sent)) {
+            const current = pending;
+            try {
+                await reach(current);
+                sent = current;
+            } catch (error) {
+                // A failed send must not discard a newer layout or retry itself.
+                sent = null;
+                if (pending && sameRegion(pending, current)) {
+                    console.error("Could not update the notification input region", error);
+                    return;
+                }
+            }
+        }
+    } finally {
+        pending = null;
+    }
 }
 
 watch([shown, centreOpen], () => nextTick(report), { flush: "post" });
@@ -66,9 +106,15 @@ let resized = null;
 onMounted(() => {
     resized = new ResizeObserver(report);
     resized.observe(stack.value);
+    // The full-height centre can resize even with an empty toast stack.
+    window.addEventListener("resize", report);
     report();
 });
-onBeforeUnmount(() => resized?.disconnect());
+onBeforeUnmount(() => {
+    pending = null;
+    resized?.disconnect();
+    window.removeEventListener("resize", report);
+});
 </script>
 
 <template>

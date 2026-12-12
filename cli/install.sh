@@ -22,18 +22,25 @@ fi
 
 command -v cargo >/dev/null || { echo "cargo not found: install rust first" >&2; exit 1; }
 
-echo ">> Building"
-cargo build --release --manifest-path "$here/Cargo.toml"
-
-# Never shadow ourselves: if PATH resolves caelestia to the binary we are
-# about to write, the fallback would recurse.
-python_cli=$(PATH=${PATH//$HOME\/.local\/bin:/} command -v caelestia || true)
+# cae puts the install directory first. Like hand_over, skip this binary
+# during PATH lookup so upgrades still find the packaged CLI behind it.
+python_cli=
+while IFS= read -r candidate; do
+    if [[ -x $candidate && -f $candidate && ! $candidate -ef $target ]]; then
+        python_cli=$candidate
+        break
+    fi
+done < <(type -aP -- "${CAELESTIA_PYTHON_CLI-/usr/bin/caelestia}")
 if [[ -z $python_cli ]]; then
-    echo "!! no packaged caelestia found on PATH; install caelestia-cli first" >&2
+    echo "!! install caelestia-cli or point CAELESTIA_PYTHON_CLI at its executable" >&2
     exit 1
 fi
 
-install -Dm755 "$here/target/release/caelestia" "$target"
+echo ">> Building"
+target_dir=${CARGO_TARGET_DIR:-$here/target}
+cargo build --release --manifest-path "$here/Cargo.toml" --target-dir "$target_dir"
+
+install -CDm755 "$target_dir/release/caelestia" "$target"
 
 echo
 echo "Installed $target"

@@ -29,8 +29,7 @@ pub fn checkout() -> PathBuf {
     if let Some(dir) = std::env::var_os("CAELESTIA_SHELL_DIR") {
         return PathBuf::from(dir);
     }
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
-    home.join(".config/quickshell/caelestia")
+    crate::paths::home().join(".config/quickshell/caelestia")
 }
 
 pub fn git(args: &[&str]) -> Option<String> {

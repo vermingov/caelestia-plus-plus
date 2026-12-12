@@ -3,56 +3,47 @@
 use std::time::Duration;
 
 use cae_core::services;
-use gpui::{AppContext, Context, IntoElement, Render, Window, prelude::*};
+use gpui::{Context, IntoElement, Render, Window, prelude::*};
 
 use super::pieces::{caption, column, detail, entry, ghost, headline, list, row, toggle, wide};
-use crate::feeds::Feeds;
+use crate::feeds::{self, Feeds};
 use crate::ui::rsx;
 
 pub struct Bluetooth {
-    feeds: Feeds,
+    adapter: services::Bluetooth,
     devices: Vec<services::Device>,
+    reading: Option<gpui::Task<()>>,
 }
 
 impl Bluetooth {
     pub fn new(feeds: &Feeds, cx: &mut Context<Self>) -> Bluetooth {
-        crate::ui::redraw_on(cx, &feeds.services);
-        let mut bluetooth = Bluetooth { feeds: feeds.clone(), devices: Vec::new() };
+        let adapter = crate::ui::watch_value(cx, &feeds.services, |feed| feed.value.bluetooth.clone(), |panel| &mut panel.adapter);
+        let mut bluetooth = Bluetooth { adapter, devices: Vec::new(), reading: None };
         bluetooth.look(Duration::ZERO, cx);
         bluetooth
     }
 
     fn look(&mut self, after: Duration, cx: &mut Context<Self>) {
-        cx.spawn(async move |bluetooth, cx| {
-            cx.background_executor().timer(after).await;
-            let devices = cx.background_spawn(async { services::devices() }).await;
-            let _ = bluetooth.update(cx, |bluetooth, cx| {
-                bluetooth.devices = devices;
-                cx.notify();
-            });
-        })
-        .detach();
+        self.reading = Some(super::read_after(cx, after, services::devices, |bluetooth, devices| {
+            if bluetooth.devices == devices {
+                return false;
+            }
+            bluetooth.devices = devices;
+            true
+        }));
     }
 
     /// Does something to the adapter or a device, and looks again once it
     /// has had time to take.
     fn ask(&mut self, wait: u64, work: impl FnOnce() + Send + 'static, cx: &mut Context<Self>) {
-        // `look` fetches the devices again; the adapter's own switches come
-        // from the slow feed, which has to be told to ask again or the
-        // toggle sits where it was until the next tick.
-        let sooner = self.feeds.sooner.clone();
-        cx.background_spawn(async move {
-            work();
-            sooner.ask();
-        })
-        .detach();
+        feeds::act(cx, work);
         self.look(Duration::from_millis(wait), cx);
     }
 }
 
 impl Render for Bluetooth {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let adapter = self.feeds.services.read(cx).value.bluetooth.clone();
+        let adapter = &self.adapter;
         let (powered, discovering) = (adapter.powered, adapter.discovering);
 
         let count = self.devices.len();

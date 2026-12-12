@@ -13,7 +13,7 @@ Full option surface (overrides on top of the lua config):
 
 Custom keybinds:
   add-bind COMBO KIND VALUE [FLAGS]   kind: exec | global | lua
-  del-bind INDEX                      flags: comma list of locked,release,repeat
+  del-bind INDEX [EXPECTED_JSON]      optionally check the complete shortcut before removal
   binds                   custom binds as JSON
 
 Monitor layout:
@@ -27,13 +27,17 @@ regenerates hyprmod-overrides.lua, which hyprland.lua loads last so
 overrides win over the base config.
 """
 
+from contextlib import contextmanager
 import glob
 import json
 import os
+from pathlib import Path
 import re
+import shlex
 import socket
 import subprocess
 import sys
+import tempfile
 
 VARIABLES = os.path.expanduser("~/.config/hypr/variables.lua")
 STATE = os.path.expanduser("~/.config/caelestia/hyprmod-overrides.json")
@@ -96,12 +100,9 @@ def parse_cli_value(raw: str):
 # ---- variables.lua knobs ----
 
 def parse_scalar(raw: str):
-    if raw in ("true", "false"):
-        return raw == "true"
-    if re.fullmatch(r"-?\d+", raw):
-        return int(raw)
-    if re.fullmatch(r"-?\d*\.\d+", raw):
-        return float(raw)
+    value = parse_cli_value(raw)
+    if not isinstance(value, str):
+        return value
     m = re.fullmatch(r'"([^"]*)"', raw)
     return m.group(1) if m else None
 
@@ -134,28 +135,103 @@ def write_knob(key: str, value) -> None:
 
 def load_state() -> dict:
     try:
-        state = json.load(open(STATE))
-    except (FileNotFoundError, json.JSONDecodeError):
+        with open(STATE) as f:
+            state = json.load(f)
+    except FileNotFoundError:
         state = {}
-    state.setdefault("options", {})
-    state.setdefault("binds", [])
-    state.setdefault("monitors", {})
-    state.setdefault("primary", "")
+    except (json.JSONDecodeError, UnicodeError) as error:
+        sys.exit(f"invalid overrides in {STATE}: {error}")
+    if not isinstance(state, dict):
+        sys.exit(f"invalid overrides in {STATE}")
+    for key, default in (("options", {}), ("binds", []), ("monitors", {}), ("primary", "")):
+        if not isinstance(state.setdefault(key, default), type(default)):
+            sys.exit(f"invalid {key} in {STATE}")
     return state
 
 
+def publish_linked(path, meta, data):
+    # Keep every link on the same inode. Only discard the old tail after
+    # writing the complete replacement, so a failed write can be undone.
+    with path.open("r+b", buffering=0) as file:
+        fd = file.fileno()
+        if not os.path.samestat(meta, os.fstat(fd)):
+            raise OSError(f"{path} changed during save")
+        old = file.read()
+
+        def write(contents):
+            if os.pwrite(fd, contents, 0) != len(contents):
+                raise OSError(f"short write to {path}")
+            os.ftruncate(fd, len(contents))
+
+        try:
+            write(data)
+        except OSError:
+            write(old)
+            raise
+
+
+@contextmanager
+def staged(path: Path, data: bytes):
+    # Never rename over a read-only target or detach another hard link.
+    meta = None
+    if path.exists():
+        if not path.is_file():
+            raise OSError(f"{path} is not a file")
+        with path.open("r+b") as f:
+            meta = os.fstat(f.fileno())
+        if meta.st_nlink > 1:
+            yield lambda: publish_linked(path, meta, data)
+            return
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        ready = Path(tmp) / path.name
+        ready.write_bytes(data)
+        ready.chmod(meta.st_mode if meta else 0o600)
+        yield lambda: ready.replace(path)
+
+
 def save_state(state: dict) -> None:
-    os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    with open(STATE, "w") as f:
-        json.dump(state, f, indent=2)
-    generate_lua(state)
+    lua = generate_lua(state).encode()
+    data = json.dumps(state, indent=2).encode()
+    saved, generated = Path(STATE).resolve(), Path(GENERATED).resolve()
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    if saved == generated or (saved.exists() and generated.exists() and saved.samefile(generated)):
+        raise OSError("JSON and Lua refer to the same file")
+    with staged(saved, data) as save_json, staged(generated, lua) as save_lua:
+        old = generated.read_bytes() if generated.exists() else None
+        save_lua()
+        try:
+            save_json()
+        except OSError:
+            if old is None:
+                generated.unlink()
+            else:
+                with staged(generated, old) as restore:
+                    restore()
+            raise
 
 
-def bind_action_lua(bind: dict) -> str:
+def native_commands():
+    startup = Path.home() / ".config/hypr/hyprland/execs.lua"
+    try:
+        active = any(line.lstrip().startswith("-- cae starts from cae-shell.service now:") for line in startup.read_text().splitlines())
+        if active:
+            return json.loads((Path(__file__).resolve().parents[1] / "shared/shell-actions.json").read_text())
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def bind_action_lua(bind: dict, commands=None) -> str:
     kind, value = bind["kind"], bind["value"]
     if kind == "exec":
         return f"hl.dsp.exec_cmd({json.dumps(value)})"
     if kind == "global":
+        if commands and value.startswith("caelestia:") and (command := commands.get(value.removeprefix("caelestia:"))):
+            name, _, args = command.partition(" ")
+            local = Path(os.environ.get("XDG_BIN_HOME") or Path.home() / ".local/bin") / name
+            if local.is_file():
+                command = f"{shlex.quote(str(local.absolute()))} {args}".rstrip()
+            return f"hl.dsp.exec_cmd({json.dumps(command, ensure_ascii=False)})"
         return f"hl.dsp.global({json.dumps(value)})"
     return value  # raw lua expression
 
@@ -169,7 +245,7 @@ def monitor_lua(name: str, spec: dict) -> str:
     return f"hl.monitor({{ {', '.join(fields)} }})"
 
 
-def generate_lua(state: dict) -> None:
+def generate_lua(state: dict) -> str:
     lines = ["-- Generated by Caelestia++ settings; do not edit by hand."]
 
     for name, value in sorted(state["options"].items()):
@@ -182,17 +258,17 @@ def generate_lua(state: dict) -> None:
     if state["primary"]:
         lines.append(f"hl.workspace_rule({{ workspace = \"1\", monitor = {to_lua(state['primary'])}, default = true }})")
 
+    commands = native_commands() if state["binds"] else {}
     for bind in state["binds"]:
         flags = {f for f in bind.get("flags", []) if f in BIND_FLAGS}
-        action = bind_action_lua(bind)
+        action = bind_action_lua(bind, commands)
         if flags:
             flag_table = "{ " + ", ".join(f"{f} = true" for f in sorted(flags)) + " }"
             lines.append(f"hl.bind({json.dumps(bind['combo'])}, {action}, {flag_table})")
         else:
             lines.append(f"hl.bind({json.dumps(bind['combo'])}, {action})")
 
-    with open(GENERATED, "w") as f:
-        f.write("\n".join(lines) + "\n")
+    return "\n".join(lines) + "\n"
 
 
 # ---- compositor IPC ----
@@ -298,11 +374,13 @@ def cmd_add_bind(combo: str, kind: str, value: str, flags: str) -> None:
     send("reload")
 
 
-def cmd_del_bind(index: str) -> None:
+def cmd_del_bind(index: str, expected=None) -> None:
     state = load_state()
     i = int(index)
     if not 0 <= i < len(state["binds"]):
         sys.exit("bind index out of range")
+    if expected is not None and json.loads(expected) != {"flags": [], **state["binds"][i]}:
+        sys.exit("The shortcut list changed. Select the shortcut again.")
     state["binds"].pop(i)
     save_state(state)
     send("reload")
@@ -326,8 +404,8 @@ def main() -> None:
         print(json.dumps(load_state()["binds"]))
     elif args[:1] == ["add-bind"] and len(args) in (4, 5):
         cmd_add_bind(args[1], args[2], args[3], args[4] if len(args) == 5 else "")
-    elif args[:1] == ["del-bind"] and len(args) == 2:
-        cmd_del_bind(args[1])
+    elif args[:1] == ["del-bind"] and len(args) in (2, 3):
+        cmd_del_bind(*args[1:])
     elif args[:1] == ["set-monitor"] and len(args) == 3:
         cmd_set_monitor(args[1], args[2])
     elif args[:1] == ["del-monitor"] and len(args) == 2:

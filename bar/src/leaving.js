@@ -20,27 +20,43 @@ import { invoke } from "@tauri-apps/api/core";
 export function whenPointerLeaves(
     boxes,
     onLeave,
-    { every = 160, slack = 6, locate = () => invoke("pointer") } = {}
+    { every = 160, slack = 6, locate = () => invoke("pointer"), misses = 1, requireEntry = false } = {}
 ) {
+    let entered = !requireEntry;
+    let outside = 0;
+    let busy = false;
+    let stopped = false;
+
     const timer = setInterval(async () => {
-        const rects = boxes().filter(Boolean);
-        if (!rects.length) return;
+        if (busy || stopped) return;
+        busy = true;
+        try {
+            const position = await locate();
+            if (stopped || !position) return;
+            const rects = boxes().filter(Boolean);
+            if (!rects.length) return;
 
-        const position = await locate();
-        // No compositor to ask: the events are all there is, and they have
-        // already had their chance.
-        if (!position) return;
-
-        const [x, y] = position;
-        const over = rects.some(
-            box =>
-                x >= box.left - slack &&
-                x <= box.right + slack &&
-                y >= box.top - slack &&
-                y <= box.bottom + slack
-        );
-        if (!over) onLeave();
+            const [x, y] = position;
+            const over = rects.some(
+                box =>
+                    x >= box.left - slack &&
+                    x <= box.right + slack &&
+                    y >= box.top - slack &&
+                    y <= box.bottom + slack
+            );
+            if (over) {
+                entered = true;
+                outside = 0;
+            } else if (entered && ++outside >= misses) {
+                onLeave();
+            }
+        } finally {
+            busy = false;
+        }
     }, every);
 
-    return () => clearInterval(timer);
+    return () => {
+        stopped = true;
+        clearInterval(timer);
+    };
 }

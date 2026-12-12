@@ -10,17 +10,15 @@ use std::time::Duration;
 
 use cae_core::{config, services, session};
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, Global, IntoElement, KeyBinding, MouseButton, ObjectFit,
-    Pixels, Render, RetainAllImageCache, Size, Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, actions, div, img, layer_shell::*, point, prelude::*, px,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, Global, IntoElement, KeyBinding, MouseButton, ObjectFit,
+    Pixels, Render, RetainAllImageCache, SharedString, Styled, Window, WindowHandle, actions, div, img, layer_shell::KeyboardInteractivity, prelude::*, px,
 };
 
 use crate::ease::{Curve, Tween};
 use crate::ours;
 use crate::theme;
 use crate::ui::glyph::glyph;
-use crate::ui::screen::{self, STRETCH};
-use crate::ui::{Ask, pointer, rsx};
+use crate::ui::{Ask, pointer, rsx, screen, surface};
 
 actions!(session, [Dismiss, Next, Previous, Choose]);
 
@@ -42,7 +40,6 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 const PIECE: &str = "session";
-const NAMESPACE: &str = "caelestia-panel";
 
 const WIDTH: Pixels = px(228.);
 const ROW: f32 = 52.;
@@ -52,22 +49,22 @@ const ENTER: Duration = Duration::from_millis(220);
 /// One of the four, with the command the config gives it.
 struct Way {
     label: &'static str,
-    glyph: String,
+    glyph: SharedString,
     command: Vec<String>,
 }
 
 /// The four, as the config has them, with upstream's defaults for whatever it
 /// does not say.
-fn ways() -> (Vec<Way>, Option<PathBuf>) {
-    let shell = config::read(config::File::Shell);
-    let said = |path: &str| config::lookup(&shell, path).cloned();
+fn ways(shell: &serde_json::Value) -> (Vec<Way>, Option<PathBuf>) {
+    let said = |path: &str| config::lookup(shell, path);
     let way = |label: &'static str, key: &str, glyph: &str, word: &str| {
         let command = said(&format!("session.commands.{key}"))
+            .cloned()
             .and_then(|command| serde_json::from_value::<Vec<String>>(command).ok())
             .filter(|command| !command.is_empty())
             .unwrap_or_else(|| vec![word.to_string()]);
         let glyph = said(&format!("session.icons.{key}")).and_then(|glyph| glyph.as_str().map(str::to_string)).unwrap_or_else(|| glyph.to_string());
-        Way { label, glyph, command }
+        Way { label, glyph: glyph.into(), command }
     };
     let ways = vec![
         way("Log out", "logout", "logout", "logout"),
@@ -84,11 +81,6 @@ fn ways() -> (Vec<Way>, Option<PathBuf>) {
         None => PathBuf::from(picture),
     };
     (ways, Some(picture).filter(|picture| picture.is_file()))
-}
-
-fn enabled() -> bool {
-    let shell = config::read(config::File::Shell);
-    config::lookup(&shell, "session.enabled").and_then(serde_json::Value::as_bool).unwrap_or(true)
 }
 
 #[derive(Default)]
@@ -126,29 +118,13 @@ fn away(window: &mut Window, cx: &mut App) {
 }
 
 fn open(cx: &mut App) {
-    if !enabled() {
+    let files = cx.global::<crate::feeds::Feeds>().settings.read(cx).value.files.clone();
+    if !config::flag(&files.shell, "session.enabled", true) {
         return;
     }
 
-    let options = WindowOptions {
-        titlebar: None,
-        display_id: screen::focused_display(cx),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), Size::new(STRETCH, STRETCH)))),
-        app_id: Some(NAMESPACE.to_string()),
-        window_background: WindowBackgroundAppearance::Transparent,
-        kind: WindowKind::LayerShell(LayerShellOptions {
-            namespace: NAMESPACE.to_string(),
-            layer: Layer::Overlay,
-            anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-            // Over the bar too: the menu is centred on the screen, not on
-            // what the bar leaves of it.
-            exclusive_zone: Some(px(-1.)),
-            keyboard_interactivity: KeyboardInteractivity::Exclusive,
-            ..Default::default()
-        }),
-        ..crate::ui::surface::options()
-    };
-    match cx.open_window(options, |window, cx| cx.new(|cx| Menu::new(window, cx))) {
+    let options = surface::panel(screen::focused_display(cx), KeyboardInteractivity::Exclusive);
+    match cx.open_window(options, move |window, cx| cx.new(|cx| Menu::new(&files.shell, window, cx))) {
         Ok(menu) => cx.set_global(Open(Some(menu))),
         Err(error) => eprintln!("cae: cannot open the session menu: {error}"),
     }
@@ -164,14 +140,13 @@ pub struct Menu {
 }
 
 impl Menu {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Menu {
+    fn new(shell: &serde_json::Value, window: &mut Window, cx: &mut Context<Self>) -> Menu {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let (ways, picture) = ways();
+        let (ways, picture) = ways(shell);
         // The GIF's decoded frames are needed only while this menu is open.
         let picture = picture.map(|path| (path, RetainAllImageCache::new(cx)));
-        let mut shown = Tween::still(0.);
-        shown.go(1., ENTER, Curve::Arrive);
+        let shown = Tween::arrive(ENTER);
         Menu { ways, picture, chosen: 0, marker: Tween::still(0.), shown, focus }
     }
 
@@ -203,10 +178,11 @@ impl Focusable for Menu {
 
 impl Render for Menu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !(self.marker.done() && self.shown.done()) {
+        let (shown, settled) = self.shown.sample();
+        let (marker, selected) = self.marker.sample();
+        if !settled || !selected {
             window.request_animation_frame();
         }
-        let (marker, shown) = (self.marker.value(), self.shown.value());
 
         let pane = rsx! {
             <div
@@ -275,5 +251,29 @@ impl Render for Menu {
                 {pointer::see_out()}
             </div>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_uses_configured_commands_and_falls_back_on_invalid_or_empty_ones() {
+        let shell = serde_json::json!({
+            "session": {
+                "commands": {"logout": ["app", "goodbye"], "shutdown": [], "hibernate": [false]},
+                "icons": {"logout": "exit_to_app"}
+            },
+            "paths": {"sessionGif": ""}
+        });
+        let (ways, picture) = ways(&shell);
+        assert!(picture.is_none());
+        assert_eq!(ways.len(), 4);
+        assert_eq!(ways[0].command, ["app", "goodbye"]);
+        assert_eq!(ways[0].glyph.as_ref(), "exit_to_app");
+        assert_eq!(ways[1].command, ["poweroff"]);
+        assert_eq!(ways[2].command, ["hibernate"]);
+        assert_eq!(ways[3].command, ["reboot"]);
     }
 }

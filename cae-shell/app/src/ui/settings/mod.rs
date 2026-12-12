@@ -11,6 +11,7 @@ mod list;
 mod pages;
 mod rows;
 mod schema;
+mod search;
 mod store;
 
 use gpui::{
@@ -20,17 +21,50 @@ use gpui::{
 
 use crate::feeds::Feeds;
 use crate::ui::screen;
-pub use frame::bind_keys;
-/// The one page something outside the settings has business with: a fix
-/// offered elsewhere is read and run here.
-pub use pages::checkup::hand_over;
+pub use frame::{bind_keys, hand_over};
 use frame::Frame;
 
 /// What the compositor's rules know the window by.
 const APP_ID: &str = "caelestia-settings";
 
+/// One of the pages down the side.
+struct Root {
+    page: Page,
+    glyph: &'static str,
+    /// What `cae-shell settings WORD` calls it.
+    word: &'static str,
+    /// What else somebody might type when looking for it.
+    also: &'static str,
+}
+
+const fn root(page: Page, glyph: &'static str, word: &'static str, also: &'static str) -> Root {
+    Root { page, glyph, word, also }
+}
+
+/// The pages down the side, in the groups they are drawn in.
+const ROOTS: &[&[Root]] = &[
+    &[
+        root(Page::Look, "palette", "look", "wallpaper background colours colors scheme theme dark light transparency variant"),
+        root(Page::Panels, "dock_to_bottom", "panels", "bar launcher dashboard sidebar workspaces tray clock"),
+        root(Page::Compositor, "grid_view", "compositor", "hyprland blur gaps shadows gestures keybinds shortcuts monitors"),
+    ],
+    &[
+        root(Page::Network, "wifi", "network", "wifi wireless ethernet wired internet ip address dns gateway"),
+        root(Page::Bluetooth, "bluetooth", "bluetooth", "devices pair a new device headphones keyboard mouse discoverable"),
+        root(Page::Audio, "volume_up", "audio", "sound volume microphone speakers output input device app"),
+    ],
+    &[
+        root(Page::Apps, "apps", "apps", "default terminal file manager favourite hidden launcher graphics cards gpu"),
+        root(Page::Services, "build", "services", "notifications toasts lyrics volume brightness gpu"),
+        root(Page::Region, "schedule", "region", "celsius fahrenheit temperature clock 12 24 hour"),
+        root(Page::Updates, "update", "updates", "release version upgrade"),
+        root(Page::Checkup, "troubleshoot", "scan", "system check health diagnose repair fix missing packages broken"),
+        root(Page::About, "info", "about", "version hostname kernel system"),
+    ],
+];
+
 /// Somewhere in the settings. The ones along the side of the window are
-/// `Page::roots`; the rest are reached from one of those, and `parent` says
+/// `ROOTS`; the rest are reached from one of those, and `parent` says
 /// which, so that a page opened by name still knows the way back.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Page {
@@ -80,16 +114,16 @@ pub enum Page {
 
 impl Page {
     pub fn title(&self) -> SharedString {
-        let fixed = match self {
+        let title: &str = match self {
             Page::Ethernet { interface, connection } => {
-                return if connection.is_empty() { interface.clone() } else { connection.clone() }.into();
+                if connection.is_empty() { interface } else { connection }
             }
-            Page::Device { name, .. } | Page::App { name, .. } => return name.clone().into(),
+            Page::Device { name, .. } | Page::App { name, .. } => name,
             Page::OpensWith(opens) => opens.title(),
             Page::Apps => "Apps",
             Page::AllApps => "All apps",
             Page::AppGpus => "Graphics cards",
-            Page::WallpaperFolder(folder) => return folder.rsplit('/').next().unwrap_or_default().to_string().into(),
+            Page::WallpaperFolder(folder) => folder.rsplit('/').next().unwrap_or_default(),
             Page::Look => "Appearance",
             Page::Wallpapers => "Wallpapers",
             Page::Colours => "Colours",
@@ -122,7 +156,7 @@ impl Page {
             Page::Monitors => "Screens",
             Page::AllOptions => "All options",
         };
-        fixed.into()
+        title.into()
     }
 
     pub fn parent(&self) -> Option<Page> {
@@ -161,7 +195,7 @@ impl Page {
             return Some(Page::Visualiser);
         }
         let word = if word == "appearance" { "look" } else { word };
-        frame::ROOTS.iter().flat_map(|group| group.iter()).find(|root| root.word == word).map(|root| root.page.clone())
+        ROOTS.iter().flat_map(|group| group.iter()).find(|root| root.word == word).map(|root| root.page.clone())
     }
 }
 
@@ -212,7 +246,7 @@ pub fn open(word: Option<&str>, cx: &mut App) {
     };
 
     let feeds = cx.global::<Feeds>().clone();
-    let start = page.unwrap_or_else(|| frame::ROOTS[0][0].page.clone());
+    let start = page.unwrap_or_else(|| ROOTS[0][0].page.clone());
     match cx.open_window(options, move |window, cx| cx.new(|cx| Frame::new(start, &feeds, window, cx))) {
         Ok(window) => cx.set_global(Open(Some(window))),
         Err(error) => eprintln!("cae: cannot open the settings: {error}"),
@@ -229,7 +263,7 @@ mod tests {
         use Page::*;
         vec![
             Look, Wallpapers, Colours, Network, Bluetooth, Pairing, Audio, AppVolumes, Updates, Apps, AllApps, AppGpus, About, Panels, Bar,
-            BarWorkspaces, BarStatus, Launcher, Dashboard, Sidebar, Services, Notifications, Region, Compositor, WindowLooks, Gaps, Input,
+            BarWorkspaces, BarStatus, Visualiser, Launcher, Dashboard, Sidebar, Services, Notifications, Region, Compositor, WindowLooks, Gaps, Input,
             LaunchedApps, Keys, CustomKeys, Monitors, AllOptions,
         ]
     }
@@ -239,7 +273,7 @@ mod tests {
     /// the window has neither.
     #[test]
     fn every_page_leads_back_to_the_side_of_the_window() {
-        let at_the_side = |page: &Page| frame::ROOTS.iter().flat_map(|group| group.iter()).any(|root| root.page == *page);
+        let at_the_side = |page: &Page| ROOTS.iter().flat_map(|group| group.iter()).any(|root| root.page == *page);
         let found_while_running = [
             Page::WallpaperFolder("City/Night".into()),
             Page::Ethernet { interface: "enp3s0".into(), connection: String::new() },

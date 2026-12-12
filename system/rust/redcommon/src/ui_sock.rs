@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::json::Json;
+use crate::json::{self, Json};
 use crate::warn;
 
 /// What a daemon has to provide to be driven by this server.
@@ -27,6 +27,12 @@ pub trait Handler: Send + Sync + 'static {
 struct Client {
     id: u64,
     stream: UnixStream,
+}
+
+fn json_line(msg: &Json) -> String {
+    let mut line = msg.dump();
+    line.push('\n');
+    line
 }
 
 /// The connected UIs. Broadcasting to a dead socket is routine — the shell
@@ -66,16 +72,32 @@ impl Clients {
     }
 
     pub fn broadcast(&self, msg: &Json) {
-        let line = format!("{}\n", msg.dump());
+        let line = json_line(msg);
         let mut clients = self.inner.lock().unwrap();
         clients.retain_mut(|c| c.stream.write_all(line.as_bytes()).is_ok());
     }
 
     pub fn send_to(&self, id: u64, msg: &Json) {
-        let line = format!("{}\n", msg.dump());
+        let line = json_line(msg);
         let mut clients = self.inner.lock().unwrap();
         if let Some(c) = clients.iter_mut().find(|c| c.id == id) {
             let _ = c.stream.write_all(line.as_bytes());
+        }
+    }
+
+    /// Fetch each snapshot after the previous write. State and prompts can
+    /// change while a large rule list is being delivered.
+    pub fn send_initial(
+        &self,
+        id: u64,
+        rules: Json,
+        enabled: impl FnOnce() -> bool,
+        asks: impl FnOnce() -> Vec<Json>,
+    ) {
+        self.send_to(id, &json::obj([("t", json::s("rules")), ("rules", rules)]));
+        self.send_to(id, &json::obj([("t", json::s("state")), ("enabled", Json::Bool(enabled()))]));
+        for ask in asks() {
+            self.send_to(id, &ask);
         }
     }
 
@@ -216,7 +238,27 @@ extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::json;
+
+    #[test]
+    fn initial_messages_preserve_framing_and_read_order() {
+        let clients = Clients::new();
+        let (writer, reader) = UnixStream::pair().unwrap();
+        let id = clients.add(writer);
+        reader.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        clients.send_initial(
+            id,
+            Json::Arr(vec![json::s("a\nb")]),
+            || {
+                assert_eq!(lines.next().unwrap().unwrap(), r#"{"rules":["a\nb"],"t":"rules"}"#);
+                false
+            },
+            || vec![json::s("first"), json::s("second")],
+        );
+        assert_eq!(lines.next().unwrap().unwrap(), r#"{"enabled":false,"t":"state"}"#);
+        assert_eq!(lines.next().unwrap().unwrap(), r#""first""#);
+        assert_eq!(lines.next().unwrap().unwrap(), r#""second""#);
+    }
 
     #[test]
     fn a_dead_client_is_dropped_rather_than_retried() {

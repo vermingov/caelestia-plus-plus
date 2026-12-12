@@ -1,8 +1,9 @@
 <script setup>
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { computed, onMounted, provide, ref, shallowRef } from "vue";
+import { useListen } from "./listen.js";
+import { computed, onBeforeUnmount, onMounted, provide, ref, shallowRef } from "vue";
 
+import { whenPointerLeaves } from "./leaving.js";
 import ActiveWindow from "./components/ActiveWindow.vue";
 import Clock from "./components/Clock.vue";
 import FeaturesButton from "./components/FeaturesButton.vue";
@@ -22,7 +23,7 @@ import Workspaces from "./components/Workspaces.vue";
 // something moves, the kernel sampler pushes each second when a reading
 // changed, and the slow one pushes every few seconds. The webview is idle in
 // between, which is the whole point.
-const hypr = ref({
+const hypr = shallowRef({
     workspaces: [],
     specials: [],
     active: { title: "", class: "" },
@@ -52,9 +53,7 @@ const media = shallowRef(null);
 // Only what the bell needs. The list itself goes to the notification
 // surfaces, which are the ones that draw it.
 const notifs = shallowRef({ unseen: 0, dnd: false, centre: "" });
-// The visualiser's frames, which arrive far more often than anything else on
-// the bar and are the one feed that is dropped rather than queued.
-const spectrum = shallowRef({ bars: [], live: false });
+const logo = shallowRef({ kind: "caelestia", show: true });
 
 // The bar's own options, from shell.json. Read once: they change when a
 // person edits their config, not on a tick.
@@ -180,16 +179,6 @@ function boxOf(selector) {
     return document.querySelector(selector)?.getBoundingClientRect();
 }
 
-function contains(box, x, y, slack = 6) {
-    return (
-        box &&
-        x >= box.left - slack &&
-        x <= box.right + slack &&
-        y >= box.top - slack &&
-        y <= box.bottom + slack
-    );
-}
-
 // What the pointer is over, tracked by hand.
 //
 // The bar cannot use CSS `:hover` for this. The engine sets it when the
@@ -212,14 +201,13 @@ function clearStuckHover() {
 }
 
 function gone() {
-    misses = 0;
     stopSweeping();
     close();
     clearStuckHover();
 }
 
 function stopSweeping() {
-    clearInterval(sweeping);
+    sweeping?.();
     sweeping = null;
 }
 
@@ -227,7 +215,6 @@ function stopSweeping() {
 // between them, and a single miss there would close the thing being reached
 // for. So a miss has to happen twice, and the gap itself counts as inside:
 // the bar and the open panel are treated as one region, bounding box and all.
-let misses = 0;
 
 function reachableBox() {
     const bar = boxOf(".bar");
@@ -244,22 +231,18 @@ function reachableBox() {
 
 function startSweeping() {
     if (sweeping) return;
-    misses = 0;
-    sweeping = setInterval(async () => {
-        const position = await invoke("pointer");
-        // No compositor to ask: the events are all there is.
-        if (!position) return;
+    sweeping = whenPointerLeaves(() => [reachableBox(), boxOf(".logo")], gone, {
+        every: 120, slack: 10, misses: 2
+    });
+}
 
-        const [x, y] = position;
-        const here =
-            contains(reachableBox(), x, y, 10) || contains(boxOf(".logo"), x, y, 10);
+function onMouseOut(event) {
+    if (!event.relatedTarget) startSweeping();
+}
 
-        if (here) {
-            misses = 0;
-            return;
-        }
-        if (++misses >= 2) gone();
-    }, 120);
+function onMouseOver(event) {
+    setHovered(event.target.closest?.(HOVERABLE) ?? null);
+    startSweeping();
 }
 
 function watchThePointer() {
@@ -270,9 +253,7 @@ function watchThePointer() {
     // that belongs to neither — so acting on it directly closed the panel the
     // pointer was reaching for. These only wake the sweep; where the pointer
     // actually is decides.
-    document.addEventListener("mouseout", event => {
-        if (!event.relatedTarget) startSweeping();
-    });
+    document.addEventListener("mouseout", onMouseOut);
     document.documentElement.addEventListener("mouseleave", startSweeping);
 
     // Focus going elsewhere is unambiguous: the launcher opened, or something
@@ -281,11 +262,17 @@ function watchThePointer() {
 
     // And the sweep runs only while the pointer is thought to be on the bar,
     // so a desktop nobody is touching costs nothing.
-    document.addEventListener("mouseover", event => {
-        setHovered(event.target.closest?.(HOVERABLE) ?? null);
-        startSweeping();
-    });
+    document.addEventListener("mouseover", onMouseOver);
 }
+
+onBeforeUnmount(() => {
+    document.removeEventListener("mouseout", onMouseOut);
+    document.removeEventListener("mouseover", onMouseOver);
+    document.documentElement.removeEventListener("mouseleave", startSweeping);
+    window.removeEventListener("blur", gone);
+    stopSweeping();
+    clearTimeout(closing);
+});
 
 // Anything thrown in here leaves the window transparent and silent, which
 // on a multi-monitor desktop looks exactly like a bar that is simply not
@@ -297,6 +284,8 @@ async function report(error) {
         // Reporting is best-effort; there is nowhere else to put it.
     }
 }
+
+const listen = useListen();
 
 onMounted(async () => {
     watchThePointer();
@@ -314,47 +303,31 @@ onMounted(async () => {
             apply(event.payload);
         });
 
-    await feed("hypr", value => (hypr.value = value));
-    await feed("system", value => (system.value = value));
-    await feed("services", value => (services.value = value));
-    await feed("tray", value => (tray.value = value));
-    await feed("media", value => (media.value = value));
-    await feed("notifs-summary", value => (notifs.value = value));
-    // Settings changed underneath us: the mark, the entry list and the bar's
-    // own options all come from files a person can edit while this is running.
-    await listen("config", event => {
-        const [, options_, layout_] = event.payload;
-        options.value = options_;
-        layout.value = layout_;
-    });
-    await listen("spectrum", event => {
-        const [bars, live] = event.payload;
-        spectrum.value = { bars, live };
-    });
-    // The first paint should not wait for something to happen — and the
-    // pushed feeds only fire on a change, whose first one lands before these
-    // listeners exist.
+    const configure = ([mark, config, entries]) => {
+        logo.value = mark;
+        options.value = config;
+        layout.value = entries;
+    };
     try {
-        hypr.value = await invoke("state");
-        options.value = await invoke("bar_config");
-        layout.value = await invoke("layout");
-        output.value = await invoke("monitor");
-        const [items, now, playing] = await invoke("snapshot");
-        if (!pushed.has("tray")) {
-            tray.value = items;
-        }
-        if (!pushed.has("services")) {
-            services.value = now;
-        }
-        if (!pushed.has("media")) {
-            media.value = playing;
-        }
-        if (!pushed.has("notifs-summary")) {
-            notifs.value = await invoke("notifs_summary");
-        }
-        // Says what this window was handed, which is the difference between
-        // "the bar has no tray" and "the tray host found nothing". Discarded
-        // by the backend unless diagnostics are on.
+        await Promise.all([
+            feed("hypr", value => (hypr.value = value)),
+            feed("system", value => (system.value = value)),
+            feed("services", value => (services.value = value)),
+            feed("tray", value => (tray.value = value)),
+            feed("media", value => (media.value = value)),
+            feed("notifs-summary", value => (notifs.value = value)),
+            feed("config", configure)
+        ]);
+        const [state, settings, monitor, [items, now, playing], summary] =
+            await Promise.all(["state", "bar_settings", "monitor", "snapshot", "notifs_summary"]
+                .map(command => invoke(command)));
+        output.value = monitor;
+        if (!pushed.has("hypr")) hypr.value = state;
+        if (!pushed.has("config")) configure(settings);
+        if (!pushed.has("tray")) tray.value = items;
+        if (!pushed.has("services")) services.value = now;
+        if (!pushed.has("media")) media.value = playing;
+        if (!pushed.has("notifs-summary")) notifs.value = summary;
     } catch (e) {
         await report(e);
         throw e;
@@ -372,18 +345,14 @@ onMounted(async () => {
 
         <!-- Behind everything, the width of the screen: the spectrum is the
              surface reacting to sound, not a widget sitting in a slot. -->
-        <Visualiser
-            v-if="layout.entries.includes('visualiser')"
-            :bars="spectrum.bars"
-            :live="spectrum.live"
-        />
+        <Visualiser v-if="layout.entries.includes('visualiser')" />
 
         <!-- Laid out from the config's entry list. Anything the config names
              that this bar has no component for is skipped rather than
              guessed at. -->
         <template v-for="(entry, index) in layout.entries" :key="`${entry}-${index}`">
             <div v-if="entry === 'spacer'" class="spacer"></div>
-            <OsIcon v-else-if="entry === 'logo'" />
+            <OsIcon v-else-if="entry === 'logo'" :logo="logo" />
             <Workspaces
                 v-else-if="entry === 'workspaces'"
                 :workspaces="workspaces"

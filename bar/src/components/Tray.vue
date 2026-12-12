@@ -1,11 +1,11 @@
 <script setup>
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { inject, onUnmounted, ref } from "vue";
+import { inject, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 
 import { whenPointerLeaves } from "../leaving.js";
 import { closed, opens } from "../overhang.js";
 
-defineProps({
+const props = defineProps({
     items: { type: Array, default: () => [] }
 });
 
@@ -13,7 +13,7 @@ const popout = inject("popout");
 
 // The open menu, and which item it belongs to. One at a time: a tray with
 // two menus open is two applications both thinking they have the pointer.
-const menu = ref({ key: "", x: 0, entries: [] });
+const menu = shallowRef({ key: "", x: 0, entries: [] });
 
 // Icons the webview could not load. A blank box says nothing; the placeholder
 // glyph at least says "there is an item here".
@@ -42,10 +42,15 @@ function middle(item, event) {
 
 async function openMenu(item, event) {
     if (menu.value.key === item.key) return close();
-    const box = event.currentTarget.getBoundingClientRect();
+    const target = event.currentTarget;
+    const box = target.getBoundingClientRect();
+    cancelMenu();
+    const request = generation;
     const entries = await invoke("tray_menu", { key: item.key });
+    if (request !== generation || !target.isConnected) return;
+    if (!entries.length) return close();
     menu.value = { key: item.key, x: box.left + box.width / 2, entries };
-    place();
+    place(target);
 }
 
 // Hovering opens it too, the way the shell's bar does: a tray icon whose menu
@@ -56,12 +61,12 @@ async function openMenu(item, event) {
 const HOLD = 70;
 
 let hovering = null;
-let icons = {};
+let generation = 0;
+let frame = 0;
 
 function onEnter(item, event) {
     clearTimeout(hovering);
     const target = event.currentTarget;
-    icons[item.key] = target;
     hovering = setTimeout(() => openMenu(item, { currentTarget: target }), HOLD);
 }
 
@@ -69,9 +74,16 @@ function onLeave() {
     clearTimeout(hovering);
 }
 
-function close() {
+function cancelMenu() {
+    generation++;
+    clearTimeout(hovering);
+    cancelAnimationFrame(frame);
     stopWatching?.();
     stopWatching = null;
+}
+
+function close() {
+    cancelMenu();
     menu.value = { key: "", x: menu.value.x, entries: [] };
     popout.close();
 }
@@ -80,34 +92,50 @@ function close() {
 // gone" — the bar's sweep only knows about the panels it opened itself.
 let stopWatching = null;
 
-function watchForLeaving() {
+function watchForLeaving(target) {
     stopWatching?.();
     stopWatching = whenPointerLeaves(
         () => [
             panel.value?.getBoundingClientRect(),
-            icons[menu.value.key]?.getBoundingClientRect()
+            target.getBoundingClientRect()
         ],
         close
     );
 }
 
-onUnmounted(() => stopWatching?.());
+watch(() => props.items, items => {
+    if (menu.value.key && !items.some(item => item.key === menu.value.key)) close();
+    for (const key of Object.keys(broken.value)) {
+        if (!items.some(item => item.key === key && item.icon === broken.value[key])) delete broken.value[key];
+    }
+});
+onBeforeUnmount(() => {
+    cancelMenu();
+    // Reordering the bar can remove an open menu without a leave transition.
+    // Once a leave has started the ref is gone and after-leave owns cleanup.
+    if (panel.value) {
+        closed();
+        popout.close();
+    }
+});
 
 async function choose(entry) {
     if (!entry.enabled || entry.kind === "separator" || entry.children.length) return;
+    const request = generation;
     await invoke("tray_click", { key: menu.value.key, id: entry.id });
-    close();
+    if (request === generation) close();
 }
 
 const panel = ref(null);
 
 // The menu is a popout like any other, so the surface has to be told to let
 // the pointer reach it — see `reach` in lib.rs.
-function place() {
-    requestAnimationFrame(() => {
+function place(target) {
+    frame = requestAnimationFrame(() => {
         const box = panel.value?.getBoundingClientRect();
-        if (box) popout.reach(box);
-        watchForLeaving();
+        if (!box) return;
+        popout.reach(box);
+        watchForLeaving(target);
     });
 }
 </script>
@@ -132,7 +160,7 @@ function place() {
                     :src="source(item.icon)"
                     alt=""
                     draggable="false"
-                    @error="broken[item.key] = true"
+                    @error="broken[item.key] = item.icon"
                 />
                 <span v-else class="glyph material-symbols-rounded">web_asset</span>
             </div>

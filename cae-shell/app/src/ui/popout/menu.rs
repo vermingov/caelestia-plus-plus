@@ -61,7 +61,7 @@ fn entry(entry: &tray::MenuEntry, nested: bool) -> Div {
         >
             {...(entry.kind == "checkmark")
                 .then(|| glyph(if entry.checked { "check_box" } else { "check_box_outline_blank" }, px(15.)))}
-            <div class="flex-1 min-w-[0px] truncate">{SharedString::from(entry.label.clone())}</div>
+            <div class="flex-1 min-w-[0px] truncate">{SharedString::from(&entry.label)}</div>
             {...(!entry.children.is_empty()).then(|| trailing("›"))}
         </div>
     }

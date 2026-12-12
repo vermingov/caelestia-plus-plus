@@ -8,15 +8,16 @@
 //! presses and one word, and only the input handler is told how those come
 //! out.
 
+mod input;
+mod line;
+
 use std::ops::Range;
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId, IntoElement,
-    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    ShapedLine, SharedString, Style, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
-    point, prelude::*, px, relative, size,
+    App, Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable, IntoElement, KeyBinding,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ShapedLine, SharedString,
+    Styled, Window, actions, div, prelude::*, px,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -75,6 +76,7 @@ pub struct Field {
     /// Whether it had the keyboard when it was last drawn.
     focused: bool,
     caret_shown: bool,
+    blink: Option<gpui::Task<()>>,
     /// What was drawn last, which is what a click is measured against.
     line: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
@@ -90,24 +92,6 @@ impl Focusable for Field {
 
 impl Field {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Field {
-        cx.spawn(async move |field, cx| {
-            loop {
-                cx.background_executor().timer(BLINK).await;
-                let blinked = field.update(cx, |field, cx| {
-                    field.caret_shown = !field.caret_shown;
-                    // A caret nobody can see has nothing to redraw, and a
-                    // page of thirty boxes is thirty of those.
-                    if field.focused {
-                        cx.notify();
-                    }
-                });
-                if blinked.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
         Field {
             focus: cx.focus_handle(),
             text: String::new(),
@@ -120,6 +104,7 @@ impl Field {
             selecting: false,
             focused: false,
             caret_shown: true,
+            blink: None,
             line: None,
             bounds: None,
         }
@@ -152,8 +137,27 @@ impl Field {
     /// The caret is solid while something is happening to it, and only
     /// blinks once it has been left alone.
     fn stir(&mut self, cx: &mut Context<Self>) {
+        self.blink = None;
         self.caret_shown = true;
         cx.notify();
+    }
+
+    /// Only a painted caret schedules its next blink. A hidden field can
+    /// finish one pending tick, but cannot keep waking the shell.
+    fn painted(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !active || !self.selection.is_empty() {
+            self.blink = None;
+            self.caret_shown = true;
+        } else if self.blink.is_none() {
+            self.blink = Some(cx.spawn(async move |field, cx| {
+                cx.background_executor().timer(BLINK).await;
+                let _ = field.update(cx, |field, cx| {
+                    field.blink = None;
+                    field.caret_shown = !field.caret_shown;
+                    cx.notify();
+                });
+            }));
+        }
     }
 
     fn caret(&self) -> usize {
@@ -204,8 +208,18 @@ impl Field {
     /// What is drawn for the text: itself, or a dot for each character of a
     /// secret. The two are different lengths in bytes, so a place in one has
     /// to be translated to reach the same place in the other.
-    fn shown(&self) -> String {
-        if self.secret { "•".repeat(self.text.graphemes(true).count()) } else { self.text.clone() }
+    fn shown(&self) -> SharedString {
+        if self.text.is_empty() {
+            return self.placeholder.clone();
+        }
+        if self.secret {
+            return "•".repeat(self.text.graphemes(true).count()).into();
+        }
+        // Most repaints only move the caret or change the selection.
+        if let Some(line) = &self.line && line.text.as_ref() == self.text.as_str() {
+            return line.text.clone();
+        }
+        self.text.clone().into()
     }
 
     fn shown_offset(&self, offset: usize) -> usize {
@@ -325,118 +339,6 @@ impl Field {
     fn released(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.selecting = false;
     }
-
-    // The input handler counts in UTF-16, because the platforms it was
-    // written for do. The text here is UTF-8.
-
-    fn utf16_at(&self, offset: usize) -> usize {
-        self.text[..offset].encode_utf16().count()
-    }
-
-    fn offset_at_utf16(&self, offset: usize) -> usize {
-        let mut units = 0;
-        for (at, character) in self.text.char_indices() {
-            if units >= offset {
-                return at;
-            }
-            units += character.len_utf16();
-        }
-        self.text.len()
-    }
-
-    fn utf16_range(&self, range: &Range<usize>) -> Range<usize> {
-        self.utf16_at(range.start)..self.utf16_at(range.end)
-    }
-
-    fn range_at_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        self.offset_at_utf16(range.start)..self.offset_at_utf16(range.end)
-    }
-
-    /// Where an edit the input handler describes lands: the range it names,
-    /// or what is being composed, or the selection.
-    fn edited(&self, range_utf16: Option<Range<usize>>) -> Range<usize> {
-        range_utf16
-            .map(|range| self.range_at_utf16(&range))
-            .or(self.marked.clone())
-            .unwrap_or(self.selection.clone())
-    }
-}
-
-impl EntityInputHandler for Field {
-    fn text_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        actual: &mut Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<String> {
-        let range = self.range_at_utf16(&range_utf16);
-        actual.replace(self.utf16_range(&range));
-        Some(self.text[range].to_string())
-    }
-
-    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
-        Some(UTF16Selection { range: self.utf16_range(&self.selection), reversed: self.reversed })
-    }
-
-    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.marked.as_ref().map(|range| self.utf16_range(range))
-    }
-
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.marked = None;
-    }
-
-    fn replace_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        text: &str,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.replace(self.edited(range_utf16), text, cx);
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        text: &str,
-        selected_utf16: Option<Range<usize>>,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let range = self.edited(range_utf16);
-        self.text.replace_range(range.clone(), text);
-        self.marked = (!text.is_empty()).then(|| range.start..range.start + text.len());
-        self.selection = selected_utf16
-            .map(|selected| self.range_at_utf16(&selected))
-            .map(|selected| selected.start + range.start..selected.end + range.start)
-            .unwrap_or(range.start + text.len()..range.start + text.len());
-        self.stir(cx);
-        cx.emit(FieldEvent::Changed);
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        bounds: Bounds<Pixels>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        let line = self.line.as_ref()?;
-        let range = self.range_at_utf16(&range_utf16);
-        let (from, to) = (self.shown_offset(range.start), self.shown_offset(range.end));
-        Some(Bounds::from_corners(
-            point(bounds.left() + line.x_for_index(from), bounds.top()),
-            point(bounds.left() + line.x_for_index(to), bounds.bottom()),
-        ))
-    }
-
-    fn character_index_for_point(&mut self, at: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        let local = self.bounds?.localize(&at)?;
-        let shown = self.line.as_ref()?.index_for_x(local.x)?;
-        Some(self.utf16_at(if self.secret { self.text_offset(shown) } else { shown }))
-    }
 }
 
 impl Render for Field {
@@ -465,143 +367,8 @@ impl Render for Field {
                 onMouseUpOut={(MouseButton::Left, cx.listener(Self::released))}
                 onMouseMove={cx.listener(Self::dragged)}
             >
-                {Line { field: cx.entity() }}
+                {line::Line { field: cx.entity() }}
             </div>
         }
-    }
-}
-
-/// The text itself, the selection behind it and the caret in it: drawn by
-/// hand, because where the caret goes is a question for the shaped line and
-/// nothing else has one.
-struct Line {
-    field: Entity<Field>,
-}
-
-struct Shaped {
-    line: ShapedLine,
-    selection: Option<Bounds<Pixels>>,
-    caret: Option<Bounds<Pixels>>,
-}
-
-impl IntoElement for Line {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
-impl Element for Line {
-    type RequestLayoutState = ();
-    type PrepaintState = Shaped;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        let mut style = Style::default();
-        style.size.width = relative(1.).into();
-        style.size.height = window.line_height().into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Shaped {
-        let field = self.field.read(cx);
-        let style = window.text_style();
-        let empty = field.text.is_empty();
-        let shown: SharedString = if empty { field.placeholder.clone() } else { field.shown().into() };
-
-        let run = TextRun {
-            len: shown.len(),
-            font: style.font(),
-            color: if empty { theme::text_faint() } else { style.color },
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        // What is still being composed is underlined, which is how every
-        // other text field on the desktop says so.
-        let runs = match field.marked.as_ref().filter(|_| !empty) {
-            Some(marked) => {
-                let (from, to) = (field.shown_offset(marked.start), field.shown_offset(marked.end));
-                let composing = UnderlineStyle { color: Some(run.color), thickness: px(1.), wavy: false };
-                vec![
-                    TextRun { len: from, ..run.clone() },
-                    TextRun { len: to - from, underline: Some(composing), ..run.clone() },
-                    TextRun { len: shown.len() - to, ..run },
-                ]
-                .into_iter()
-                .filter(|run| run.len > 0)
-                .collect()
-            }
-            None => vec![run],
-        };
-
-        let font_size = style.font_size.to_pixels(window.rem_size());
-        let line = window.text_system().shape_line(shown, font_size, &runs, None);
-
-        let x = |offset: usize| bounds.left() + if empty { px(0.) } else { line.x_for_index(field.shown_offset(offset)) };
-        let (selection, caret) = if field.selection.is_empty() {
-            let caret = Bounds::new(point(x(field.caret()), bounds.top()), size(px(1.5), bounds.size.height));
-            (None, field.caret_shown.then_some(caret))
-        } else {
-            let selected = Bounds::from_corners(
-                point(x(field.selection.start), bounds.top()),
-                point(x(field.selection.end), bounds.bottom()),
-            );
-            (Some(selected), None)
-        };
-        Shaped { line, selection, caret }
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        shaped: &mut Shaped,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let focus = self.field.read(cx).focus.clone();
-        window.handle_input(&focus, ElementInputHandler::new(bounds, self.field.clone()), cx);
-
-        if let Some(selection) = shaped.selection.take() {
-            window.paint_quad(fill(selection, theme::white(0.16)));
-        }
-        let _ = shaped.line.paint(bounds.origin, window.line_height(), gpui::TextAlign::Left, None, window, cx);
-        if focus.is_focused(window)
-            && let Some(caret) = shaped.caret.take()
-        {
-            window.paint_quad(fill(caret, theme::accent()));
-        }
-
-        let (line, focused) = (shaped.line.clone(), focus.is_focused(window));
-        self.field.update(cx, |field, _| {
-            field.line = Some(line);
-            field.bounds = Some(bounds);
-            field.focused = focused;
-        });
     }
 }

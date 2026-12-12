@@ -15,7 +15,8 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::time::SystemTime;
 
-use gpui::{App, Global};
+use futures::{StreamExt, channel::mpsc};
+use gpui::{App, AsyncApp, Context, Global, Subscription, Task};
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface};
@@ -29,79 +30,67 @@ const NAMESPACE: &str = "caelestia-awake";
 /// the shell. A panel that asks for it is a window that will be shut again,
 /// and the asking has to outlive it.
 #[derive(Default)]
-pub struct Keeper {
-    /// Kept for its own sake: letting go of it is what lets the machine
-    /// sleep again.
-    held: Option<Awake>,
+struct Keeper {
+    task: Option<Task<()>>,
     since: Option<SystemTime>,
 }
 
 impl Global for Keeper {}
 
-/// Since when the machine has been kept awake, or nothing if it is not.
-pub fn kept(cx: &mut App) -> Option<SystemTime> {
-    let keeper = cx.default_global::<Keeper>();
-    keeper.held.as_ref().and(keeper.since)
+/// Both the utilities card and the power panel reflect this one live request.
+pub fn observe<T: 'static>(cx: &mut Context<T>) -> Subscription {
+    cx.observe_global::<Keeper>(|_, cx| cx.notify())
 }
 
-/// Keeps the machine awake, or stops. Says whether it worked, which for
-/// keeping is whether the compositor has the protocol at all.
-pub fn keep(awake: bool, cx: &mut App) -> bool {
-    if !awake {
-        *cx.default_global::<Keeper>() = Keeper::default();
-        return true;
+pub fn kept(cx: &App) -> Option<SystemTime> {
+    cx.try_global::<Keeper>()?.since
+}
+
+pub fn toggle(cx: &mut App) {
+    if cx.try_global::<Keeper>().is_some_and(|keeper| keeper.task.is_some()) {
+        // Cancels a pending connection too. Dropping the task closes the
+        // socket the Wayland thread is waiting on.
+        cx.set_global(Keeper::default());
+        return;
     }
-    match keep_awake() {
-        Ok(held) => {
-            *cx.default_global::<Keeper>() = Keeper { held: Some(held), since: Some(SystemTime::now()) };
-            true
-        }
-        Err(error) => {
+    let task = cx.spawn(async move |cx| {
+        if let Err(error) = keep_awake(cx).await {
             eprintln!("cae: cannot keep the machine awake: {error}");
-            false
         }
-    }
+        cx.update(|cx| cx.set_global(Keeper::default()));
+    });
+    cx.set_global(Keeper { task: Some(task), since: None });
 }
 
-/// The machine is kept awake for as long as this is held. Dropping it closes
-/// the connection everything below was made on, which is how the compositor
-/// hears that it may sleep again.
-pub struct Awake {
-    /// The thread watches this for its other end going, which is this being
-    /// dropped.
-    _wake: UnixStream,
-}
-
-/// Asks the compositor to stop noticing that nobody is there, until the
-/// answer is dropped. An error when the compositor has no such protocol, or
-/// there is no compositor.
-fn keep_awake() -> Result<Awake, String> {
+/// Never wait on the rendering thread for the compositor's round trips.
+/// The channel closes when the worker exits, including on a lost display.
+async fn keep_awake(cx: &mut AsyncApp) -> Result<(), String> {
     let (wake, woken) = UnixStream::pair().map_err(|error| error.to_string())?;
-    let (told, heard) = std::sync::mpsc::channel();
+    let (told, mut heard) = mpsc::unbounded();
     std::thread::Builder::new()
         .name("awake".to_string())
-        .spawn(move || {
-            let held = hold(&woken);
-            let started = held.as_ref().err().cloned();
-            // Whoever asked is waiting to hear whether it worked, and then
-            // never hears from this thread again.
-            let _ = told.send(started);
-            match held {
-                Ok(watch) => watch(),
-                Err(_) => {}
+        .spawn(move || match hold(woken) {
+            Ok(watch) => {
+                if told.unbounded_send(Ok(())).is_ok() {
+                    watch();
+                }
+            }
+            Err(error) => {
+                let _ = told.unbounded_send(Err(error));
             }
         })
         .map_err(|error| error.to_string())?;
-    match heard.recv().map_err(|error| error.to_string())? {
-        Some(error) => Err(error),
-        None => Ok(Awake { _wake: wake }),
-    }
+    heard.next().await.ok_or("inhibitor stopped during startup")??;
+    cx.update(|cx| cx.default_global::<Keeper>().since = Some(SystemTime::now()));
+    heard.next().await;
+    drop(wake);
+    Ok(())
 }
 
 /// Everything the compositor needs to be told, and then a wait for the word
 /// to stop. The wait is handed back rather than run, so that whoever asked
 /// hears first whether any of it worked.
-fn hold(woken: &UnixStream) -> Result<impl FnOnce() + use<>, String> {
+fn hold(woken: UnixStream) -> Result<impl FnOnce(), String> {
     let connection = Connection::connect_to_env().map_err(|error| error.to_string())?;
     let (globals, mut events) = registry_queue_init::<Held>(&connection).map_err(|error| error.to_string())?;
     let queue = events.handle();
@@ -124,7 +113,7 @@ fn hold(woken: &UnixStream) -> Result<impl FnOnce() + use<>, String> {
     surface.commit();
 
     // The size has to be agreed before anything may be shown.
-    let mut held = Held::default();
+    let mut held = Held;
     events.roundtrip(&mut held).map_err(|error| error.to_string())?;
 
     surface.attach(Some(&nothing(&shm, &queue)?), 0, 0);
@@ -135,12 +124,11 @@ fn hold(woken: &UnixStream) -> Result<impl FnOnce() + use<>, String> {
 
     // Held here, and dropped with everything else when the wait is over:
     // what the compositor was asked lasts exactly as long as the connection.
-    let woken = woken.try_clone().map_err(|error| error.to_string())?;
     Ok(move || wait_until_dropped(connection, events, held, woken))
 }
 
 /// Answers the compositor until the other end of `woken` goes, which is the
-/// `Awake` being dropped. Nothing else is listening: a layer surface is told
+/// owning task being dropped. Nothing else is listening: a layer surface is told
 /// its size again whenever the screens change, and a configure nobody
 /// acknowledges is one the compositor may act on by putting the surface away.
 fn wait_until_dropped(connection: Connection, mut events: wayland_client::EventQueue<Held>, mut held: Held, woken: UnixStream) {
@@ -181,7 +169,6 @@ fn nothing(shm: &wl_shm::WlShm, queue: &QueueHandle<Held>) -> Result<wl_buffer::
 }
 
 /// Nothing is drawn and nothing is pressed, so there is no state to keep.
-#[derive(Default)]
 struct Held;
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Held {

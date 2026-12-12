@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use cae_core::hypr;
 use cae_core::logo::{VisualColour, VisualMode, Visualiser as Style};
 use cae_core::spectrum::{BARS, Bands};
 use gpui::{
@@ -11,9 +12,9 @@ use gpui::{
     linear_color_stop, linear_gradient, point, px,
 };
 
-use crate::feeds::{Feed, Feeds, Spectrum};
+use crate::feeds::Feeds;
 use crate::theme;
-use crate::ui::{lock, rsx};
+use crate::ui::{lock, rsx, watch_value};
 
 /// Measure actual spacers during the strip's layout. The visualiser is
 /// still a separate cached sibling, so a beat never lays out the strip.
@@ -52,49 +53,33 @@ impl Space {
     }
 }
 
-pub struct Visualiser {
+pub(super) struct Visualiser {
     space: Space,
-    spectrum: gpui::Entity<Feed<Spectrum>>,
-    output: String,
+    frame: Option<Bands>,
     style: Style,
-    /// Whether a fullscreen window has this bar's screen, and the bar with
-    /// it: Hyprland goes on asking a hidden bar for frames, and every frame
-    /// drawn there is drawn for nobody.
-    covered: bool,
 }
 
 impl Visualiser {
-    pub fn new(output: String, feeds: &Feeds, strip: &gpui::Entity<super::Strip>, cx: &mut Context<Self>) -> Visualiser {
-        let space = strip.read(cx).space.clone();
+    pub(super) fn new(feeds: &Feeds, space: Space, strip: &gpui::Entity<super::Strip>, cx: &mut Context<Self>) -> Visualiser {
         let layout = cx.observe(strip, |view: &mut Visualiser, _, cx| {
-            if !view.style.full_width && !view.covered && view.spectrum.read(cx).value.live {
+            if !view.style.full_width && view.frame.is_some() {
                 cx.notify();
             }
         });
-        let audio = cx.observe(&feeds.spectrum, |visualiser: &mut Visualiser, _, cx| {
-            if !visualiser.covered {
-                cx.notify();
-            }
-        });
-        let coverage = cx.observe(&feeds.hypr, |visualiser: &mut Visualiser, hypr, cx| {
-            let covered = hypr.read(cx).value.fullscreen.contains(&visualiser.output);
-            if covered != visualiser.covered {
-                visualiser.covered = covered;
-                cx.notify();
-            }
-        });
-        let covered = feeds.hypr.read(cx).value.fullscreen.contains(&output);
-        let style = feeds.settings.read(cx).value.layout.visualiser;
-        let watch = cx.observe(&feeds.settings, |view: &mut Visualiser, settings, cx| {
-            let style = settings.read(cx).value.layout.visualiser;
-            if view.style != style {
-                view.style = style;
-                cx.notify();
-            }
-        });
-        cx.on_release(move |_, _| drop((audio, coverage, watch, layout))).detach();
-        Visualiser { space, spectrum: feeds.spectrum.clone(), output, covered, style }
+        cx.on_release(move |_, _| drop(layout)).detach();
+        let style = watch_value(cx, &feeds.settings, |feed| feed.value.layout.visualiser, |view| &mut view.style);
+        // Keep only the bands that paint can use. Reading the source in
+        // paint would invalidate this window even for an identical frame.
+        let frame = watch_value(cx, &feeds.spectrum, |feed| {
+            feed.value.live.then_some(feed.value.bars)
+        }, |view| &mut view.frame);
+        Visualiser { space, frame, style }
     }
+}
+
+fn in_view(state: &hypr::State) -> bool {
+    // Compositors without output names give us no evidence of coverage.
+    state.outputs.is_empty() || state.outputs.iter().any(|output| !state.fullscreen.contains(output))
 }
 
 /// Keeps the spectrum recorded only while some bar that shows it can be
@@ -105,42 +90,44 @@ pub fn keep_wanted(cx: &mut App, feeds: &Feeds) {
         let layout = &feeds.settings.read(cx).value.layout;
         feeds.spectrum_wanted.set_fps(layout.visualiser.fps);
         let shown = layout.entries.iter().any(|entry| entry == "visualiser");
-        let hypr = &feeds.hypr.read(cx).value;
-        // No names at all is a compositor that does not say, which is no
-        // reason to think the bar hidden.
-        let in_view = hypr.outputs.is_empty() || hypr.outputs.iter().any(|output| !hypr.fullscreen.contains(output));
-        feeds.spectrum_wanted.set(shown && in_view && !lock::is_locked(cx));
+        feeds.spectrum_wanted.set(shown && in_view(&feeds.hypr.read(cx).value) && !lock::is_locked(cx));
     }
 
     follow(feeds, cx);
     let watched = feeds.clone();
     cx.observe(&feeds.settings, move |_, cx| follow(&watched, cx)).detach();
     let watched = feeds.clone();
-    cx.observe(&feeds.hypr, move |_, cx| follow(&watched, cx)).detach();
+    // A window title change should not touch the recorder's atomics.
+    let mut visible = in_view(&feeds.hypr.read(cx).value);
+    cx.observe(&feeds.hypr, move |hypr, cx| {
+        let next = in_view(&hypr.read(cx).value);
+        if next != visible {
+            visible = next;
+            follow(&watched, cx);
+        }
+    }).detach();
     let watched = feeds.clone();
-    lock::observe(cx, move |cx| follow(&watched, cx));
+    lock::observe(cx, move |cx| follow(&watched, cx)).detach();
 }
 
 impl Render for Visualiser {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let spectrum = self.spectrum.clone();
+        let frame = self.frame;
         let space = self.space.clone();
         let style = self.style;
-        let covered = self.covered;
         rsx! {
             <canvas
                 class="size-full"
                 prepaint={|_, _, _| ()}
-                paint={move |bounds, _, window, cx| {
-                    let frame = &spectrum.read(cx).value;
-                    if frame.live && !covered {
+                paint={move |bounds, _, window, _| {
+                    if let Some(bars) = &frame {
                         if let Some(area) = space.available().filter(|_| !style.full_width) {
-                            paint(&frame.bars, style, area, window);
+                            paint(bars, style, area, window);
                         } else {
                             // If no spacer fits, use the whole pill. Protect
                             // the contrast of labels sitting above the sound.
                             let dim = Style { opacity: style.opacity / 2, full_width: true, ..style };
-                            paint(&frame.bars, dim, bounds, window);
+                            paint(bars, dim, bounds, window);
                         }
                     }
                 }}
@@ -212,24 +199,32 @@ fn paint(bands: &Bands, style: Style, bounds: Bounds<Pixels>, window: &mut Windo
     let y = bounds.origin.y + px(height * 0.5);
     let max = (height - 4.) * f32::from(style.height) / 100.;
     let alpha = f32::from(style.opacity) / 100.;
-    let (tip, base) = colours(style);
-    let side = style.density.min((width / 5.) as usize).max(2);
-    let count = side * 2 - 1;
-    let at = |i: usize| {
-        let distance = i.abs_diff(side - 1);
-        let sample = level(bands, distance, side);
-        // Soften the ends without discarding the outer treble bands.
-        let edge = (side - distance) as f32 / (side as f32 * 0.10);
-        sample * edge.min(1.)
-    };
-
-    let floor = if style.full_width { y + px(height * 0.5 - 2.) } else { y + px(max * 0.5) };
-    if matches!(style.mode, VisualMode::Wave | VisualMode::Ribbon) {
-        let ribbon = style.mode == VisualMode::Ribbon;
-        let strength = f32::from(*bands.iter().max().unwrap()) / 255.;
-        if strength * max < 0.5 {
+    let wave = matches!(style.mode, VisualMode::Wave | VisualMode::Ribbon);
+    let strength = if wave {
+        let peak = f32::from(*bands.iter().max().unwrap()) / 255.;
+        if peak * max < 0.5 {
             return;
         }
+        peak
+    } else {
+        0.
+    };
+    let (tip, base) = colours(style);
+    // Each half uses the same samples. Wave and ribbon trace both edges,
+    // so the old per-vertex calculation repeated the interpolation up to
+    // four times. Density is bounded by the settings reader.
+    let mut samples = [0.; 120];
+    let side = style.density.min((width / 5.) as usize).clamp(2, samples.len());
+    let count = side * 2 - 1;
+    for (distance, value) in samples[..side].iter_mut().enumerate() {
+        let edge = (side - distance) as f32 / (side as f32 * 0.10);
+        *value = level(bands, distance, side) * edge.min(1.);
+    }
+    let at = |i: usize| samples[i.abs_diff(side - 1)];
+
+    let floor = if style.full_width { y + px(height * 0.5 - 2.) } else { y + px(max * 0.5) };
+    if wave {
+        let ribbon = style.mode == VisualMode::Ribbon;
         let centre = if ribbon { y } else { floor };
         let scale = if ribbon { max * 0.5 } else { max };
         let step = width / (count - 1) as f32;
@@ -334,6 +329,21 @@ fn paint(bands: &Bands, style: Style, bounds: Bounds<Pixels>, window: &mut Windo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_last_covered_output_stops_shared_capture() {
+        let mut state = hypr::State::default();
+        assert!(in_view(&state));
+        state.outputs = vec!["eDP-1".into(), "DP-2".into()];
+        state.fullscreen.push("eDP-1".into());
+        assert!(in_view(&state));
+        state.fullscreen.push("DP-2".into());
+        assert!(!in_view(&state));
+        state.fullscreen.remove(0);
+        assert!(in_view(&state));
+        state.outputs.remove(0);
+        assert!(!in_view(&state));
+    }
 
     #[test]
     fn adjacent_spacers_form_one_region_and_never_cross_a_control() {

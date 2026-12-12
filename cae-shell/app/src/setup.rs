@@ -14,31 +14,26 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use cae_core::checkup::{self, Dismissed, Fix};
+use cae_core::checkup::{self, Dismissed};
 use cae_core::{config, tell};
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, Global, IntoElement, KeyBinding, Render,
-    SharedString, Size, Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, actions, div, layer_shell::*, point, prelude::*, px,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, Global, IntoElement, KeyBinding, Render,
+    SharedString, Styled, Window, WindowHandle, actions, div, layer_shell::KeyboardInteractivity, prelude::*, px,
 };
 
 use crate::ours;
 use crate::theme;
 use crate::ui::controls::chip;
 use crate::ui::glyph::glyph;
-use crate::ui::screen::{self, STRETCH};
-use crate::ui::{rsx, settings};
+use crate::ui::{rsx, screen, settings, surface};
 
 actions!(setup, [Later]);
-
-const NAMESPACE: &str = "caelestia-panel";
 
 /// The same piece the settings page answers for: one shell looks over the
 /// machine, and it is the one that says so.
 const PIECE: &str = "scan";
 
-/// Long enough after startup that the desktop is up and nothing is competing
-/// for the disk. The scan itself takes the better part of a minute.
+/// Give the desktop time to start before checking for missing components.
 const FIRST_LOOK: Duration = Duration::from_secs(20);
 
 pub fn bind_keys(cx: &mut App) {
@@ -46,22 +41,19 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// What one look found that is worth interrupting somebody over.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct Missing {
     packages: Vec<String>,
     /// The privileged halves, by the directory they install from.
     halves: Vec<String>,
     /// What version each half is at, kept from the look that found them:
-    /// waving one away is waving away *that* version, and looking again to
-    /// find out which takes the better part of a minute.
+    /// waving one away is waving away *that* version.
     versions: HashMap<String, checkup::Version>,
-    /// The one press that mends all of it.
-    fix: Option<Fix>,
 }
 
 impl Missing {
     fn anything(&self) -> bool {
-        self.fix.is_some()
+        !self.packages.is_empty() || !self.halves.is_empty()
     }
 
     /// Looks over the machine and keeps only what has not already been
@@ -71,8 +63,7 @@ impl Missing {
         let waved = Dismissed::read();
         let packages = waved.fresh_packages(&report.missing_packages());
         let halves = waved.fresh_halves(&report.outdated_halves(), &report.halves);
-        let fix = checkup::everything(&packages, &halves, &cae_core::about::checkout());
-        Missing { packages, halves, versions: report.halves, fix }
+        Missing { packages, halves, versions: report.halves }
     }
 
     /// What it amounts to, in a line.
@@ -99,7 +90,7 @@ impl Global for Shared {}
 
 /// A settings file that will not parse reads as nothing, and everything in
 /// it goes silently back to its default. That is worth one line, at once,
-/// rather than at the end of a scan a minute later.
+/// before the delayed setup prompt.
 fn complain_about_the_settings() {
     for file in [config::File::Shell, config::File::Prefs] {
         if let Some(why) = config::complaint(file) {
@@ -115,7 +106,7 @@ pub fn keep(cx: &mut App) {
     cx.background_spawn(async { complain_about_the_settings() }).detach();
     cx.spawn(async move |cx| {
         cx.background_executor().timer(FIRST_LOOK).await;
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             ours::when_known(PIECE, cx, |ours, cx| {
                 if ours {
                     look(checkup::Pace::Unasked, cx);
@@ -133,7 +124,7 @@ pub fn look(pace: checkup::Pace, cx: &mut App) {
         if !missing.anything() {
             return;
         }
-        let _ = cx.update(|cx| show(missing, cx));
+        cx.update(|cx| show(missing, cx));
     })
     .detach();
 }
@@ -144,23 +135,8 @@ fn show(missing: Missing, cx: &mut App) {
         if let Some(open) = looking.open.take() {
             let _ = open.update(cx, |_, window, _| window.remove_window());
         }
-        let display = screen::focused_display(cx).or_else(|| screen::outputs(cx).first().map(|(_, display)| *display));
-        let options = WindowOptions {
-            titlebar: None,
-            display_id: display,
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), Size::new(STRETCH, STRETCH)))),
-            app_id: Some(NAMESPACE.to_string()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: NAMESPACE.to_string(),
-                layer: Layer::Overlay,
-                anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-                exclusive_zone: Some(px(-1.)),
-                keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                ..Default::default()
-            }),
-            ..crate::ui::surface::options()
-        };
+        let display = screen::focused_or_first(cx);
+        let options = surface::panel(display, KeyboardInteractivity::OnDemand);
         let opened = cx.open_window(options, move |window, cx| cx.new(|cx| Prompt::new(missing, window, cx)));
         looking.open = opened.map_err(|error| eprintln!("cae: cannot say what the machine is missing: {error}")).ok();
     });
@@ -181,7 +157,7 @@ impl Prompt {
     /// Not now. What was found is written down, so the same thing stays
     /// quiet until it changes.
     fn later(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let missing = self.missing.clone();
+        let missing = std::mem::take(&mut self.missing);
         cx.background_spawn(async move {
             Dismissed::read().wave_away(&missing.packages, &missing.halves, &missing.versions);
         })
@@ -189,17 +165,11 @@ impl Prompt {
         self.away(window, cx);
     }
 
-    /// Hands the fix to the System scan page, which is where its exact
-    /// commands are read and its output is watched. One thing describes a
-    /// fix and one thing runs it.
+    /// The scan page checks which of these items still need work before
+    /// building a command. The machine may have changed since this prompt.
     fn show_me(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(fix) = self.missing.fix.clone() {
-            let what = "Install and update what the machine is missing";
-            cx.defer(move |cx| {
-                settings::hand_over(what, fix, cx);
-                settings::open(Some("scan"), cx);
-            });
-        }
+        let Missing { packages, halves, .. } = std::mem::take(&mut self.missing);
+        cx.defer(move |cx| settings::hand_over(packages, halves, cx));
         self.away(window, cx);
     }
 
@@ -230,7 +200,7 @@ fn wanted(symbol: &'static str, name: String) -> impl IntoElement {
 
 impl Render for Prompt {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let missing = self.missing.clone();
+        let missing = &self.missing;
         rsx! {
             <div
                 id="setup"
@@ -266,7 +236,7 @@ impl Render for Prompt {
                         {for package in missing.packages.iter().cloned() {
                             {wanted("inventory_2", package)}
                         }}
-                        {for half in missing.halves.iter().cloned() {
+                        {for half in &missing.halves {
                             {wanted("shield_person", format!("{half} — a newer privileged half is in the checkout"))}
                         }}
                     </div>

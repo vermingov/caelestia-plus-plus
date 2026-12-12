@@ -178,28 +178,29 @@ def _ppid(pid: int) -> int:
         return 0
 
 
-def _net_socket_inodes() -> set[str]:
-    inodes = set()
-    for fam in ("tcp", "tcp6", "udp", "udp6"):
-        try:
-            for line in Path(f"/proc/net/{fam}").read_text().splitlines()[1:]:
-                f = line.split()
-                if len(f) >= 10:
-                    inodes.add(f[9])
-        except OSError:
-            continue
-    return inodes
-
-
-def _stdio_on_network_socket(pid: int, net_inodes: set[str]) -> bool:
-    """True if fd 0/1/2 of pid is a network (not unix/pipe) socket."""
+def _stdio_on_network_socket(pid: int) -> bool:
+    """Check the network tables only if a standard descriptor is a socket."""
+    sockets = set()
     for fd in (0, 1, 2):
         try:
             link = os.readlink(f"/proc/{pid}/fd/{fd}")
         except OSError:
             continue
-        if link.startswith("socket:[") and link[8:-1] in net_inodes:
-            return True
+        if link.startswith("socket:["):
+            sockets.add(link[8:-1])
+    if not sockets:
+        return False
+
+    for fam in ("tcp", "tcp6", "udp", "udp6"):
+        try:
+            with Path(f"/proc/net/{fam}").open() as table:
+                next(table, None)
+                for line in table:
+                    fields = line.split()
+                    if len(fields) >= 10 and fields[9] in sockets:
+                        return True
+        except OSError:
+            continue
     return False
 
 
@@ -310,7 +311,7 @@ class Redguard:
             kind, detail = "foreign-exec", "runs from a deleted/anonymous executable (in-memory payload)"
         elif _in_scratch(exe):
             kind, detail = "foreign-exec", f"executable lives in a world-writable scratch dir: {exe}"
-        elif is_interp and _stdio_on_network_socket(pid, _net_socket_inodes()):
+        elif is_interp and _stdio_on_network_socket(pid):
             kind, detail = "reverse-shell", "an interpreter with its input/output wired to a network socket"
         else:
             return None

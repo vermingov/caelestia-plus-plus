@@ -14,6 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::files::Pending;
 use crate::difflib;
 use crate::jsonval::{self, Value};
 
@@ -386,17 +387,24 @@ pub fn run(args: &[String]) -> i32 {
                 reformat = true;
                 config
             }
-            Err(_) => return move_aside(&config_path, repair, &format!("not valid JSON: {strict}"), &strict),
+            Err(_) => {
+                if repair {
+                    return move_aside(
+                        &config_path,
+                        &format!("not repairable as JSON ({strict})"),
+                        " — the shell regenerates defaults",
+                    );
+                }
+                println!("issue|fail|not valid JSON: {strict}|move the file aside (a .broken.bak copy stays) and let the shell regenerate defaults");
+                return 0;
+            }
         },
     };
 
     if !matches!(config, Value::Obj(_)) {
         let what = config.type_name();
         if repair {
-            let aside = backup_path(&config_path, "broken.bak");
-            let _ = std::fs::rename(&config_path, &aside);
-            println!("top level is {what}, not an object; moved to {}", file_name(&aside));
-            return 0;
+            return move_aside(&config_path, &format!("top level is {what}, not an object"), "");
         }
         println!("issue|fail|top level is {what}, the shell needs an object|move the file aside and regenerate defaults");
         return 0;
@@ -440,36 +448,46 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     }
     println!("original kept as {}", file_name(&kept));
-    for (_, problem, action) in &found {
-        println!("fixed: {problem} -> {action}");
-    }
-    if let Err(e) = std::fs::write(&config_path, config.dump_indented(2) + "\n") {
+    let repaired = config.dump_indented(2) + "\n";
+    if let Err(e) = Pending::prepare(&config_path, repaired.as_bytes()).and_then(Pending::publish) {
         eprintln!("config-doctor: cannot write the repaired config: {e}");
         return 1;
+    }
+    for (_, problem, action) in &found {
+        println!("fixed: {problem} -> {action}");
     }
     println!("wrote repaired {} ({} fixes)", file_name(&config_path), found.len());
     0
 }
 
-/// A file that is not JSON at all cannot be repaired in place; it goes aside
-/// so the shell writes itself a fresh default.
-fn move_aside(path: &Path, repair: bool, _problem: &str, strict: &str) -> i32 {
-    if repair {
-        let aside = backup_path(path, "broken.bak");
-        let _ = std::fs::rename(path, &aside);
-        println!(
-            "not repairable as JSON ({strict}); moved to {} — the shell regenerates defaults",
-            file_name(&aside)
-        );
-        return 0;
+/// Preserve an unusable config before the shell regenerates defaults.
+fn move_aside(path: &Path, problem: &str, note: &str) -> i32 {
+    let aside = backup_path(path, "broken.bak");
+    if let Err(e) = std::fs::rename(path, &aside) {
+        eprintln!("config-doctor: cannot move {} aside: {e}", path.display());
+        return 1;
     }
-    println!("issue|fail|not valid JSON: {strict}|move the file aside (a .broken.bak copy stays) and let the shell regenerate defaults");
+    println!("{problem}; moved to {}{note}", file_name(&aside));
     0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_aside_fails_if_the_source_disappeared() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("cae-doctor-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let config = dir.join("shell.json");
+        std::fs::write(&config, "[]")?;
+        assert_eq!(move_aside(&config, "array", ""), 0);
+        assert_eq!(move_aside(&config, "array", ""), 1);
+        let backup = dir.join("shell.json.broken.bak");
+        assert_eq!(std::fs::read(&backup)?, b"[]");
+        std::fs::remove_file(backup)?;
+        std::fs::remove_dir(dir)
+    }
 
     #[test]
     fn coercion_only_happens_when_there_is_one_answer() {

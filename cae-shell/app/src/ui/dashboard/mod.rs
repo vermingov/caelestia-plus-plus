@@ -5,8 +5,8 @@
 //! near it. The bar reserves its own height, so anchoring to the top puts
 //! this immediately beneath it without either knowing the other's numbers.
 //!
-//! Like everything else here it is a window only while it is up. What is
-//! always there is a strip two pixels tall under the bar, which is how
+//! Like everything else here it is a window only while it is up. When enabled,
+//! it keeps a strip two pixels tall under the bar, which is how
 //! reaching for it is heard; between uses the dashboard is that strip and the
 //! last forecast.
 
@@ -19,17 +19,17 @@ mod weather;
 
 use std::collections::HashMap;
 
-use cae_core::{config, hypr, services};
+use cae_core::{config, services};
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, Entity, Global, IntoElement, Render, Size,
-    Styled, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
-    canvas, div, layer_shell::*, point, prelude::*, px,
+    AnyWindowHandle, App, AppContext, Context, DisplayId, Entity, Global, Size,
+    WindowHandle, WindowOptions, layer_shell::Anchor, px,
+    Bounds, point,
 };
 
 use crate::feeds::Feeds;
 use crate::ours;
 use crate::ui::screen::{self, Screens};
-use crate::ui::{Ask, rsx};
+use crate::ui::{Ask, drawer::{self, Edge}, surface};
 use forecast::Forecast;
 use pane::Pane;
 
@@ -50,7 +50,7 @@ const BAR: gpui::Pixels = px(50.);
 /// The strip under the middle of the bar that opens it: wide enough to be
 /// reached for without aiming, and thin enough to cost the window below it
 /// nothing but its top row of pixels. Its surface carries the bar's height
-/// above that strip, which nothing is drawn in and which `reach` hands back
+/// above that strip, which nothing is drawn in and which the input region hands back
 /// to whatever is underneath.
 const EDGE: Size<gpui::Pixels> = Size { width: px(420.), height: px(50. + 2.) };
 
@@ -95,24 +95,12 @@ impl Tab {
     const ALL: [Tab; 4] = [Tab::Home, Tab::Media, Tab::Performance, Tab::Weather];
 }
 
-/// What the settings say about the dashboard, read when it matters: when the
-/// edge is reached for, and when the pane opens.
-struct Settings {
-    enabled: bool,
-    on_hover: bool,
-    tabs: Vec<Tab>,
-}
-
-impl Settings {
-    fn read() -> Settings {
-        let shell = config::read(config::File::Shell);
-        let flag = |path: &str| config::lookup(&shell, path).and_then(serde_json::Value::as_bool).unwrap_or(true);
-        Settings {
-            enabled: flag("dashboard.enabled"),
-            on_hover: flag("dashboard.showOnHover"),
-            tabs: Tab::ALL.into_iter().filter(|tab| flag(tab.shown_by())).collect(),
-        }
-    }
+/// The edge and the key show the same tabs, but a key still works when
+/// opening on hover is turned off.
+fn tabs(shell: &serde_json::Value, by_hover: bool) -> impl Iterator<Item = Tab> {
+    let enabled = config::flag(shell, "dashboard.enabled", true)
+        && (!by_hover || config::flag(shell, "dashboard.showOnHover", true));
+    Tab::ALL.into_iter().filter(move |tab| enabled && config::flag(shell, tab.shown_by(), true))
 }
 
 pub struct Dashboards {
@@ -144,157 +132,72 @@ pub fn ask(ask: Ask, cx: &mut App) {
 /// Keeps the edge that opens it on every output for the life of the shell.
 pub fn keep_on_every_output(cx: &mut App, screens: &Entity<Screens>, feeds: &Feeds) {
     let dashboards = cx.new(|cx| {
-        cx.observe(screens, |dashboards: &mut Dashboards, _, cx| dashboards.edges(cx)).detach();
         Dashboards { feeds: feeds.clone(), forecast: cx.new(|_| Forecast::default()), open: None, edges: HashMap::new(), tab: Tab::Home }
     });
-    dashboards.update(cx, |dashboards, cx| dashboards.edges(cx));
+    surface::watch_edges(PIECE, screens, feeds, &dashboards, Dashboards::edges, cx);
     cx.set_global(Shared(dashboards));
 }
 
 fn surface(display: Option<DisplayId>, size: Size<gpui::Pixels>) -> WindowOptions {
-    WindowOptions {
-        titlebar: None,
-        focus: false,
-        display_id: display,
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size))),
-        app_id: Some(NAMESPACE.to_string()),
-        window_background: WindowBackgroundAppearance::Transparent,
-        kind: WindowKind::LayerShell(LayerShellOptions {
-            namespace: NAMESPACE.to_string(),
-            layer: Layer::Overlay,
-            // The top, and neither side: anchored on one axis only, the
-            // compositor centres it on the other.
-            anchor: Anchor::TOP,
-            // Placed at the very top and stepping over the bar itself. -1 is
-            // "ignore every exclusive zone", which is the only placement both
-            // compositors agree on; the height of the bar is then a number
-            // this module holds rather than one it hopes for.
-            exclusive_zone: Some(px(-1.)),
-            // Never the keyboard: it opens because the pointer came near,
-            // over whatever was being typed into.
-            keyboard_interactivity: KeyboardInteractivity::None,
-            ..Default::default()
-        }),
-        ..crate::ui::surface::options()
-    }
+    surface::overlay(NAMESPACE, display, size, Anchor::TOP, Some(px(-1.)))
 }
 
 impl Dashboards {
-    /// An edge on every output there is, and none on one that has gone.
     fn edges(&mut self, cx: &mut Context<Self>) {
-        let outputs = screen::outputs(cx);
-        // Quickshell has a dashboard that rises out of the same corner, and
-        // one started before it knew to stand down still draws it.
-        if !ours::is_ours(PIECE, cx) {
-            let this = cx.weak_entity();
-            return ours::once_ours(PIECE, cx, move |cx| drop(this.update(cx, |this, cx| this.edges(cx))));
-        }
-        self.edges.retain(|display, edge| {
-            let stays = outputs.iter().any(|(_, wanted)| wanted == display);
-            if !stays {
-                let _ = edge.update(cx, |_, window, _| window.remove_window());
-            }
-            stays
+        let owner = cx.weak_entity();
+        // The dashboard steps over the bar. Let clicks through that band,
+        // especially when a fullscreen application covers the bar.
+        let input = Some(Bounds::new(point(px(0.), BAR), Size::new(EDGE.width, EDGE.height - BAR)));
+        let enabled = tabs(self.feeds.shell(cx), true).next().is_some();
+        surface::edges(&mut self.edges, enabled, cx, |display| {
+            let owner = owner.clone();
+            let edge = Edge::new(input, move |cx| {
+                let _ = owner.update(cx, |owner, cx| owner.answer(Ask::Show, Some(display), true, cx));
+            });
+            (surface(Some(display), EDGE), edge)
         });
-
-        let dashboards = cx.weak_entity();
-        for (name, display) in &outputs {
-            if self.edges.contains_key(display) {
-                continue;
-            }
-            let (dashboards, display) = (dashboards.clone(), *display);
-            match cx.open_window(surface(Some(display), EDGE), move |_, cx| cx.new(|_| Edge { dashboards, display })) {
-                Ok(edge) => drop(self.edges.insert(display, edge.into())),
-                Err(error) => eprintln!("cae: cannot open the dashboard's edge on {name}: {error}"),
-            }
-        }
     }
 
     /// `display` is where the pointer reached for it, for an ask that came
     /// from an edge; a key does not say where it was pressed.
     fn answer(&mut self, ask: Ask, display: Option<DisplayId>, by_hover: bool, cx: &mut Context<Self>) {
-        match (ask, self.open.take()) {
-            (Ask::Show, Some(pane)) => self.open = Some(pane),
-            (Ask::Show | Ask::Toggle, None) => self.open = self.show(display, by_hover, cx),
-            (Ask::Hide | Ask::Toggle, Some(pane)) => {
-                let _ = pane.update(cx, |pane, window, cx| pane.leave(window, cx));
-            }
-            (Ask::Hide, None) => {}
-        }
+        self.open = drawer::answer(ask, self.open.take(), cx, |cx| self.show(display, by_hover, cx), Pane::leave);
     }
 
     fn show(&mut self, display: Option<DisplayId>, by_hover: bool, cx: &mut Context<Self>) -> Option<WindowHandle<Pane>> {
-        let settings = Settings::read();
-        if !settings.enabled || settings.tabs.is_empty() || (by_hover && !settings.on_hover) {
-            return None;
-        }
-        let tab = if settings.tabs.contains(&self.tab) { self.tab } else { settings.tabs[0] };
+        let tabs: Vec<_> = tabs(self.feeds.shell(cx), by_hover).collect();
+        let first = *tabs.first()?;
+        let tab = if tabs.contains(&self.tab) { self.tab } else { first };
         // Where the person is looking, or where no compositor says, the
         // first screen there is: never left to the compositor to choose.
-        let display = display.or_else(|| screen::focused_display(cx)).or_else(|| screen::outputs(cx).first().map(|(_, display)| *display));
+        let display = display.or_else(|| screen::focused_or_first(cx));
         let (feeds, forecast, dashboards) = (self.feeds.clone(), self.forecast.clone(), cx.weak_entity());
 
         let opened = cx.open_window(surface(display, pane::SURFACE), move |window, cx| {
-            cx.new(|cx| Pane::new(settings.tabs, tab, by_hover, &feeds, forecast, dashboards, window, cx))
+            cx.new(|cx| Pane::new(tabs, tab, by_hover, &feeds, forecast, dashboards, window, cx))
         });
         opened.map_err(|error| eprintln!("cae: cannot open the dashboard: {error}")).ok()
     }
-
-    /// The pane has taken itself down, and says which page it was on.
-    fn gone(&mut self, tab: Tab) {
-        (self.open, self.tab) = (None, tab);
-    }
 }
 
-/// The strip along the foot of one screen.
-struct Edge {
-    dashboards: WeakEntity<Dashboards>,
-    display: DisplayId,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-/// Tells the compositor that the edge is the strip and nothing else.
-///
-/// The surface stands the bar's height taller than the strip, to put the
-/// strip under the bar without asking the compositor where the bar ends. A
-/// surface takes the pointer everywhere by default, so that height is a band
-/// of the screen that swallows clicks. Under the bar nobody notices, because
-/// the bar is there to be clicked. Over a fullscreen window it is the top of
-/// somebody's game: the bar is on the top layer and Hyprland stops offering
-/// it the pointer, this is on the overlay layer and it does not, and the
-/// clicks land on a surface that has been drawing nothing for as long as the
-/// game has been up.
-fn reach(window: &Window) {
-    window.set_input_region(Some(&[Bounds::new(point(px(0.), BAR), Size::new(EDGE.width, EDGE.height - BAR))]));
-}
-
-impl Render for Edge {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let (dashboards, display) = (self.dashboards.clone(), self.display);
-        rsx! {
-            <div
-                id="edge"
-                class="absolute w-full"
-                top={BAR}
-                bottom={px(0.)}
-                // Any movement in it, rather than arriving in it: a window is
-                // born believing the pointer is at its corner, which for one
-                // this thin is inside it.
-                onMouseMove={move |_: &gpui::MouseMoveEvent, _: &mut Window, cx: &mut App| {
-                    let dashboards = dashboards.clone();
-                    // Not over a fullscreen window: the foot of a game is
-                    // part of the game. Asked of the compositor away from the
-                    // thread that draws.
-                    cx.spawn(async move |cx| {
-                        if cx.background_spawn(async { hypr::fullscreen_focused() }).await {
-                            return;
-                        }
-                        let _ = dashboards.update(cx, |dashboards, cx| dashboards.answer(Ask::Show, Some(display), true, cx));
-                    })
-                    .detach();
-                }}
-            >
-                <canvas class="absolute size-full" prepaint={|_, window: &mut Window, _: &mut App| reach(window)} paint={|_, _, _, _| ()} />
-            </div>
+    #[test]
+    fn disabled_edges_leave_keyboard_navigation_intact() {
+        let mut shell = json!({"dashboard": {"showOnHover": false, "showDashboard": false}});
+        assert_eq!(tabs(&shell, true).next(), None);
+        assert_eq!(tabs(&shell, false).next(), Some(Tab::Media));
+        shell["dashboard"]["enabled"] = json!(false);
+        assert_eq!(tabs(&shell, false).next(), None);
+        shell = json!({});
+        assert!(tabs(&shell, true).eq(Tab::ALL));
+        for tab in Tab::ALL {
+            config::put(&mut shell, tab.shown_by(), json!(false));
         }
+        assert_eq!(tabs(&shell, true).next(), None);
+        assert_eq!(tabs(&shell, false).next(), None);
     }
 }

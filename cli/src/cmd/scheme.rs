@@ -1,12 +1,5 @@
-//! `caelestia scheme get` and `caelestia scheme list` — the two the launcher
-//! calls every time its scheme picker opens.
-//!
-//! Both are file reads dressed up as a command, and both were costing an
-//! interpreter start plus a walk of every scheme on disk: 142 ms warm, 414 ms
-//! cold, twice, before the picker could draw anything.
-//!
-//! `scheme set` is not here. Changing a scheme regenerates colours through
-//! the Material pipeline, which still lives in the Python CLI.
+//! Scheme picker commands. Listing reads files from disk. Setting a scheme
+//! can also regenerate its palette and apply it to other applications.
 
 use redcommon::json::Json;
 
@@ -73,21 +66,7 @@ pub fn list(args: &ListArgs) -> i32 {
     // With more than one list asked for, each gets a label so the output is
     // still readable; with one, it is a plain list callers can split.
     let labelled = args.count() > 1;
-    let sections: [(bool, &str, Vec<String>); 4] = [
-        (args.names, "Names:", scheme::names()),
-        (args.flavours, "Flavours:", current_flavours()),
-        (args.modes, "Modes:", current_modes()),
-        (
-            args.variants,
-            "Variants:",
-            scheme::VARIANTS.iter().map(|v| v.to_string()).collect(),
-        ),
-    ];
-
-    for (wanted, label, values) in sections {
-        if !wanted {
-            continue;
-        }
+    let print = |label: &str, values: Vec<String>| {
         if labelled {
             println!("{label} {}", values.join(" "));
         } else {
@@ -95,6 +74,21 @@ pub fn list(args: &ListArgs) -> i32 {
                 println!("{value}");
             }
         }
+    };
+    if args.names {
+        print("Names:", scheme::names());
+    }
+    if args.flavours || args.modes {
+        let current = scheme::current();
+        if args.flavours {
+            print("Flavours:", current.as_ref().map(|c| scheme::flavours(&c.name)).unwrap_or_default());
+        }
+        if args.modes {
+            print("Modes:", current.map(|c| scheme::modes(&c.name, &c.flavour)).unwrap_or_default());
+        }
+    }
+    if args.variants {
+        print("Variants:", scheme::VARIANTS.map(String::from).into());
     }
     0
 }
@@ -109,20 +103,6 @@ fn list_everything() -> i32 {
             0
         }
         _ => crate::hand_over(&["scheme".to_string(), "list".to_string()]),
-    }
-}
-
-fn current_flavours() -> Vec<String> {
-    match scheme::current() {
-        Some(current) => scheme::flavours(&current.name),
-        None => Vec::new(),
-    }
-}
-
-fn current_modes() -> Vec<String> {
-    match scheme::current() {
-        Some(current) => scheme::modes(&current.name, &current.flavour),
-        None => Vec::new(),
     }
 }
 
@@ -152,37 +132,32 @@ pub fn set(args: &SetArgs) -> i32 {
         return 0;
     }
 
-    let mut scheme = match scheme::Scheme::load() {
-        Ok(scheme) => scheme,
-        Err(e) => return fail(&e, args.notify, "Unable to set scheme"),
-    };
-
-    let outcome = if args.random {
-        scheme.set_random()
-    } else {
-        // Name first: it decides which flavours and modes are even valid.
-        [
-            (args.name.as_deref(), 0),
-            (args.flavour.as_deref(), 1),
-            (args.mode.as_deref(), 2),
-            (args.variant.as_deref(), 3),
-        ]
-        .into_iter()
-        .filter_map(|(value, which)| value.map(|v| (v, which)))
-        .try_for_each(|(value, which)| match which {
-            0 => scheme.set_name(value),
-            1 => scheme.set_flavour(value),
-            2 => scheme.set_mode(value),
-            _ => scheme.set_variant(value),
-        })
-    };
-
-    if let Err(e) = outcome {
-        return fail(&e, args.notify, "Unable to set scheme");
+    match crate::theme::change(|| selected(args)) {
+        Ok(_) => 0,
+        Err(e) => fail(&e, args.notify, "Unable to set scheme"),
     }
+}
 
-    crate::theme::apply_colours(&scheme.colours, &scheme.mode);
-    0
+/// Publish only the final selection. The shell watches scheme.json.
+fn selected(args: &SetArgs) -> Result<scheme::Scheme, String> {
+    let (mut scheme, fresh) = scheme::Scheme::read_or_default()?;
+    let changed = if args.random {
+        scheme.set_random()?;
+        true
+    } else {
+        scheme.select(
+            args.name.as_deref(),
+            args.flavour.as_deref(),
+            args.mode.as_deref(),
+            args.variant.as_deref(),
+        )?
+    };
+    if changed {
+        scheme.update_colours()?;
+    } else if fresh {
+        scheme.save()?;
+    }
+    Ok(scheme)
 }
 
 fn fail(message: &str, notify: bool, title: &str) -> i32 {

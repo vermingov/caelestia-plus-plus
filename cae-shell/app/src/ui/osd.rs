@@ -6,16 +6,14 @@
 //! can also be dragged. Between changes it is a strip two pixels wide, which
 //! is how reaching for that edge is heard.
 
-use std::cell::Cell;
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::time::Duration;
 
 use cae_core::{config, hypr, levels, system, volume};
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, DispatchPhase, DisplayId, Entity, FontWeight, Global, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollWheelEvent, Size, Styled, Task, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div, layer_shell::*, point, prelude::*, px,
+    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, Entity, FontWeight, Global, IntoElement,
+    MouseMoveEvent, Pixels, Render, ScrollWheelEvent, Size, Styled, Task, WeakEntity, Window,
+    WindowHandle, WindowOptions, canvas, div, layer_shell::Anchor, point, prelude::*, px,
     relative,
 };
 
@@ -26,7 +24,8 @@ use crate::ours;
 use crate::theme;
 use crate::ui::glyph::glyph;
 use crate::ui::screen::{self, Screens};
-use crate::ui::{Ask, pointer, rsx};
+use crate::ui::slider::Slide;
+use crate::ui::{Ask, pointer, rsx, surface};
 
 const PIECE: &str = "osd";
 const NAMESPACE: &str = "caelestia-panel";
@@ -66,16 +65,15 @@ struct Settings {
 }
 
 impl Settings {
-    fn read() -> Settings {
-        let shell = config::read(config::File::Shell);
-        let flag = |path: &str, otherwise: bool| config::lookup(&shell, path).and_then(serde_json::Value::as_bool).unwrap_or(otherwise);
-        let number = |path: &str, otherwise: f64| config::lookup(&shell, path).and_then(serde_json::Value::as_f64).unwrap_or(otherwise);
+    fn from_shell(shell: &serde_json::Value) -> Settings {
+        let flag = |path, otherwise| config::flag(shell, path, otherwise);
+        let number = |path: &str, otherwise: f64| config::lookup(shell, path).and_then(serde_json::Value::as_f64).unwrap_or(otherwise);
         Settings {
             enabled: flag("osd.enabled", true),
             stays: Duration::from_millis(number("osd.hideDelay", 2000.).clamp(300., 20_000.) as u64),
             brightness: flag("osd.enableBrightness", true),
             microphone: flag("osd.enableMicrophone", false),
-            loudest: levels::Steps::said_by(&shell).loudest,
+            loudest: levels::Steps::said_by(shell).loudest,
             over_fullscreen: flag("general.showOverFullscreen", false),
         }
     }
@@ -154,61 +152,23 @@ pub fn ask(ask: Ask, cx: &mut App) {
 pub fn keep_on_every_output(cx: &mut App, screens: &Entity<Screens>, feeds: &Feeds) {
     let osds = cx.new(|cx| {
         cx.observe(&feeds.system, |osds: &mut Osds, _, cx| osds.levels_moved(cx)).detach();
-        cx.observe(screens, |osds: &mut Osds, _, cx| osds.edges(cx)).detach();
         Osds { feeds: feeds.clone(), pane: None, opening: false, edges: HashMap::new(), seen: None }
     });
-    osds.update(cx, |osds, cx| osds.edges(cx));
+    surface::watch_edges(PIECE, screens, feeds, &osds, Osds::edges, cx);
     cx.set_global(Shared(osds));
 }
 
 fn surface(display: Option<DisplayId>, size: Size<Pixels>) -> WindowOptions {
-    WindowOptions {
-        titlebar: None,
-        focus: false,
-        display_id: display,
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size))),
-        app_id: Some(NAMESPACE.to_string()),
-        window_background: WindowBackgroundAppearance::Transparent,
-        kind: WindowKind::LayerShell(LayerShellOptions {
-            namespace: NAMESPACE.to_string(),
-            layer: Layer::Overlay,
-            // The right-hand edge only, which leaves the compositor to put
-            // it half way down.
-            anchor: Anchor::RIGHT,
-            keyboard_interactivity: KeyboardInteractivity::None,
-            ..Default::default()
-        }),
-        ..crate::ui::surface::options()
-    }
+    surface::overlay(NAMESPACE, display, size, Anchor::RIGHT, None)
 }
 
 impl Osds {
     fn edges(&mut self, cx: &mut Context<Self>) {
-        let outputs = screen::outputs(cx);
-        // Quickshell has one of these on the same edge, and one started
-        // before it knew to stand down still draws it.
-        if !ours::is_ours(PIECE, cx) {
-            let this = cx.weak_entity();
-            return ours::once_ours(PIECE, cx, move |cx| drop(this.update(cx, |this, cx| this.edges(cx))));
-        }
-        self.edges.retain(|display, edge| {
-            let stays = outputs.iter().any(|(_, wanted)| wanted == display);
-            if !stays {
-                let _ = edge.update(cx, |_, window, _| window.remove_window());
-            }
-            stays
-        });
         let osds = cx.weak_entity();
-        for (name, display) in &outputs {
-            if self.edges.contains_key(display) {
-                continue;
-            }
-            let (osds, display) = (osds.clone(), *display);
-            match cx.open_window(surface(Some(display), EDGE), move |_, cx| cx.new(|_| Edge { osds, display })) {
-                Ok(edge) => drop(self.edges.insert(display, edge.into())),
-                Err(error) => eprintln!("cae: cannot open the on-screen display's edge on {name}: {error}"),
-            }
-        }
+        let enabled = config::flag(self.feeds.shell(cx), "osd.enabled", true);
+        surface::edges(&mut self.edges, enabled, cx, |display| {
+            (surface(Some(display), EDGE), Edge { osds: osds.clone(), display })
+        });
     }
 
     /// The readouts have been read again. If one of the three levels is not
@@ -242,7 +202,7 @@ impl Osds {
         if self.opening {
             return;
         }
-        let settings = Settings::read();
+        let settings = Settings::from_shell(self.feeds.shell(cx));
         if !settings.enabled || !worth_saying(&settings) {
             return;
         }
@@ -265,9 +225,11 @@ impl Osds {
     }
 
     fn open(&mut self, display: Option<DisplayId>, settings: Settings, by_hover: bool, cx: &mut Context<Self>) {
-        let display = display.or_else(|| screen::focused_display(cx)).or_else(|| screen::outputs(cx).first().map(|(_, display)| *display));
+        let display = display.or_else(|| screen::focused_or_first(cx));
         let (feeds, osds) = (self.feeds.clone(), cx.weak_entity());
-        let size = Size::new(Pane::width(&settings, &self.feeds, cx) + FLOAT + SHADOW, Pane::HEIGHT + SHADOW * 2.);
+        let levels = Levels::of(&feeds.system.read(cx).value);
+        let width = Pane::width(Pane::columns(&settings, &levels).count());
+        let size = Size::new(width + FLOAT + SHADOW, Pane::HEIGHT + SHADOW * 2.);
         let opened = cx.open_window(surface(display, size), move |window, cx| cx.new(|cx| Pane::new(settings, by_hover, &feeds, osds, window, cx)));
         self.pane = opened.map_err(|error| eprintln!("cae: cannot open the on-screen display: {error}")).ok();
     }
@@ -304,50 +266,38 @@ impl Render for Edge {
     }
 }
 
-/// A level being dragged: where it has been put, until the machine says the
-/// same. Setting a volume is a program started and an event waited for, and a
-/// bar that trails the pointer by that long feels broken.
-#[derive(Clone, Default)]
-struct Held {
-    dragging: Rc<Cell<bool>>,
-    at: Rc<Cell<Option<i64>>>,
-}
-
 pub struct Pane {
     settings: Settings,
-    feeds: Feeds,
+    levels: Levels,
     osds: WeakEntity<Osds>,
     shown: Tween,
     hovered: bool,
     hiding: Option<Task<()>>,
     /// On its way out, and what takes the surface away when it has gone.
     leaving: Option<Task<()>>,
-    held: [Held; 3],
+    held: [Slide; 3],
 }
 
 impl Pane {
     const HEIGHT: Pixels = px(232.);
 
-    fn columns(settings: &Settings, feeds: &Feeds, cx: &App) -> Vec<Of> {
-        let system = &feeds.system.read(cx).value;
-        let has_a_level = |of: Of| match of {
-            Of::Volume => system.volume.is_some(),
-            Of::Microphone => system.microphone.is_some(),
-            Of::Brightness => system.brightness.is_some(),
-        };
-        [Of::Volume, Of::Microphone, Of::Brightness].into_iter().filter(|of| settings.shows(*of) && has_a_level(*of)).collect()
+    fn columns(settings: &Settings, levels: &Levels) -> impl Iterator<Item = Of> {
+        [
+            levels.volume.map(|_| Of::Volume),
+            levels.microphone.map(|_| Of::Microphone),
+            levels.brightness.map(|_| Of::Brightness),
+        ].into_iter().flatten().filter(|of| settings.shows(*of))
     }
 
-    fn width(settings: &Settings, feeds: &Feeds, cx: &App) -> Pixels {
-        COLUMN * Pane::columns(settings, feeds, cx).len().max(1) as f32 + px(20.)
+    fn width(count: usize) -> Pixels {
+        COLUMN * count.max(1) as f32 + px(20.)
     }
 
     fn new(settings: Settings, by_hover: bool, feeds: &Feeds, osds: WeakEntity<Osds>, window: &mut Window, cx: &mut Context<Self>) -> Pane {
-        crate::ui::redraw_on(cx, &feeds.system);
-        let mut shown = Tween::still(0.);
-        shown.go(1., ENTER, Curve::Arrive);
+        let levels = crate::ui::watch_value(cx, &feeds.system, |feed| Levels::of(&feed.value), |pane| &mut pane.levels);
+        let shown = Tween::arrive(ENTER);
         let mut pane =
-            Pane { settings, feeds: feeds.clone(), osds, shown, hovered: by_hover, hiding: None, leaving: None, held: Default::default() };
+            Pane { settings, levels, osds, shown, hovered: by_hover, hiding: None, leaving: None, held: Default::default() };
         pane.stay(window, cx);
         pane
     }
@@ -369,7 +319,7 @@ impl Pane {
         self.hiding = Some(cx.spawn_in(window, async move |pane, cx| {
             cx.background_executor().timer(wait).await;
             let _ = pane.update_in(cx, |pane, window, cx| {
-                if !pane.hovered && !pane.held.iter().any(|held| held.dragging.get()) {
+                if !pane.hovered && !pane.held.iter().any(Slide::dragging) {
                     pane.leave(window, cx);
                 }
             });
@@ -410,15 +360,16 @@ impl Pane {
 
     /// One level: a bar that fills from its foot, and under it what it is
     /// the level of.
-    fn column(&self, index: usize, of: Of, cx: &mut Context<Self>) -> AnyElement {
-        let system = &self.feeds.system.read(cx).value;
-        let (level, muted, top) = match of {
-            Of::Volume => system.volume.as_ref().map_or((0, false, 100), |end| (end.level, end.muted, self.settings.loudest)),
-            Of::Microphone => system.microphone.as_ref().map_or((0, false, 100), |end| (end.level, end.muted, 100)),
-            Of::Brightness => (system.brightness.unwrap_or(0), false, 100),
+    fn column(&self, of: Of) -> AnyElement {
+        // Device disappearance can move a column without changing its target.
+        let index = of as usize;
+        let ((level, muted), top) = match of {
+            Of::Volume => (self.levels.volume.unwrap_or_default(), self.settings.loudest),
+            Of::Microphone => (self.levels.microphone.unwrap_or_default(), 100),
+            Of::Brightness => ((self.levels.brightness.unwrap_or(0), false), 100),
         };
         let held = self.held[index].clone();
-        let shown = held.at.get().unwrap_or(level).clamp(0, top);
+        let shown = held.showing(level).clamp(0, top);
         let symbol = match of {
             Of::Volume if muted || shown == 0 => "volume_off".to_string(),
             Of::Volume if shown <= 40 => "volume_down".to_string(),
@@ -427,64 +378,14 @@ impl Pane {
             Of::Microphone => "mic".to_string(),
             Of::Brightness => format!("brightness_{}", (shown as f32 / 100. * 6.).round() as i64 + 1),
         };
-        let set = move |value: i64, cx: &mut App| {
-            cx.background_spawn(async move {
-                match of {
-                    Of::Volume => volume::set(value, top),
-                    Of::Microphone => volume::set_microphone(value),
-                    Of::Brightness => system::set_brightness(value.max(1)),
-                }
-            })
-            .detach();
+        let set = move |value: i64| match of {
+            Of::Volume => volume::set(value, top),
+            Of::Microphone => volume::set_microphone(value),
+            Of::Brightness => system::set_brightness(value.max(1)),
         };
         let listen = move |track: Bounds<Pixels>, window: &mut Window| {
-            let value_at = move |y: Pixels| (((track.bottom() - y) / track.size.height).clamp(0., 1.) * top as f32).round() as i64;
-            let put = {
-                let (held, set) = (held.clone(), set.clone());
-                move |y: Pixels, window: &mut Window, cx: &mut App| {
-                    let value = value_at(y);
-                    if held.at.replace(Some(value)) != Some(value) {
-                        set(value, cx);
-                        window.refresh();
-                    }
-                }
-            };
-            window.on_mouse_event({
-                let (held, put) = (held.clone(), put.clone());
-                move |event: &MouseDownEvent, phase, window, cx| {
-                    let on_bar = track.dilate(HIT_PADDING).contains(&event.position);
-                    if phase == DispatchPhase::Bubble && event.button == MouseButton::Left && on_bar {
-                        held.dragging.set(true);
-                        put(event.position.y, window, cx);
-                    }
-                }
-            });
-            window.on_mouse_event({
-                let held = held.clone();
-                move |event: &MouseMoveEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble && held.dragging.get() && event.dragging() {
-                        put(event.position.y, window, cx);
-                    }
-                }
-            });
-            window.on_mouse_event({
-                let held = held.clone();
-                move |_: &MouseUpEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Bubble || !held.dragging.replace(false) {
-                        return;
-                    }
-                    // Let go of once the real value has had time to arrive.
-                    let (held, handle) = (held.clone(), window.window_handle());
-                    cx.spawn(async move |cx| {
-                        cx.background_executor().timer(Duration::from_millis(400)).await;
-                        if !held.dragging.get() {
-                            held.at.set(None);
-                            let _ = handle.update(cx, |_, window, _| window.refresh());
-                        }
-                    })
-                    .detach();
-                }
-            });
+            held.listen(window, track.dilate(HIT_PADDING), (0, top),
+                move |position| (track.bottom() - position.y) / track.size.height, set);
         };
 
         let part = (shown as f32 / top as f32).clamp(0., 1.);
@@ -527,13 +428,18 @@ impl Pane {
 
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.shown.done() {
+        let (shown, done) = self.shown.sample();
+        if !done {
             window.request_animation_frame();
         }
-        let shown = self.shown.value();
-        let columns = Pane::columns(&self.settings, &self.feeds, cx);
-        let width = COLUMN * columns.len().max(1) as f32 + px(20.);
-        let bars: Vec<AnyElement> = columns.into_iter().enumerate().map(|(index, of)| self.column(index, of, cx)).collect();
+        // A vanished control will no longer receive its mouse-up event.
+        for (index, slide) in self.held.iter_mut().enumerate() {
+            if slide.dragging() && !Pane::columns(&self.settings, &self.levels).any(|of| of as usize == index) {
+                *slide = Slide::default();
+            }
+        }
+        let bars: Vec<_> = Pane::columns(&self.settings, &self.levels).map(|of| self.column(of)).collect();
+        let width = Pane::width(bars.len());
 
         rsx! {
             <div class="relative size-full" font_family={theme::FONT}>
@@ -579,7 +485,21 @@ impl Render for Pane {
 
 #[cfg(test)]
 mod tests {
-    use super::{COLUMN, HIT_PADDING, Levels, Of, TRACK};
+    use super::{COLUMN, HIT_PADDING, Levels, Of, Pane, Settings, TRACK};
+
+    #[test]
+    fn columns_follow_available_devices_and_settings_in_slider_order() {
+        let mut settings = Settings {
+            enabled: true, stays: Default::default(), microphone: false, brightness: true, loudest: 100, over_fullscreen: false,
+        };
+        let mut levels = Levels { volume: Some((40, false)), microphone: Some((80, true)), brightness: Some(70) };
+        assert!(Pane::columns(&settings, &levels).eq([Of::Volume, Of::Brightness]));
+        settings.microphone = true;
+        assert!(Pane::columns(&settings, &levels).eq([Of::Volume, Of::Microphone, Of::Brightness]));
+        levels.volume = None;
+        settings.brightness = false;
+        assert!(Pane::columns(&settings, &levels).eq([Of::Microphone]));
+    }
 
     #[test]
     fn neighbouring_tracks_have_separate_drag_targets() {

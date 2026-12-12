@@ -32,11 +32,12 @@ fi
 # machine that has not been handed over yet still has Quickshell starting it,
 # and nearly everything below is asked differently of the two.
 cae_unit=cae-shell.service
-standalone() { systemctl --user is-enabled --quiet "$cae_unit" 2>/dev/null; }
+standalone=0
+systemctl --user is-enabled --quiet "$cae_unit" 2>/dev/null && standalone=1
 
 echo "--- stack"
 pass "$(hyprctl version 2>/dev/null | head -1 || echo 'hyprctl unavailable')"
-if standalone; then
+if (( standalone )); then
     pass "the session is cae's own ($cae_unit); Quickshell is not in it"
 else
     pass "quickshell binary: $(pacman -Qo /usr/bin/qs 2>/dev/null || echo 'unknown owner')"
@@ -64,13 +65,14 @@ command -v powerprofilesctl >/dev/null 2>&1 && pass "power-profiles-daemon insta
     || warn "no ~/.face — dashboard avatar shows placeholder (click it in the dashboard to set one)"
 
 echo "--- shell process"
-if standalone; then
+if (( standalone )); then
     if systemctl --user is-active --quiet "$cae_unit"; then
         pass "cae running ($(systemctl --user show -p MainPID --value "$cae_unit"))"
     else
         fail "cae not running — start with: systemctl --user start $cae_unit"
     fi
-    if hyprctl layers 2>/dev/null | grep -q 'caelestia-bar'; then
+    layers=$(hyprctl layers 2>/dev/null)
+    if [[ $layers == *caelestia-bar* ]]; then
         pass "a bar is on the screen"
     else
         fail "nothing is drawing a bar — see: journalctl --user -u $cae_unit"
@@ -116,23 +118,24 @@ else
 fi
 
 echo "--- monitors"
-hyprctl monitors -j 2>/dev/null | python3 -c '
+monitors=$(hyprctl monitors -j 2>/dev/null)
+python3 -c '
 import json, sys
 try:
     for m in json.load(sys.stdin):
         print("PASS  %s: %dx%d scale=%s pos=(%d,%d)" % (m["name"], m["width"], m["height"], m["scale"], m["x"], m["y"]))
 except Exception as e:
-    print("WARN  could not parse monitors:", e)'
+    print("WARN  could not parse monitors:", e)' <<<"$monitors"
 
-if standalone; then
+if (( standalone )); then
     # cae keeps no popout state to ask for; what it draws is on the screen,
     # and the screen is what the compositor will happily list.
     echo "--- surfaces"
-    hyprctl layers 2>/dev/null | grep -oE 'namespace: caelestia-[a-z-]+' | sort | uniq -c \
+    grep -oE 'namespace: caelestia-[a-z-]+' <<<"$layers" | sort | uniq -c \
         | while read -r count namespace; do pass "${namespace#namespace: } x$count"; done
 else
     echo "--- popouts per screen (hover the wifi/bluetooth icons on EACH monitor first for best data)"
-    for name in $(hyprctl monitors -j 2>/dev/null | python3 -c 'import json,sys; print(" ".join(m["name"] for m in json.load(sys.stdin)))'); do
+    for name in $(python3 -c 'import json,sys; print(" ".join(m["name"] for m in json.load(sys.stdin)))' <<<"$monitors"); do
         out=$(qs -c caelestia ipc call "popouts-$name" state 2>&1)
         case $out in
             '{'*) pass "popouts-$name: $out" ;;
@@ -165,9 +168,9 @@ else
         fail "/dev/input not readable"
     fi
 fi
-if pgrep -f "penis-egg-watch" >/dev/null || pgrep -f "egg-watch" >/dev/null; then pass "egg watcher running"; else fail "egg watcher not running (the shell starts it — restart the shell)"; fi
+if pgrep -f "egg-watch" >/dev/null; then pass "egg watcher running"; else fail "egg watcher not running (the shell starts it — restart the shell)"; fi
 command -v python3 >/dev/null && pass "python3 present" || fail "python3 missing"
-if standalone; then
+if (( standalone )); then
     # cae answers at its door rather than over Quickshell's IPC. The door
     # being there is the whole of the question: it is the running shell that
     # opens it, and every verb goes through it.
@@ -185,11 +188,11 @@ fi
     && pass "watcher script present in checkout" || fail "watcher script missing from checkout"
 if [[ ${1:-} == --pop ]]; then
     echo ":: popping the egg (watch the bottom of your screen)"
-    if standalone; then cae-shell egg; else qs -c caelestia ipc call easterEgg pop; fi
+    if (( standalone )); then cae-shell egg; else qs -c caelestia ipc call easterEgg pop; fi
 fi
 
 echo "--- recent shell log (errors/warnings after your hovers land here)"
-if standalone; then
+if (( standalone )); then
     journalctl --user -u "$cae_unit" -n 200 --no-pager 2>/dev/null \
         | grep -iE "error|warn" | grep -viE "dbus|upower|StatusNotifier" | tail -25
     echo "(from journalctl --user -u $cae_unit)"

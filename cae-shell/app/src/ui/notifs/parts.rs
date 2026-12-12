@@ -9,9 +9,9 @@ use std::rc::Rc;
 
 use cae_core::notifs::Notification;
 use gpui::{
-    AnyElement, App, Bounds, Div, FontStyle, FontWeight, HighlightStyle, InteractiveText, IntoElement, ObjectFit,
-    PathBuilder, PathStyle, Pixels, SharedString, StrokeOptions, StyledImage, StyledText, Styled, UnderlineStyle,
-    Window, canvas, div, img, point, prelude::*, px, rgba, svg,
+    AnyElement, App, Bounds, Div, FontStyle, FontWeight, HighlightStyle, ImageSource, InteractiveText, IntoElement, ObjectFit,
+    PathBuilder, PathStyle, Pixels, Resource, SharedString, StrokeOptions, StyledImage, StyledText, Styled, UnderlineStyle,
+    Window, canvas, div, img, point, prelude::*, px, rgba,
 };
 use lyon::tessellation::LineCap;
 
@@ -61,15 +61,24 @@ fn fallback_glyph(summary: &str, urgency: u8) -> &'static str {
         .map_or(if urgency == CRITICAL { "release_alert" } else { "chat" }, |(_, glyph)| glyph)
 }
 
-/// An application's icon at `size`. A symbolic one is drawn in black and
-/// meant to be recoloured by whatever shows it; left alone, on a dark pane it
-/// vanishes, so the vector ones are drawn in the text's colour instead.
-fn icon(path: &str, size: Pixels, otherwise: impl Fn() -> AnyElement + 'static) -> AnyElement {
+fn icon_resource(path: &str) -> Resource {
     if path.contains("symbolic") && path.ends_with(".svg") {
-        return rsx! { <svg external_path={SharedString::from(path)} class="flex-none" size={size} text_color={theme::white(0.85)} /> }
-            .into_any_element();
+        Resource::Embedded(format!("{}{path}", crate::assets::SYMBOLIC_PREFIX).into())
+    } else {
+        PathBuf::from(path).into()
     }
-    rsx! { <img src={PathBuf::from(path)} class="flex-none" size={size} object_fit={ObjectFit::Contain} with_fallback={otherwise} /> }
+}
+
+/// Keep exactly the resources requested by the avatar, including its fallback.
+pub(super) fn pictures(image: &str, icon: &str) -> impl Iterator<Item = Resource> + use<> {
+    let picture = (!image.is_empty()).then(|| Resource::from(PathBuf::from(image)));
+    let badge = (!icon.is_empty()).then(|| icon_resource(icon));
+    picture.into_iter().chain(badge)
+}
+
+fn icon(path: &str, size: Pixels, otherwise: impl Fn() -> AnyElement + 'static) -> AnyElement {
+    let source = ImageSource::Resource(icon_resource(path));
+    rsx! { <img src={source} class="flex-none" size={size} object_fit={ObjectFit::Contain} with_fallback={otherwise} /> }
         .into_any_element()
 }
 
@@ -194,7 +203,7 @@ pub(super) struct Message {
     preview: OnceCell<SharedString>,
     styles: Vec<(Range<usize>, HighlightStyle)>,
     links: Vec<Range<usize>>,
-    addresses: Vec<String>,
+    addresses: Vec<SharedString>,
 }
 
 impl Message {
@@ -272,9 +281,8 @@ impl Message {
 /// the kind of link a notification has any business containing. Started the
 /// way an app is, away from the thread that draws: the browser it opens may
 /// be starting for the first time.
-fn open_link(address: String, cx: &App) {
-    let lower = address.to_ascii_lowercase();
-    if !["https://", "http://", "mailto:"].iter().any(|scheme| lower.starts_with(scheme)) {
+fn open_link(address: SharedString, cx: &App) {
+    if !markup::allowed(&address) {
         return;
     }
     cx.background_spawn(async move { cae_core::children::launch("xdg-open", &["xdg-open", &address]) }).detach();
@@ -283,6 +291,19 @@ fn open_link(address: String, cx: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_symbolic_badge_uses_the_tinted_resource() {
+        let path = "/home/local/.icons/sample-symbolic.svg";
+        assert_eq!(pictures(path, path).collect::<Vec<_>>(), [
+            PathBuf::from(path).into(),
+            Resource::Embedded(format!("{}{path}", crate::assets::SYMBOLIC_PREFIX).into()),
+        ]);
+        assert_eq!(pictures("", "/icons/sample.svg").collect::<Vec<_>>(), [
+            Resource::from(PathBuf::from("/icons/sample.svg")),
+        ]);
+        assert!(pictures("", "").next().is_none());
+    }
 
     #[test]
     fn message_keeps_decoded_link_offsets_and_flattens_only_when_asked() {
@@ -295,6 +316,20 @@ mod tests {
         assert_eq!(message.addresses, ["https://example.com"]);
         assert_eq!(&message.whole[message.links[0].clone()], "ø & δ");
         assert_eq!(message.preview().as_str(), "Ü ø & δ <i>");
+    }
+
+    #[test]
+    fn styled_link_fragments_share_the_destination_and_keep_their_click_ranges() {
+        let message = Message::new(&Notification {
+            body: r#"<a HREF=" HTTPS://example.com/long/path?a=1&amp;b=2 ">ø<b>β</b><a href='file:/tmp'>x</a>🙂</a>"#.into(),
+            ..Default::default()
+        });
+        let linked: Vec<_> = message.links.iter().map(|range| &message.whole[range.clone()]).collect();
+        assert_eq!(linked, ["ø", "β", "🙂"]);
+        assert_eq!(message.addresses.len(), linked.len());
+        let target = &message.addresses[0];
+        assert_eq!(target.as_str(), "HTTPS://example.com/long/path?a=1&b=2");
+        assert!(message.addresses.iter().all(|address| address.as_ptr() == target.as_ptr()));
     }
 
     #[test]

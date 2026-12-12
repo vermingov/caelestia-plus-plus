@@ -18,7 +18,7 @@ pub fn run(delete: bool) -> i32 {
         vec!["--dmenu", "--placeholder=Type to search clipboard"]
     };
 
-    let Some(chosen) = proc::pipe("fuzzel", &picker_args, &history) else {
+    let Some(chosen) = proc::pipe("fuzzel", &picker_args, history) else {
         return 0; // dismissed
     };
     if chosen.is_empty() {
@@ -26,13 +26,13 @@ pub fn run(delete: bool) -> i32 {
     }
 
     if delete {
-        proc::pipe("cliphist", &["delete"], &chosen);
+        proc::pipe("cliphist", &["delete"], chosen);
         return 0;
     }
 
-    match proc::pipe("cliphist", &["decode"], &chosen) {
+    match proc::pipe("cliphist", &["decode"], chosen) {
         Some(entry) => {
-            proc::pipe("wl-copy", &[], &entry);
+            proc::pipe("wl-copy", &[], entry);
             0
         }
         None => 1,

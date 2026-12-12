@@ -170,7 +170,7 @@ fn main() {
     );
 
     let clients = Arc::clone(&fw.clients);
-    if let Err(e) = ui_sock::serve(Arc::new(ui::Ui::new(fw)), clients, &args.sock, args.ui_gid) {
+    if let Err(e) = ui_sock::serve(fw, clients, &args.sock, args.ui_gid) {
         warn!("UI socket failed: {e}");
         std::process::exit(1);
     }

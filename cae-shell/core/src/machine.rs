@@ -7,22 +7,13 @@
 //! (`system`) are what it needs every second for as long as the desktop is
 //! up; these are read only while somebody is looking at them.
 
+use std::cell::OnceCell;
 use std::ffi::CString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn read(path: impl AsRef<Path>) -> Option<String> {
-    std::fs::read_to_string(path).ok().map(|text| text.trim().to_string())
-}
-
-fn number(path: impl AsRef<Path>) -> Option<f64> {
-    read(path)?.parse().ok()
-}
-
-fn entries(dir: &str) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
-    found.sort();
-    found
+    std::fs::read_to_string(path).ok()
 }
 
 /// What `/proc/cpuinfo` calls the processor, less what a maker adds to every
@@ -46,10 +37,20 @@ const CPU_SENSORS: [&str; 5] = ["k10temp", "coretemp", "zenpower", "cpu_thermal"
 
 /// The processor's temperature in degrees Celsius, where a sensor says.
 pub fn cpu_celsius() -> Option<f64> {
-    let sensors = entries("/sys/class/hwmon");
+    cpu_temperature(Path::new("/sys/class/hwmon"))
+}
+
+fn cpu_temperature(hwmon: &Path) -> Option<f64> {
+    // Each priority used to reread every preceding sensor name. Remember
+    // names only for this sample so a driver reload can move the device.
+    let mut sensors: Vec<_> = std::fs::read_dir(hwmon).ok()?.flatten().map(|entry| (entry.path(), OnceCell::new())).collect();
+    sensors.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     CPU_SENSORS.iter().find_map(|wanted| {
-        let sensor = sensors.iter().find(|sensor| read(sensor.join("name")).as_deref() == Some(*wanted))?;
-        number(sensor.join("temp1_input")).map(|millidegrees| millidegrees / 1000.)
+        let (sensor, _) = sensors.iter().find(|(path, name)| {
+            name.get_or_init(|| read(path.join("name"))).as_deref().is_some_and(|value| value.trim() == *wanted)
+        })?;
+        let millidegrees = read(sensor.join("temp1_input"))?.trim().parse::<f64>().ok()?;
+        Some(millidegrees / 1000.)
     })
 }
 
@@ -119,7 +120,7 @@ pub fn disks() -> Vec<Disk> {
             (total > 0).then_some(Disk { mount, device, used, total })
         })
         .collect();
-    disks.sort_by_key(|disk| (disk.mount != "/", disk.mount.clone()));
+    disks.sort_by(|a, b| (a.mount != "/", &a.mount).cmp(&(b.mount != "/", &b.mount)));
     disks
 }
 
@@ -136,8 +137,9 @@ fn counted(net_dev: &str) -> (u64, u64) {
     net_dev.lines().filter_map(|line| line.split_once(':')).filter(|(interface, _)| is_physical(interface.trim())).fold(
         (0, 0),
         |(received, sent), (_, counters)| {
-            let counters: Vec<u64> = counters.split_whitespace().filter_map(|counter| counter.parse().ok()).collect();
-            (received + counters.first().copied().unwrap_or(0), sent + counters.get(8).copied().unwrap_or(0))
+            // Receive and transmit bytes are the first and ninth columns.
+            let mut counters = counters.split_whitespace().filter_map(|counter| counter.parse::<u64>().ok());
+            (received + counters.next().unwrap_or(0), sent + counters.nth(7).unwrap_or(0))
         },
     )
 }
@@ -215,6 +217,25 @@ mod tests {
     }
 
     #[test]
+    fn sensor_priority_survives_missing_temperatures_and_driver_changes() {
+        let dir = std::env::temp_dir().join(format!("cae-hwmon-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for (index, name) in ["acpitz", "coretemp", "k10temp"].into_iter().enumerate() {
+            let sensor = dir.join(format!("hwmon{index}"));
+            std::fs::create_dir(&sensor).unwrap();
+            std::fs::write(sensor.join("name"), format!("{name}\n")).unwrap();
+        }
+        std::fs::write(dir.join("hwmon0/temp1_input"), "23000\n").unwrap();
+        std::fs::write(dir.join("hwmon1/temp1_input"), "52100\n").unwrap();
+        assert_eq!(cpu_temperature(&dir), Some(52.1));
+        std::fs::write(dir.join("hwmon2/temp1_input"), "60000\n").unwrap();
+        assert_eq!(cpu_temperature(&dir), Some(60.));
+        std::fs::write(dir.join("hwmon2/name"), "amdgpu\n").unwrap();
+        assert_eq!(cpu_temperature(&dir), Some(52.1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_disk_mounted_many_times_is_one_disk() {
         let mounts = "proc /proc proc rw 0 0\n\
                       /dev/nvme0n1p2 /home btrfs rw,subvol=/@home 0 0\n\
@@ -249,12 +270,15 @@ mod tests {
                        docker0: 123 1 0 0 0 0 0 0 456 1 0 0 0 0 0 0\n  \
                        enp3s0: 1000 8 0 0 0 0 0 0 300 5 0 0 0 0 0 0\n";
         assert_eq!(counted(net_dev), (6000, 1000));
+        assert_eq!(counted("eth0: 42 1 2\nlo: 88"), (42, 0));
     }
 
     #[test]
     fn bytes_are_said_the_way_a_person_would() {
+        assert_eq!(bytes(512.), "512 B");
         assert_eq!(bytes(900.), "900 B");
         assert_eq!(bytes(1536.), "1.5 KB");
+        assert_eq!(bytes(3. * 1024. * 1024. * 1024.), "3.0 GB");
         assert_eq!(bytes(5. * 1024. * 1024. * 1024.), "5.0 GB");
     }
 }

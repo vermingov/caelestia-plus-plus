@@ -28,6 +28,23 @@ serves_notifs="$state/bar-serves-notifs"
 # Quickshell's own stays down and its keys are passed along to this one.
 pieces=(dashboard session osd background utilities idle picker guard security features lock battery scan egg cinema)
 
+was_running=false
+# The updater restarts once, after migrations. Keep the files it might
+# need back until it has verified a bar owned by the new process.
+backup=
+if [[ ${1:-} == --defer-restart ]]; then
+    backup=${2:?missing rollback directory}
+    [[ -d $backup ]] || exit 1
+fi
+
+save_previous() {
+    [[ -n $backup && ( -f $1 || -L $1 ) ]] || return 0
+    # A hard link costs no copy of the running executable. The unit may
+    # live on another filesystem. Never publish an incomplete copy.
+    ln -P -- "$1" "$backup/" 2>/dev/null && return 0
+    cp -a -- "$1" "$backup/copy" && mv -T "$backup/copy" "$backup/${1##*/}"
+}
+
 # Ends a running cae, so that the one Quickshell starts in its place is the
 # one just installed. Quickshell starts whatever exits again.
 #
@@ -41,6 +58,7 @@ stop_running() {
     # desktop with nothing on it. Ask systemd instead — it stops the old one
     # and starts the new one, in that order, with no gap to fall into.
     if systemctl --user is-active --quiet cae-shell.service 2>/dev/null; then
+        was_running=true
         systemctl --user restart cae-shell.service
         return
     fi
@@ -48,36 +66,55 @@ stop_running() {
     for pid in /proc/[0-9]*; do
         pid=${pid#/proc/}
         exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
+        # Prefix matches inform the handover hint only. Stop exact paths below.
+        [[ "$exe" == "$target"* ]] && was_running=true
         case "$exe" in
             "$target"|"$target (deleted)") kill "$pid" 2>/dev/null || true ;;
         esac
     done
 }
 
-# Whether the shell that is running would start cae, which is whether it is
-# already running one.
-handed_over() {
-    local pid
-    for pid in /proc/[0-9]*; do
-        [[ $(readlink "$pid/exe" 2>/dev/null) == "$target"* ]] && return 0
-    done
-    return 1
-}
-
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 service="$units/cae-shell.service"
+
+# Login may not inherit the installer's PATH or XDG_BIN_HOME. Keep the
+# standard unit portable and render only a custom destination.
+install_unit() {
+    local source="$here/cae-shell.service"
+    if [[ $bindir != "$HOME/.local/bin" ]]; then
+        if [[ -n $backup ]]; then
+            rendered="$backup/next.service"
+        else
+            rendered=$(mktemp)
+            trap 'rm -f -- "$rendered"' EXIT
+        fi
+        python3 - "$source" "$target" > "$rendered" <<'PY'
+import json, os, sys
+from pathlib import Path
+
+# env takes the path as an argument, where systemd permits quotes and
+# backslashes. Disable variable substitution and quote literal specifiers.
+exe = json.dumps(os.path.abspath(sys.argv[2]).replace("%", "%%"), ensure_ascii=False)
+unit = Path(sys.argv[1]).read_text()
+sys.stdout.write(unit.replace("ExecStart=%h/.local/bin/cae-shell", f"ExecStart=:/usr/bin/env {exe}"))
+PY
+        source=$rendered
+    fi
+    cmp -s "$source" "$service" && return 0
+    mkdir -p "$units"
+    save_previous "$service"
+    install -m644 "$source" "$service"
+    systemctl --user daemon-reload
+}
 
 # Starts cae with the graphical session, which is what takes Quickshell's
 # last job away. Only ever on request: while Quickshell is the one starting
 # it, a second one would find the lock taken and exit.
 stand_alone() {
-    mkdir -p "$units" "$bindir"
-    install -m644 "$here/cae-shell.service" "$service"
     # What the session runs to start it. On PATH rather than called from the
     # checkout, so that moving the checkout does not leave a line in
     # execs.lua pointing at nothing.
     install -m755 "$here/session.sh" "$bindir/cae-session"
-    systemctl --user daemon-reload
     systemctl --user enable cae-shell.service
     echo
     echo "cae will start with the graphical session."
@@ -117,14 +154,14 @@ command -v cargo >/dev/null || { echo "cargo not found: install rust first" >&2;
 "$here/vendor.sh"
 
 echo ">> Building cae-shell"
-cargo build --release --manifest-path "$here/Cargo.toml" --bin cae-shell
-built="$here/target/release/cae-shell"
+target_dir=${CARGO_TARGET_DIR:-$here/target}
+cargo build --release --manifest-path "$here/Cargo.toml" --bin cae-shell --target-dir "$target_dir"
+built="$target_dir/release/cae-shell"
 
 # An installed unit follows the checkout, so that an update carries what
 # changed in how the shell is run, and before the restart that would use it.
-if [[ -f $service ]] && ! cmp -s "$here/cae-shell.service" "$service"; then
-    install -m644 "$here/cae-shell.service" "$service"
-    systemctl --user daemon-reload
+if [[ -f $service || ${1:-} == --standalone ]]; then
+    install_unit
 fi
 
 # Nothing to do, and so nothing to restart: a build that changed nothing is
@@ -136,13 +173,14 @@ if [[ -x $target ]] && cmp -s "$built" "$target"; then
 fi
 
 mkdir -p "$bindir" "$state"
-install -m755 "$built" "$target.new"
-mv -f "$target.new" "$target"
+new=${backup:-$bindir}/cae-shell.new
+install -m755 "$built" "$new"
+save_previous "$target"
+mv -fT "$new" "$target"
 : > "$serves_notifs"
 for piece in "${pieces[@]}"; do : > "$state/bar-serves-$piece"; done
 
-was_running=false
-handed_over && was_running=true
+[[ -z $backup ]] || exit 0
 
 # Stopped only once the new binary is where the old one was. Quickshell starts
 # the bar again six tenths of a second after it exits, and one stopped first

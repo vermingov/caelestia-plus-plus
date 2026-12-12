@@ -305,7 +305,15 @@ impl<C: 'static> Dispatch<wl_output::WlOutput, u32> for Desk<C> {
         let Some(at) = desk.screens.iter().position(|screen| screen.global == *global) else { return };
         match event {
             wl_output::Event::Name { name } => desk.screens[at].name = name,
-            wl_output::Event::Scale { factor } => desk.screens[at].scale = factor,
+            wl_output::Event::Scale { factor } => {
+                let screen = &mut desk.screens[at];
+                // An integer scale change need not change the logical size.
+                // A surface's own fractional scale still takes precedence.
+                if let Some(sheet) = screen.sheet.as_mut().filter(|sheet| sheet.scale.is_none()) {
+                    sheet.resized |= screen.scale != factor;
+                }
+                screen.scale = factor;
+            }
             // Everything about the output has been said, its name included.
             wl_output::Event::Done if desk.screens[at].sheet.is_none() && desk.wants(&desk.screens[at].name) => {
                 desk.screens[at].sheet = Some(desk.sheet(output, *global, queue));

@@ -14,8 +14,6 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["protocol-asset"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 # For `mallopt`: capping the allocator's arena count is worth tens of
 # megabytes here, and it has to be done in-process to survive any launcher.
 libc = "0.2"
@@ -28,13 +26,11 @@ webkit2gtk = { version = "2.0", features = ["v2_40"] }
 # works everywhere and is what the build falls back to.
 gtk = { version = "0.18", optional = true }
 gtk-layer-shell = { version = "0.8", features = ["v0_6"], optional = true }
-# Watching the desktop-entry directories. Without it the app list is only as
-# fresh as the last time the launcher was closed, so an app installed while it
-# sat idle stayed invisible until the next open after that.
-notify = { version = "7", default-features = false }
+cae-platform = { path = "../../cae-shell/platform" }
 
 [features]
-default = []
+# Retained for older build commands. Webview bindings now live in the hosts.
+tauri-ui = []
 layer-shell = ["dep:gtk", "dep:gtk-layer-shell"]
 
 [profile.release]

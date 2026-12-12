@@ -28,7 +28,12 @@ pub fn travel(distance: f32) -> f32 {
 /// to progress in space.
 pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32) -> impl Fn(f32) -> f32 {
     move |progress| {
-        let progress = progress.clamp(0., 1.);
+        if progress <= 0. {
+            return 0.;
+        }
+        if progress >= 1. {
+            return 1.;
+        }
         let axis = |t: f32, a: f32, b: f32| {
             let inverse = 1. - t;
             3. * inverse * inverse * t * a + 3. * inverse * t * t * b + t * t * t
@@ -94,33 +99,52 @@ impl Curve {
 pub struct Tween {
     from: f32,
     to: f32,
-    started: std::time::Instant,
+    started: Option<std::time::Instant>,
     length: std::time::Duration,
     curve: Curve,
 }
 
 impl Tween {
     /// At rest, at `value`.
-    pub fn still(value: f32) -> Tween {
+    pub const fn still(value: f32) -> Tween {
         Tween {
             from: value,
             to: value,
-            started: std::time::Instant::now(),
+            started: None,
             length: std::time::Duration::ZERO,
             curve: Curve::Settle,
         }
     }
 
+    pub fn arrive(length: std::time::Duration) -> Self {
+        let mut tween = Self::still(0.);
+        tween.go(1., length, Curve::Arrive);
+        tween
+    }
+
     pub fn value(&self) -> f32 {
-        if self.done() {
-            return self.to;
+        self.sample().0
+    }
+
+    /// The position and whether it is final, sampled at the same instant.
+    /// Controls at rest need no clock read.
+    pub(crate) fn sample(&self) -> (f32, bool) {
+        let Some(started) = self.started else { return (self.to, true) };
+        let elapsed = started.elapsed();
+        if elapsed >= self.length {
+            return (self.to, true);
         }
-        let along = self.started.elapsed().as_secs_f32() / self.length.as_secs_f32();
-        self.from + (self.to - self.from) * self.curve.at(along)
+        let along = elapsed.as_secs_f32() / self.length.as_secs_f32();
+        (self.from + (self.to - self.from) * self.curve.at(along), false)
+    }
+
+    /// A keyed control already parked at this target needs no state write.
+    pub(crate) fn resting_at(&self, target: f32) -> bool {
+        self.started.is_none() && self.to == target
     }
 
     pub fn done(&self) -> bool {
-        self.started.elapsed() >= self.length
+        self.started.is_none_or(|started| started.elapsed() >= self.length)
     }
 
     /// Where it is going, whether or not it has got there.
@@ -133,11 +157,11 @@ impl Tween {
     pub fn go(&mut self, to: f32, length: std::time::Duration, curve: Curve) {
         // Position and size changes settle immediately in reduced motion.
         // Opacity and the lifetimes of closing windows remain independent.
-        if curve == Curve::Settle && reduced() {
+        if length.is_zero() || (curve == Curve::Settle && reduced()) {
             self.jump(to);
             return;
         }
-        *self = Tween { from: self.value(), to, started: std::time::Instant::now(), length, curve };
+        *self = Tween { from: self.value(), to, started: Some(std::time::Instant::now()), length, curve };
     }
 
     /// There, without the journey.
@@ -192,16 +216,18 @@ mod tests {
     #[test]
     fn every_named_curve_starts_at_nothing_and_ends_at_everything() {
         for curve in [Curve::Settle, Curve::Arrive, Curve::Leave, Curve::Out, Curve::In] {
-            assert!(curve.at(0.).abs() < 0.002, "{curve:?} starts at {}", curve.at(0.));
-            assert!((curve.at(1.) - 1.).abs() < 0.002, "{curve:?} ends at {}", curve.at(1.));
+            assert_eq!(curve.at(0.), 0.);
+            assert_eq!(curve.at(1.), 1.);
         }
     }
 
     #[test]
-    fn the_curve_starts_and_ends_where_it_should() {
-        let ease = settle();
-        assert!(ease(0.).abs() < 0.001);
-        assert!((ease(1.) - 1.).abs() < 0.001);
+    fn a_zero_length_move_has_no_running_clock() {
+        let mut tween = Tween::still(5.);
+        tween.go(7., std::time::Duration::ZERO, Curve::Leave);
+        assert_eq!(tween.sample(), (7., true));
+        assert!(tween.resting_at(7.));
+        assert!(!tween.resting_at(5.));
     }
 
     #[test]

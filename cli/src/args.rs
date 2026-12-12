@@ -113,6 +113,21 @@ fn parse_emoji(argv: &[String]) -> Option<Command> {
     Some(Command::Emoji { picker })
 }
 
+/// An optional value never consumes the next flag. Keep the iterator
+/// positioned on that flag for the subcommand's own parser.
+fn optional_value(rest: &mut std::slice::Iter<'_, String>) -> Option<String> {
+    if rest.as_slice().first()?.starts_with('-') {
+        None
+    } else {
+        rest.next().cloned()
+    }
+}
+
+/// A bare region flag asks the user to select an area.
+fn region(rest: &mut std::slice::Iter<'_, String>) -> String {
+    optional_value(rest).unwrap_or_else(|| "slurp".to_string())
+}
+
 fn parse_screenshot(argv: &[String]) -> Option<Command> {
     let mut args = cmd::screenshot::Args {
         region: None,
@@ -120,30 +135,15 @@ fn parse_screenshot(argv: &[String]) -> Option<Command> {
         clipboard: false,
         from: None,
     };
-    let mut i = 0;
-    while i < argv.len() {
-        match argv[i].as_str() {
-            "-r" | "--region" => {
-                // Optional value: `-r` alone means "let the user select",
-                // which is what argparse's const does on the other side.
-                let value = argv.get(i + 1).filter(|v| !v.starts_with('-'));
-                match value {
-                    Some(region) => {
-                        args.region = Some(region.clone());
-                        i += 1;
-                    }
-                    None => args.region = Some("slurp".to_string()),
-                }
-            }
+    let mut rest = argv.iter();
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "-r" | "--region" => args.region = Some(region(&mut rest)),
             "-f" | "--freeze" => args.freeze = true,
             "-c" | "--clipboard" => args.clipboard = true,
-            "--from" => {
-                args.from = argv.get(i + 1).cloned();
-                i += 1;
-            }
+            "--from" => args.from = rest.next().cloned(),
             _ => return None,
         }
-        i += 1;
     }
     Some(Command::Screenshot(args))
 }
@@ -155,32 +155,19 @@ fn parse_record(argv: &[String]) -> Option<Command> {
         pause: false,
         clipboard: false,
     };
-    let mut i = 0;
-    while i < argv.len() {
-        match argv[i].as_str() {
-            "-r" | "--region" => {
-                let value = argv.get(i + 1).filter(|v| !v.starts_with('-'));
-                match value {
-                    Some(region) => {
-                        args.region = Some(region.clone());
-                        i += 1;
-                    }
-                    None => args.region = Some("slurp".to_string()),
-                }
-            }
+    let mut rest = argv.iter();
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "-r" | "--region" => args.region = Some(region(&mut rest)),
             "-s" | "--sound" => args.sound = true,
             "-p" | "--pause" => args.pause = true,
             "-c" | "--clipboard" => args.clipboard = true,
             _ => return None,
         }
-        i += 1;
     }
     Some(Command::Record(args))
 }
 
-/// `wallpaper`. Two of its options take a value or not — argparse's
-/// `nargs="?"` — so a following word is the value only when it does not look
-/// like another option.
 fn parse_wallpaper(argv: &[String]) -> Option<Command> {
     let mut args = cmd::wallpaper::Args {
         print: None,
@@ -191,31 +178,17 @@ fn parse_wallpaper(argv: &[String]) -> Option<Command> {
         no_smart: false,
     };
     let flags = expand_short_bundles(argv);
-    let mut i = 0;
-    while i < flags.len() {
-        let optional_value = |i: &mut usize| -> Option<String> {
-            let next = flags.get(*i + 1)?;
-            (!next.starts_with('-')).then(|| {
-                *i += 1;
-                next.clone()
-            })
-        };
-        match flags[i].as_str() {
-            "-p" | "--print" => args.print = Some(optional_value(&mut i)),
-            "-r" | "--random" => args.random = Some(optional_value(&mut i)),
-            "-f" | "--file" => {
-                i += 1;
-                args.file = Some(flags.get(i)?.clone());
-            }
-            "-t" | "--threshold" => {
-                i += 1;
-                args.threshold = flags.get(i)?.parse().ok()?;
-            }
+    let mut rest = flags.iter();
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "-p" | "--print" => args.print = Some(optional_value(&mut rest)),
+            "-r" | "--random" => args.random = Some(optional_value(&mut rest)),
+            "-f" | "--file" => args.file = Some(rest.next()?.clone()),
+            "-t" | "--threshold" => args.threshold = rest.next()?.parse().ok()?,
             "-n" | "--no-filter" => args.no_filter = true,
             "-N" | "--no-smart" => args.no_smart = true,
             _ => return None,
         }
-        i += 1;
     }
     Some(Command::Wallpaper(args))
 }
@@ -402,6 +375,22 @@ mod tests {
         };
         assert_eq!(args.region.as_deref(), Some("slurp"), "a flag is not a region");
         assert!(args.freeze);
+    }
+
+    #[test]
+    fn optional_values_leave_the_next_flag_for_each_command() {
+        let Some(Command::Record(record)) = parse(&argv(&["record", "--region", "--sound"])) else {
+            panic!("not parsed")
+        };
+        assert_eq!(record.region.as_deref(), Some("slurp"));
+        assert!(record.sound);
+
+        let Some(Command::Wallpaper(wall)) = parse(&argv(&["wallpaper", "-p", "-r", "my walls", "-N"])) else {
+            panic!("not parsed")
+        };
+        assert_eq!(wall.print, Some(None));
+        assert_eq!(wall.random.flatten().as_deref(), Some("my walls"));
+        assert!(wall.no_smart);
     }
 
     #[test]

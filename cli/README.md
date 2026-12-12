@@ -14,18 +14,20 @@ This is the same commands without the interpreter:
 | `caelestia shell -s` | 141 ms | 30 ms (all of it `qs`) |
 | anything not implemented here | 110 ms | 110 ms + ~1 ms |
 
-## It is a front-end, not a fork
+## Command routing
 
-It answers `shell`, `toggle`, `screenshot`, `record`, `clipboard` and
-`emoji`. Everything else — `scheme`, `wallpaper`, `install`, `update`,
-`resizer` — is handed to the Python CLI with its arguments untouched, by
-`exec`, so there is one definition of what those commands do and no second
-process left in the tree.
+The Rust CLI handles `shell`, `toggle`, `screenshot`, `record`, `clipboard`,
+`emoji`, `scheme` and `wallpaper`. Unknown commands and unsupported arguments
+go to the Python CLI unchanged through `exec`. This also applies when a
+wallpaper needs a thumbnail or the scheme picker needs an uncached palette.
 
-The same applies to anything it cannot parse. An unknown subcommand, an
-unknown flag, a missing argument: all of them fall through rather than being
-guessed at, so a new option added on the Python side works the day it lands.
-The worst this binary can do is not be used.
+## Colour schemes
+
+- `src/cmd/scheme.rs` handles command options and output.
+- `src/scheme.rs` discovers palettes, reads the cache and persists selections.
+- `src/material/` generates colours from the wallpaper thumbnail.
+- `src/theme/render.rs` renders templates and terminal colours in memory.
+- `src/theme.rs` writes theme files and notifies applications.
 
 ## Install
 
@@ -52,13 +54,7 @@ use (a class match is a *substring* — "discord" is meant to match
 one matters because a Lua-configured Hyprland takes a line of Lua rather than
 a dispatcher name, and it accepts a wrong one in silence.
 
-Where a test needs a live system it uses one: the compositor is read for real
-and the clock is checked against `date`. Nothing here dispatches, spawns or
-records during a test run.
-
-## What is not here yet
-
-`scheme` and `wallpaper`, which are the other measurable cost: generating a
-palette from a wallpaper is ~170 ms of pure-Python colour maths on top of the
-110 ms start. Porting those means porting the Material colour pipeline, which
-is a bigger piece of work than wrapping a subprocess.
+Palette, JPEG and template fixtures check the rendered output against
+reference implementations. Some tests also read installed palettes,
+templates, cached state and the running compositor. The process tests
+launch short-lived helper commands.

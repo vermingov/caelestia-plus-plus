@@ -4,7 +4,9 @@
 //! called on the left and the thing that changes it on the right. Each group
 //! shares a single surface, with a hairline between its rows.
 
-use gpui::{Div, Entity, FontWeight, IntoElement, SharedString, Styled, div, prelude::*, px};
+use std::time::{Duration, Instant};
+
+use gpui::{Context, Div, Entity, FontWeight, IntoElement, SharedString, Styled, Task, div, prelude::*, px};
 
 use crate::theme;
 use crate::ui::field::Field;
@@ -146,6 +148,42 @@ pub fn level(symbol: impl IntoElement, label: impl Into<SharedString>, says: imp
                 {says.into()}
             </div>
         </div>
+    }
+}
+
+const ARMED: Duration = Duration::from_secs(4);
+
+/// One pending target per page. Dropping or replacing the target cancels
+/// its timer. The timer only redraws, so it cannot clear a later choice.
+#[derive(Default)]
+pub(super) struct Confirmation<T>(Option<(T, Instant, Task<()>)>);
+
+impl<T: PartialEq> Confirmation<T> {
+    pub(super) fn target(&self) -> Option<&T> {
+        self.target_at(Instant::now())
+    }
+
+    fn target_at(&self, now: Instant) -> Option<&T> {
+        let (target, deadline, _) = self.0.as_ref()?;
+        (now < *deadline).then_some(target)
+    }
+
+    /// Return the target only on a second press before the deadline.
+    pub(super) fn press<V: 'static>(&mut self, target: T, cx: &mut Context<V>) -> Option<T> {
+        cx.notify();
+        self.press_at(target, Instant::now(), || cx.spawn(async move |page, cx| {
+            cx.background_executor().timer(ARMED).await;
+            let _ = page.update(cx, |_, cx| cx.notify());
+        }))
+    }
+
+    fn press_at(&mut self, target: T, now: Instant, arm: impl FnOnce() -> Task<()>) -> Option<T> {
+        if self.target_at(now) == Some(&target) {
+            self.0 = None;
+            return Some(target);
+        }
+        self.0 = Some((target, now + ARMED, arm()));
+        None
     }
 }
 
@@ -305,7 +343,32 @@ pub fn nothing(symbol: &'static str, text: impl Into<SharedString>) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::figure_text;
+    use super::*;
+
+    #[test]
+    fn switching_targets_restarts_the_full_window_and_confirmation_consumes_it() {
+        let mut confirm = Confirmation::default();
+        let now = Instant::now();
+        let timer = || Task::ready(());
+        assert_eq!(confirm.press_at("A", now, timer), None);
+        assert_eq!(confirm.press_at("B", now + Duration::from_secs(3), timer), None);
+        assert_eq!(confirm.target_at(now + ARMED), Some(&"B"));
+        assert_eq!(confirm.press_at("B", now + ARMED, || panic!("a second press needs no timer")), Some("B"));
+        assert!(confirm.0.is_none());
+        assert_eq!(confirm.press_at("B", now + ARMED, timer), None);
+        assert_eq!(confirm.press_at("B", now + ARMED * 2, timer), None, "expired even before a delayed redraw");
+    }
+
+    #[test]
+    fn replacing_a_shortcut_at_the_same_index_does_not_confirm_it() {
+        let mut confirm = Confirmation::default();
+        let now = Instant::now();
+        let timer = || Task::ready(());
+        let target = |value: &str| (0, cae_core::hyprmod::Bind { value: value.to_owned(), ..Default::default() });
+        assert_eq!(confirm.press_at(target("first"), now, timer), None);
+        assert_eq!(confirm.press_at(target("second"), now, timer), None);
+        assert_eq!(confirm.press_at(target("second"), now, timer), Some(target("second")));
+    }
 
     #[test]
     fn a_number_reads_the_way_its_unit_is_written() {

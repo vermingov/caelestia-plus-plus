@@ -8,6 +8,7 @@
 
 mod centre;
 mod column;
+mod drag;
 mod markup;
 mod parts;
 mod toast;
@@ -16,9 +17,8 @@ use std::collections::HashMap;
 
 use cae_core::hypr;
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, Entity, Global, IntoElement, Render, Size, Styled,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, layer_shell::*,
-    point, prelude::*, px,
+    AnyWindowHandle, App, AppContext, Context, DisplayId, Entity, Global, IntoElement, Render, Size, Styled,
+    Window, WindowHandle, WindowOptions, div, layer_shell::Anchor, prelude::*, px,
 };
 
 use crate::feeds::Feeds;
@@ -71,22 +71,23 @@ impl Global for Kept {}
 /// and a surface underneath one could never honour "yes". It never takes the
 /// keyboard, which would take it from whatever the notification interrupted.
 fn surface(display: DisplayId, size: Size<gpui::Pixels>, anchor: Anchor) -> WindowOptions {
-    WindowOptions {
-        titlebar: None,
-        focus: false,
-        display_id: Some(display),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size))),
-        app_id: Some(NAMESPACE.to_string()),
-        window_background: WindowBackgroundAppearance::Transparent,
-        kind: WindowKind::LayerShell(LayerShellOptions {
-            namespace: NAMESPACE.to_string(),
-            layer: Layer::Overlay,
-            anchor,
-            keyboard_interactivity: KeyboardInteractivity::None,
-            ..Default::default()
-        }),
-        ..crate::ui::surface::options()
+    crate::ui::surface::overlay(NAMESPACE, Some(display), size, anchor, None)
+}
+
+/// Keep a corner only while both its name and display ID match. When it
+/// moves, the centre follows the name, including when two IDs swap. A
+/// provisional name follows its display to its real name. An empty target
+/// closes a disconnected centre so the server can show toasts again.
+fn replacement<'a>(old: &str, display: DisplayId, outputs: &'a [(String, DisplayId)]) -> Option<&'a str> {
+    if let Some((name, id)) = outputs.iter().find(|(name, _)| name == old) {
+        return (*id != display).then_some(name);
     }
+    if screen::provisional(old)
+        && let Some((name, _)) = outputs.iter().find(|(_, id)| *id == display)
+    {
+        return Some(name);
+    }
+    Some("")
 }
 
 impl Surfaces {
@@ -94,35 +95,30 @@ impl Surfaces {
     fn corners(&mut self, cx: &mut Context<Self>) {
         let outputs = screen::outputs(cx);
         self.screens.retain(|display, screen| {
-            let stays = outputs.iter().any(|(_, wanted)| wanted == display);
-            if !stays {
-                let _ = screen.corner.update(cx, |_, window, _| window.remove_window());
-                if let Some(column) = screen.column.take() {
-                    let _ = column.update(cx, |_, window, _| window.remove_window());
-                }
+            let Some(next) = replacement(&screen.name, *display, &outputs) else { return true };
+            if next != screen.name {
+                self.feeds.server.move_centre_if(&screen.name, next);
             }
-            stays
+            let _ = screen.corner.update(cx, |_, window, _| window.remove_window());
+            if let Some(column) = screen.column.take() {
+                let _ = column.update(cx, |_, window, _| window.remove_window());
+            }
+            false
         });
 
-        for (name, display) in &outputs {
-            if self.screens.contains_key(display) {
+        for (name, display) in outputs {
+            if self.screens.contains_key(&display) {
                 continue;
             }
             let (feeds, output) = (self.feeds.clone(), name.clone());
-            let options = surface(*display, CORNER, Anchor::TOP | Anchor::RIGHT);
+            let options = surface(display, CORNER, Anchor::TOP | Anchor::RIGHT);
             let sliver = move |_: &mut Window, cx: &mut App| {
-                cx.new(|cx| {
-                    // Whether the centre is already open here is part of what
-                    // it draws, so it hears when that changes.
-                    let name = output.clone();
-                    crate::ui::redraw_when(cx, &feeds.notifs, move |feed| feed.value.centre == name);
-                    Corner { output, feeds }
-                })
+                cx.new(|_| Corner { output, feeds, checking: false })
             };
             match cx.open_window(options, sliver) {
                 Ok(corner) => {
-                    let screen = Screen { name: name.clone(), corner: corner.into(), column: None };
-                    self.screens.insert(*display, screen);
+                    let screen = Screen { name, corner: corner.into(), column: None };
+                    self.screens.insert(display, screen);
                 }
                 Err(error) => eprintln!("cae: cannot open the notification corner on {name}: {error}"),
             }
@@ -163,37 +159,65 @@ impl Surfaces {
 struct Corner {
     output: String,
     feeds: Feeds,
+    checking: bool,
+}
+
+impl Corner {
+    // The corner draws no content. Check whether it is open only on
+    // movement and let one fullscreen check cover a burst of motion.
+    fn reached(&mut self, cx: &mut Context<Self>) {
+        if self.checking || self.feeds.notifs.read(cx).value.centre == self.output {
+            return;
+        }
+        self.checking = true;
+        cx.spawn(async move |corner, cx| {
+            let covered = cx.background_spawn(async { hypr::fullscreen_focused() }).await;
+            let _ = corner.update(cx, |corner, _| {
+                corner.checking = false;
+                if !covered {
+                    corner.feeds.server.set_centre(&corner.output);
+                }
+            });
+        }).detach();
+    }
 }
 
 impl Render for Corner {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let open_here = self.feeds.notifs.read(cx).value.centre == self.output;
-        let (server, output) = (self.feeds.server.clone(), self.output.clone());
         rsx! {
             <div
                 id="corner"
                 class="size-full"
-                // Any movement in it, rather than arriving in it. A window is
-                // born believing the pointer is at its top left corner, which
-                // for one this size is inside it; that uses up "the pointer
-                // has arrived", and when the pointer really does it is no
-                // longer news.
-                onMouseMove={move |_: &gpui::MouseMoveEvent, _: &mut Window, cx: &mut App| {
-                    if open_here {
-                        return;
-                    }
-                    // Refused over a fullscreen window: the corner of a game
-                    // is part of the game. Asked of the compositor away from
-                    // the thread that draws.
-                    let (server, output) = (server.clone(), output.clone());
-                    cx.background_spawn(async move {
-                        if !hypr::fullscreen_focused() {
-                            server.set_centre(&output);
-                        }
-                    })
-                    .detach();
-                }}
+                // The initial pointer position can be inside this tiny
+                // surface, so entering alone would miss the first motion.
+                onMouseMove={cx.listener(|corner, _, _, cx| corner.reached(cx))}
             />
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reordering_keeps_both_corners_but_swapping_ids_rebuilds_both_by_name() {
+        let (left, right) = (DisplayId::new(1), DisplayId::new(2));
+        let reordered = [("DP-2".into(), right), ("DP-1".into(), left)];
+        assert_eq!(replacement("DP-1", left, &reordered), None);
+        assert_eq!(replacement("DP-2", right, &reordered), None);
+        let swapped = [("DP-2".into(), left), ("DP-1".into(), right)];
+        assert_eq!(replacement("DP-1", left, &swapped), Some("DP-1"));
+        assert_eq!(replacement("DP-2", right, &swapped), Some("DP-2"));
+    }
+
+    #[test]
+    fn only_a_provisional_name_follows_a_reused_id() {
+        let id = DisplayId::new(9);
+        let outputs = [("eDP-1".into(), id)];
+        assert_eq!(replacement("screen-0", id, &outputs), Some("eDP-1"));
+        assert_eq!(replacement("DP-3", id, &outputs), Some(""));
+        assert_eq!(replacement("screen-custom", id, &outputs), Some(""));
+        assert_eq!(replacement("eDP-1", id, &[]), Some(""));
     }
 }

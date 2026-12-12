@@ -2,18 +2,21 @@
 //! profile the machine is on, and the modes that change how it behaves. On a
 //! desktop there is no battery and the rest is the whole of it.
 
-use cae_core::{services, system};
-use gpui::{Context, Div, IntoElement, Render, Styled, Window, div, prelude::*, px, rgba};
+use cae_core::{features, services, system};
+use gpui::{App, Context, Div, IntoElement, Render, Styled, Window, div, prelude::*, px, rgba};
 
 use super::pieces::{column, detail, headline, meter_in, switch, warning};
 use super::simple::feature_name;
 use crate::feeds::{self, Feeds};
-use crate::theme;
 use crate::ui::glyph::glyph;
 use crate::ui::rsx;
+use crate::{awake, ours, theme};
 
 pub struct Power {
-    feeds: Feeds,
+    battery: Option<system::Battery>,
+    services: gpui::Entity<feeds::Feed<services::Snapshot>>,
+    native: bool,
+    _awake: gpui::Subscription,
     /// Whichever mode the pointer is over, so its description is the one
     /// shown.
     focused: String,
@@ -21,15 +24,26 @@ pub struct Power {
 
 impl Power {
     pub fn new(feeds: &Feeds, cx: &mut Context<Self>) -> Power {
-        crate::ui::redraw_on(cx, &feeds.system);
+        let battery = crate::ui::watch_value(cx, &feeds.system, |feed| feed.value.battery.clone(), |power| &mut power.battery);
         crate::ui::redraw_on(cx, &feeds.services);
-        Power { feeds: feeds.clone(), focused: String::new() }
+        let panel = cx.weak_entity();
+        cx.defer(move |cx| {
+            ours::when_known(crate::ui::features::PIECE, cx, move |native, cx| {
+                if native {
+                    let _ = panel.update(cx, |power, cx| {
+                        power.native = true;
+                        cx.notify();
+                    });
+                }
+            });
+        });
+        Power { battery, services: feeds.services.clone(), native: false, _awake: awake::observe(cx), focused: String::new() }
     }
 
     /// Picking a profile by hand takes it back from the auto-switcher: the
     /// two cannot both be driving.
     fn choose(&mut self, profile: String, cx: &mut Context<Self>) {
-        let dynamic = self.feeds.services.read(cx).value.power.dynamic;
+        let dynamic = self.services.read(cx).value.power.dynamic;
         feeds::act(cx, move || {
             if dynamic {
                 services::set_dynamic(false);
@@ -37,6 +51,20 @@ impl Power {
             services::set_power_profile(&profile);
         });
     }
+}
+
+// The same owner as the features menu handles each switch. Caffeine
+// shares the live Wayland inhibitor with the utilities card.
+fn set_mode(id: String, on: bool, cx: &mut App) {
+    ours::when_known(crate::ui::features::PIECE, cx, move |native, cx| {
+        if !native {
+            feeds::act(cx, move || drop(services::ipc("features", "toggle", &[&id])));
+        } else if id == "caffeine" {
+            awake::toggle(cx);
+        } else {
+            feeds::act(cx, move || features::set(&id, on));
+        }
+    });
 }
 
 fn profile_name(profile: &str) -> &str {
@@ -129,10 +157,13 @@ fn mode(symbol: &'static str, name: String, on: bool) -> Div {
 
 impl Render for Power {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let battery = self.feeds.system.read(cx).value.battery.clone();
-        let services = self.feeds.services.read(cx).value.clone();
+        let battery = &self.battery;
+        let services = &self.services.read(cx).value;
         let power = &services.power;
         let dynamic = power.dynamic;
+        let enabled = |feature: &services::Feature| {
+            if self.native && feature.id == "caffeine" { awake::kept(cx).is_some() } else { feature.enabled }
+        };
 
         let tier = match power.dynamic_tier.as_str() {
             "yield" => "paused — Max performance on",
@@ -142,7 +173,7 @@ impl Render for Power {
 
         rsx! {
             <div base={column()}>
-                {...battery.as_ref().map(|battery| headline(remaining(battery).unwrap_or(format!("{}%", battery.level))))}
+                {...battery.as_ref().map(|battery| headline(remaining(battery).unwrap_or_else(|| format!("{}%", battery.level))))}
                 {...battery.as_ref().map(|battery| {
                     meter_in(battery.level as f64, if battery.charging { rgba(0x9fd6a0ff).into() } else { theme::white(0.45) })
                 })}
@@ -203,7 +234,7 @@ impl Render for Power {
                     })}
                     {for (index, feature) in services.features.iter().enumerate() {
                         <div
-                            base={mode(describe(&feature.id).0, feature_name(&feature.id).to_string(), feature.enabled)}
+                            base={mode(describe(&feature.id).0, feature_name(&feature.id).to_string(), enabled(feature))}
                             id={("mode", index)}
                             onHover={cx.listener({
                                 let id = feature.id.clone();
@@ -216,10 +247,8 @@ impl Render for Power {
                             })}
                             onClick={{
                                 let id = feature.id.clone();
-                                move |_, _, cx| {
-                                    let id = id.clone();
-                                    feeds::act(cx, move || drop(services::ipc("features", "toggle", &[&id])));
-                                }
+                                let on = !enabled(feature);
+                                move |_, _, cx| set_mode(id.clone(), on, cx)
                             }}
                         />
                     }}

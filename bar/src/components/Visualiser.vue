@@ -1,23 +1,10 @@
 <script setup>
-import { onMounted, ref, watch } from "vue";
+import { onBeforeUnmount, onMounted, ref } from "vue";
 
-const props = defineProps({
-    // One level per bar, 0–255: quantised on the way over, because a float
-    // spells out as nine JSON characters where a byte spells out as three.
-    bars: { type: Array, default: () => [] },
-    live: { type: Boolean, default: false }
-});
+import { useListen } from "../listen.js";
 
-// A canvas rather than one element per band.
-//
-// Thirty frames a second of transform on twenty-eight composited nodes cost
-// about a tenth of a core; the same drawing into a 100x16 canvas is one
-// repaint of a small surface and costs a fraction of that.
+const listen = useListen();
 const canvas = ref(null);
-// The full width of the screen, measured on mount: the spectrum runs the
-// length of the bar and sits behind everything drawn on it.
-const width = ref(1920);
-// The pill's height, matching --height in the stylesheet.
 // The pill's height, and it has to stay in step with --height in the
 // stylesheet: the canvas is positioned from the top of the bar, so anything
 // taller than the pill hangs out of the bottom of it.
@@ -30,13 +17,16 @@ const BAND = 2;
 const GAP = 3;
 
 let context = null;
-let scale = 1;
+let width = 0;
+let scale = 0;
 
-function draw() {
-    if (!context || !props.bars.length) return;
+function draw([levels, live]) {
+    if (!context) return;
+    // Some displays change scale after resizing or without a resize event.
+    if (scale !== (window.devicePixelRatio || 1)) resize();
 
-    context.clearRect(0, 0, width.value, HEIGHT);
-    if (!props.live) return;
+    context.clearRect(0, 0, width, HEIGHT);
+    if (!live || !levels.length) return;
 
     // Behind the bar's own content, so it is a texture rather than a thing to
     // read: loud enough to notice moving, quiet enough that the clock on top
@@ -48,8 +38,7 @@ function draw() {
     // mirrored across them: twenty-eight bands stretched over 1920px would be
     // fence posts, and a single unmirrored sweep leaves half the bar dead.
     const pitch = BAND + GAP;
-    const bands = Math.floor(width.value / pitch);
-    const levels = props.bars;
+    const bands = Math.floor(width / pitch);
     const cycle = levels.length * 2;
 
     for (let i = 0; i < bands; i++) {
@@ -66,20 +55,28 @@ function draw() {
     }
 }
 
-watch(() => props.bars, draw);
-watch(() => props.live, draw);
+// An output can change resolution without replacing its bar. Resizing
+// the backing store also resets the context transform.
+function resize() {
+    const ratio = window.devicePixelRatio || 1;
+    if (width === window.innerWidth && scale === ratio) return;
+    scale = ratio;
+    width = window.innerWidth;
+    canvas.value.width = width * scale;
+    canvas.value.height = HEIGHT * scale;
+    context.scale(scale, scale);
+}
 
 onMounted(() => {
-    // Drawn at the display's own resolution, or every band is a blurred
-    // rectangle on a HiDPI screen.
-    scale = window.devicePixelRatio || 1;
-    width.value = window.innerWidth;
-    canvas.value.width = width.value * scale;
-    canvas.value.height = HEIGHT * scale;
     context = canvas.value.getContext("2d");
-    context.scale(scale, scale);
-    draw();
+    if (!context) return;
+    resize();
+    window.addEventListener("resize", resize);
+    // Frames go straight to the canvas. No other bar component depends on
+    // them, and a disabled visualiser needs no listener.
+    return listen("spectrum", event => draw(event.payload));
 });
+onBeforeUnmount(() => window.removeEventListener("resize", resize));
 </script>
 
 <template>

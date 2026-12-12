@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { plain, runs } from "./markup.js";
+import { parseBody } from "./markup.js";
+
+const runs = body => parseBody(body).parts;
+const plain = body => parseBody(body).preview;
 
 // Styling is carried, tags are not.
 let r = runs("Hello <b>bold <i>both</i></b> plain");
@@ -29,4 +32,11 @@ assert.equal(plain("one<br/>two\n\nthree"), "one two three");
 // An unclosed or stray closing tag never goes negative or throws.
 assert.equal(runs("</b></b>text<b>")[0].bold, false);
 assert.deepEqual(runs(""), []);
+// A long literal suffix stays text, including after a complete tag.
+const tail = "x <y ".repeat(4096);
+const mixed = parseBody("<b>head</b> " + tail + "&amp;");
+assert.equal(mixed.parts[0].bold, true);
+assert.equal(mixed.parts[1].text, " " + tail + "&");
+assert.equal(mixed.preview, "head " + tail + "&");
+assert.equal(runs(tail)[0].text, tail);
 console.log("markup: all assertions passed");

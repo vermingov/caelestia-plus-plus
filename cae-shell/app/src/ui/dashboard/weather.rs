@@ -18,7 +18,7 @@ pub struct Weather {
 
 impl Weather {
     pub fn new(reach: &Reach, cx: &mut Context<Self>) -> Weather {
-        cx.observe(&reach.forecast, |_, _, cx| cx.notify()).detach();
+        crate::ui::redraw_on(cx, &reach.forecast);
         reach.forecast.update(cx, |forecast, cx| forecast.refresh(cx));
         Weather { reach: reach.clone() }
     }

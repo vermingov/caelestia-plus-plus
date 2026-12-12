@@ -28,6 +28,7 @@ use gpui::{
     px,
 };
 
+use super::read_after;
 use crate::feeds::Feeds;
 use crate::ui::pointer;
 use crate::ui::rsx;

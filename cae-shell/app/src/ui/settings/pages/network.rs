@@ -8,13 +8,14 @@ use gpui::{AnyElement, AppContext, Context, Entity, Focusable, IntoElement, Rend
 
 use super::super::Page;
 use super::super::frame::{Commit, Reach};
-use super::super::rows::{button, chosen_mark, fact, group, leads, nothing, page, pick, press_twice, pressable, row, rule, section_title, typed};
+use super::super::rows::{Confirmation, button, chosen_mark, fact, group, leads, nothing, page, pick, press_twice, pressable, row, rule, section_title, typed};
 use super::super::store::shell;
 use crate::theme;
 use crate::ui::controls::{chip, switch};
 use crate::ui::field::Field;
 use crate::ui::glyph::glyph;
 use crate::ui::rsx;
+use crate::ui::wifi::Connections;
 
 /// Nearly everything asked of NetworkManager has not happened yet when the
 /// asking returns.
@@ -31,114 +32,38 @@ fn bars(strength: i64) -> &'static str {
 
 pub struct Network {
     reach: Reach,
-    radio: bool,
-    networks: Vec<services::Wifi>,
-    wired: Vec<services::Ethernet>,
-    scanning: bool,
+    links: Entity<Connections>,
     /// The network a password is being asked for, and the box it goes in.
     asking: Option<(String, Entity<Field>)>,
     joining: String,
     /// The network whose bin has been pressed once.
-    forgetting: String,
+    forgetting: Confirmation<String>,
     failure: String,
 }
 
-/// How long a bin pressed once stays armed.
-const ARMED: Duration = Duration::from_secs(4);
-
 impl Network {
     pub fn new(reach: &Reach, cx: &mut Context<Self>) -> Network {
-        let mut network = Network {
+        let every = reach.store.read(cx).number(shell("nexus.networkRescanInterval"), 15_000.).max(5000.);
+        Network {
             reach: reach.clone(),
-            radio: true,
-            networks: Vec::new(),
-            wired: Vec::new(),
-            scanning: false,
+            links: cx.new(|cx| Connections::new(Some(Duration::from_millis(every as u64)), cx)),
             asking: None,
             joining: String::new(),
-            forgetting: String::new(),
+            forgetting: Confirmation::default(),
             failure: String::new(),
-        };
-        network.glance(cx);
-        network.keep_scanning(cx);
-        network
-    }
-
-    /// What is already known, at once: the proper look can wait seconds on
-    /// the radio, and a page that opens empty in a room full of networks
-    /// reads as broken.
-    fn glance(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |network, cx| {
-            let found = cx
-                .background_spawn(async { (network::wifi_enabled(), services::networks_at_hand(), services::ethernet()) })
-                .await;
-            let _ = network.update(cx, |network: &mut Network, cx| {
-                (network.radio, network.networks, network.wired) = found;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn look(&mut self, after: Duration, cx: &mut Context<Self>) {
-        cx.spawn(async move |network, cx| {
-            cx.background_executor().timer(after).await;
-            let found =
-                cx.background_spawn(async { (network::wifi_enabled(), services::networks(), services::ethernet()) }).await;
-            let _ = network.update(cx, |network: &mut Network, cx| {
-                (network.radio, network.networks, network.wired) = found;
-                network.scanning = false;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Scans for as long as the page is open, as often as the settings say.
-    fn keep_scanning(&mut self, cx: &mut Context<Self>) {
-        let every = self.reach.store.read(cx).number(shell("nexus.networkRescanInterval"), 15_000.).max(5000.);
-        cx.spawn(async move |network, cx| {
-            loop {
-                let scanned = network.update(cx, |network: &mut Network, cx| network.rescan(cx));
-                if scanned.is_err() {
-                    break;
-                }
-                cx.background_executor().timer(Duration::from_millis(every as u64)).await;
-            }
-        })
-        .detach();
-    }
-
-    fn rescan(&mut self, cx: &mut Context<Self>) {
-        if self.scanning || !self.radio {
-            return;
         }
-        self.scanning = true;
-        cx.notify();
-        cx.background_spawn(async { services::rescan() }).detach();
-        self.look(Duration::from_millis(2200), cx);
-    }
-
-    fn toggle_radio(&mut self, cx: &mut Context<Self>) {
-        let on = !self.radio;
-        self.radio = on;
-        if !on {
-            self.networks.clear();
-        }
-        cx.background_spawn(async move { services::set_wifi(on) }).detach();
-        self.look(SETTLED, cx);
-        cx.notify();
     }
 
     /// A network joined before, or an open one, needs nothing from anybody.
     /// Any other is asked about in its own row.
     fn choose(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(wifi) = self.networks.get(index).filter(|wifi| !wifi.active) else { return };
+        let Some(wifi) = self.links.read(cx).networks.get(index).filter(|wifi| !wifi.active) else { return };
         self.failure.clear();
         if wifi.secured && !wifi.known {
+            let ssid = wifi.ssid.clone();
             let password = cx.new(|cx| Field::new("Password", cx).secret());
             window.focus(&password.focus_handle(cx), cx);
-            self.asking = Some((wifi.ssid.clone(), password));
+            self.asking = Some((ssid, password));
             return cx.notify();
         }
         self.join(wifi.ssid.clone(), String::new(), cx);
@@ -163,7 +88,8 @@ impl Network {
                     Ok(()) => network.asking = None,
                     Err(why) => network.failure = why,
                 }
-                network.look(Duration::ZERO, cx);
+                network.links.update(cx, |links, cx| links.refresh(Duration::ZERO, cx));
+                cx.notify();
             });
         })
         .detach();
@@ -172,33 +98,19 @@ impl Network {
     /// Forgetting throws a password away, so the bin is pressed twice: once
     /// to say which, and again to mean it.
     fn forget(&mut self, ssid: String, cx: &mut Context<Self>) {
-        if self.forgetting != ssid {
-            self.forgetting = ssid.clone();
-            cx.notify();
-            cx.spawn(async move |network, cx| {
-                cx.background_executor().timer(ARMED).await;
-                let _ = network.update(cx, |network: &mut Network, cx| {
-                    if network.forgetting == ssid {
-                        network.forgetting.clear();
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-            return;
-        }
-        self.forgetting.clear();
+        let Some(ssid) = self.forgetting.press(ssid, cx) else { return };
         cx.spawn(async move |network, cx| {
             let forgotten = cx.background_spawn(async move { network::forget(&ssid) }).await;
             let _ = network.update(cx, |network: &mut Network, cx| {
                 network.failure = forgotten.err().unwrap_or_default();
-                network.look(Duration::from_millis(400), cx);
+                network.links.update(cx, |links, cx| links.refresh(Duration::from_millis(400), cx));
+                cx.notify();
             });
         })
         .detach();
     }
 
-    fn wireless(&self, index: usize, wifi: &services::Wifi, cx: &mut Context<Self>) -> AnyElement {
+    fn wireless(&self, index: usize, wifi: &services::Wifi, cx: &Context<Self>) -> AnyElement {
         let asking = self.asking.as_ref().filter(|(ssid, _)| *ssid == wifi.ssid);
         let note = match () {
             _ if self.joining == wifi.ssid => "Joining",
@@ -218,7 +130,7 @@ impl Network {
                 >
                     {...(wifi.known).then(|| rsx! {
                         <div
-                            base={press_twice("delete", self.forgetting == wifi.ssid, "Forget")}
+                            base={press_twice("delete", self.forgetting.target() == Some(&wifi.ssid), "Forget")}
                             id={("forget", index)}
                             onClick={cx.listener(move |network, _, _, cx| {
                                 cx.stop_propagation();
@@ -243,7 +155,8 @@ impl Network {
 impl Render for Network {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let nav = self.reach.nav.clone();
-        let wired: Vec<AnyElement> = self
+        let links = self.links.read(cx);
+        let wired: Vec<AnyElement> = links
             .wired
             .iter()
             .enumerate()
@@ -262,7 +175,7 @@ impl Render for Network {
             .collect();
         let has_wired = !wired.is_empty();
 
-        let wireless: Vec<AnyElement> = self
+        let wireless: Vec<AnyElement> = links
             .networks
             .iter()
             .enumerate()
@@ -280,18 +193,18 @@ impl Render for Network {
                 {section_title("Wireless", !has_wired)}
                 <div base={group()}>
                     <div
-                        base={pressable(row("Wi-Fi", if self.scanning { "Looking for networks" } else { "" }, true))}
+                        base={pressable(row("Wi-Fi", if links.scanning { "Looking for networks" } else { "" }, true))}
                         id="radio"
-                        onClick={cx.listener(|network, _, _, cx| network.toggle_radio(cx))}
+                        onClick={cx.listener(|network, _, _, cx| network.links.update(cx, |links, cx| links.toggle_radio(SETTLED, cx)))}
                     >
-                        {switch(self.radio)}
+                        {...links.radio.map(switch)}
                     </div>
                     {...wireless}
-                    {...(self.radio && self.networks.is_empty()).then(|| nothing("wifi_find", "No networks in range"))}
-                    {...(!self.radio).then(|| nothing("signal_wifi_off", "Wi-Fi is off"))}
+                    {...(links.radio == Some(true) && links.networks.is_empty()).then(|| nothing("wifi_find", "No networks in range"))}
+                    {...(links.radio == Some(false)).then(|| nothing("signal_wifi_off", "Wi-Fi is off"))}
                 </div>
                 {...(!self.failure.is_empty()).then(|| rsx! {
-                    <div class="pt-[10px]" text_size={px(12.)} text_color={theme::alert()}>{SharedString::from(self.failure.clone())}</div>
+                    <div class="pt-[10px]" text_size={px(12.)} text_color={theme::alert()}>{SharedString::from(&self.failure)}</div>
                 })}
             </div>
         }
@@ -311,6 +224,7 @@ pub struct Ethernet {
     gateway: Entity<Field>,
     dns: Entity<Field>,
     saving: bool,
+    reading: Option<gpui::Task<()>>,
     failure: String,
 }
 
@@ -332,6 +246,7 @@ impl Ethernet {
             kept: None,
             addressing: Addressing::Automatic,
             saving: false,
+            reading: None,
             failure: String::new(),
         };
         page.look(Duration::ZERO, cx);
@@ -340,7 +255,7 @@ impl Ethernet {
 
     fn look(&mut self, after: Duration, cx: &mut Context<Self>) {
         let (interface, connection) = (self.interface.clone(), self.connection.clone());
-        cx.spawn(async move |page, cx| {
+        self.reading = Some(cx.spawn(async move |page, cx| {
             cx.background_executor().timer(after).await;
             let found = cx
                 .background_spawn(async move {
@@ -367,8 +282,7 @@ impl Ethernet {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn toggle(&mut self, cx: &mut Context<Self>) {
@@ -507,7 +421,7 @@ impl Render for Ethernet {
                     </div>
                 })}
                 {...(!self.failure.is_empty()).then(|| rsx! {
-                    <div class="pt-[10px]" text_size={px(12.)} text_color={theme::alert()}>{SharedString::from(self.failure.clone())}</div>
+                    <div class="pt-[10px]" text_size={px(12.)} text_color={theme::alert()}>{SharedString::from(&self.failure)}</div>
                 })}
             </div>
         }

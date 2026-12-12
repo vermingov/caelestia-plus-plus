@@ -129,12 +129,10 @@ impl<K> Frame<K> {
     }
 }
 
-/// Draws one frame into `frame` and submits it: waits for the card to be
-/// done with the frame's last use, has `fill` write what changes, records
-/// with `record` inside `pass` over the whole image — once, where `key` says
-/// a recording for it can be kept — and submits, waiting on `waits` and
-/// signalling `signals` and the frame's fence. A pass that clears, clears to
-/// nothing at all.
+/// Draws a frame after the caller has checked its fence (direct) or waited
+/// for it (swapchain). `fill` writes what changes. `record` runs inside
+/// `pass` unless `key` matches the previous recording. Submission waits on
+/// `waits` and signals `signals` and the frame's fence.
 #[allow(clippy::too_many_arguments)]
 pub fn draw<K: Copy + PartialEq, const WAITS: usize>(
     card: &Card,
@@ -149,10 +147,9 @@ pub fn draw<K: Copy + PartialEq, const WAITS: usize>(
 ) -> Result<(), Fault> {
     let device = &card.device;
     // SAFETY: the frame's own fence, buffer, command buffer and framebuffer;
-    // the wait means the card is done with all of them before they are
-    // touched again.
+    // the caller observed the fence signalled and has exclusive access
+    // to the frame until submission.
     unsafe {
-        device.wait_for_fences(&[frame.done], true, PATIENCE)?;
         device.reset_fences(&[frame.done])?;
         fill(&frame.data);
         if key.is_none() || frame.recorded != key {

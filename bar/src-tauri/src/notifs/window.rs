@@ -8,10 +8,6 @@
 //! pointer only where the page says something is drawn, so the rest of it is
 //! not there as far as any window underneath is concerned.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
-
 use tauri::{AppHandle, WebviewWindow};
 
 use crate::Rect;
@@ -30,8 +26,14 @@ pub type Monitor = gtk::gdk::Monitor;
 #[cfg(not(feature = "layer-shell"))]
 pub type Monitor = ();
 
+const PREFIX: &str = "notifs-";
+
 pub fn label(output: &str) -> String {
-    format!("notifs-{output}")
+    format!("{PREFIX}{output}")
+}
+
+pub fn output(label: &str) -> Option<&str> {
+    label.strip_prefix(PREFIX)
 }
 
 /// Builds the surface for one output.
@@ -137,31 +139,4 @@ pub fn set_reach(window: &WebviewWindow, boxes: Vec<Rect>) {
 #[cfg(not(feature = "layer-shell"))]
 pub fn set_reach(window: &WebviewWindow, boxes: Vec<Rect>) {
     let _ = if boxes.is_empty() { window.hide() } else { window.show() };
-}
-
-/// Where the pointer is, measured from this surface's own corner.
-///
-/// The page cannot be trusted to know: a pointer that leaves the input region
-/// produces no event, so the last thing the page heard is that it was still
-/// inside. The compositor is asked instead, as the bar does for its popouts.
-pub fn pointer(window: &WebviewWindow, output: &str) -> Option<(i32, i32)> {
-    let (x, y) = crate::hypr::cursor()?;
-    let (left, top) = origin(window.label(), output)?;
-    Some((x - left, y - top))
-}
-
-/// Where a surface sits, remembered for a few seconds: it moves only when an
-/// output does, and asking costs a full listing of every layer.
-fn origin(label: &str, output: &str) -> Option<(i32, i32)> {
-    static ORIGINS: OnceLock<Mutex<HashMap<String, ((i32, i32), Instant)>>> = OnceLock::new();
-    let mut origins = ORIGINS.get_or_init(Mutex::default).lock().ok()?;
-
-    if let Some((origin, read)) = origins.get(label) {
-        if read.elapsed() < Duration::from_secs(5) {
-            return Some(*origin);
-        }
-    }
-    let origin = crate::hypr::layer_origin_on(output, NAMESPACE)?;
-    origins.insert(label.to_string(), (origin, Instant::now()));
-    Some(origin)
 }

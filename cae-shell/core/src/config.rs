@@ -64,13 +64,10 @@ impl Snapshot {
 }
 
 pub fn path(file: File) -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let (variable, fallback, name) = match file {
-        File::Shell => ("XDG_CONFIG_HOME", ".config", "shell.json"),
-        File::Prefs => ("XDG_STATE_HOME", ".local/state", "prefs.json"),
-    };
-    let base = std::env::var(variable).map(PathBuf::from).unwrap_or_else(|_| Path::new(&home).join(fallback));
-    Some(base.join("caelestia").join(name))
+    match file {
+        File::Shell => crate::paths::shell_file(),
+        File::Prefs => crate::paths::prefs_file(),
+    }
 }
 
 /// A file that is missing, empty or not JSON reads as nothing at all, and
@@ -108,6 +105,10 @@ pub fn lookup<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').try_fold(root, |node, name| node.get(name))
 }
 
+pub fn flag(root: &Value, path: &str, otherwise: bool) -> bool {
+    lookup(root, path).and_then(Value::as_bool).unwrap_or(otherwise)
+}
+
 /// Sets one key, making whatever objects lie between the root and it. What
 /// is in the way and is not an object is replaced: a path through it is what
 /// was asked for.
@@ -131,27 +132,26 @@ pub fn write(key: Key, value: Value) -> Result<(), String> {
     write_at(&path, key.path, value)
 }
 
-fn write_at(file: &Path, path: &str, value: Value) -> Result<(), String> {
+pub(crate) fn write_at(file: &Path, path: &str, value: Value) -> Result<(), String> {
     let _one_at_a_time = WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
+    // Atomic replacement should update linked settings, not replace the link.
+    let target = file.is_symlink().then(|| file.canonicalize()).transpose()
+        .map_err(|error| format!("cannot resolve {}: {error}", file.display()))?;
+    let file = target.as_deref().unwrap_or(file);
     let mut root = match std::fs::read_to_string(file) {
         Ok(text) if text.trim().is_empty() => Value::Null,
         // A file somebody broke by hand is still theirs. Written over, the
         // one key set here would be all that was left of it.
-        Ok(text) => serde_json::from_str(&text).map_err(|error| format!("{} is not valid JSON: {error}", file.display()))?,
+        Ok(text) => Value::Object(
+            serde_json::from_str(&text).map_err(|error| format!("{} is not a valid JSON object: {error}", file.display()))?,
+        ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
         Err(error) => return Err(format!("cannot read {}: {error}", file.display())),
     };
     put(&mut root, path, value);
 
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| format!("cannot make {}: {error}", parent.display()))?;
-    }
-    // Beside it and then moved over it: a shell killed mid-write leaves the
-    // old file, not the first half of the new one.
-    let beside = file.with_extension("json.new");
-    std::fs::write(&beside, indented(&root)).map_err(|error| format!("cannot write {}: {error}", beside.display()))?;
-    std::fs::rename(&beside, file).map_err(|error| format!("cannot replace {}: {error}", file.display()))
+    crate::paths::write_atomic(file, indented(&root)).map_err(|error| format!("cannot update {}: {error}", file.display()))
 }
 
 /// Four spaces, which is how the QML shell writes the same file: the two
@@ -256,6 +256,24 @@ mod tests {
         let refused = write_at(&scratch.0, "bar.persistent", json!(false));
         assert!(refused.is_err(), "a broken file was written over");
         assert_eq!(std::fs::read_to_string(&scratch.0).unwrap(), broken);
+    }
+
+    #[test]
+    fn saving_a_linked_mode_updates_its_target_and_preserves_other_keys() {
+        let scratch = Scratch::holding("linked", r#"{"caffeine":true}"#);
+        let link = scratch.0.with_file_name("features.json");
+        std::os::unix::fs::symlink("shell.json", &link).unwrap();
+        write_at(&link, "lidStay", json!(true)).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(read_at(&scratch.0), json!({"caffeine": true, "lidStay": true}));
+    }
+
+    #[test]
+    fn valid_non_object_files_are_not_overwritten() {
+        let other = r#"["user data"]"#;
+        let scratch = Scratch::holding("non-object", other);
+        assert!(write_at(&scratch.0, "lidStay", json!(true)).is_err());
+        assert_eq!(std::fs::read_to_string(&scratch.0).unwrap(), other);
     }
 
     #[test]

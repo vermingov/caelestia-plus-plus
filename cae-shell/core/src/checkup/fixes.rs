@@ -66,6 +66,15 @@ impl Fix {
     }
 }
 
+/// One literal argument in the shell command shown before a repair.
+pub(super) fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+pub(super) fn from_checkout(checkout: &std::path::Path, script: &str) -> String {
+    format!("bash {}", quote(&checkout.join(script).to_string_lossy()))
+}
+
 /// A fix that runs as the user. Nothing asks for a password.
 pub fn user(label: &str, summary: &str, commands: Vec<String>) -> Fix {
     let run = commands.join(" && ");
@@ -113,13 +122,12 @@ pub fn install(package: &str) -> Fix {
     .of_package(package)
 }
 
-/// The updater rather than a command: pulling the checkout forward is its
-/// job, not a shell line's.
+/// Use the same interactive updater as the Updates page.
 pub fn update_the_shell() -> Fix {
     let mut fix = Fix::new(
         "Update",
-        "Pulls origin/main into the shell checkout and restarts the shell. Local files are not touched beyond git's fast-forward.",
-        vec!["git pull --ff-only origin main".to_string()],
+        "Opens a terminal to update to the latest release, refresh installed components, run migrations and restart the shell. You may be asked for a password.",
+        vec!["cae".to_string()],
         Vec::new(),
     );
     fix.updates_the_shell = true;
@@ -145,7 +153,7 @@ pub fn everything(packages: &[String], halves: &[String], checkout: &std::path::
         commands.push(format!("pacman -S --needed --noconfirm {}", packages.join(" ")));
     }
     for dir in halves {
-        commands.push(format!("bash '{}/system/{dir}/install.sh'", checkout.display()));
+        commands.push(from_checkout(checkout, &format!("system/{dir}/install.sh")));
     }
     (!commands.is_empty()).then(|| {
         pacman(
@@ -193,6 +201,24 @@ mod tests {
         assert_eq!(both.commands.len(), 3, "the lock guard, the packages, the half");
         assert!(both.commands[1].contains("swappy"));
         assert!(both.commands[2].contains("/x/system/max-perf/install.sh"));
+    }
+
+    #[test]
+    fn checkout_paths_stay_one_literal_argument() {
+        let path = "/home/O'Brien | 💻/my shell";
+        let script = from_checkout(std::path::Path::new(path), "system/test.sh");
+        let output = std::process::Command::new("sh")
+            .args(["-c", &format!("set -- {script}; printf '%s\\n' \"$#\" \"$2\"")])
+            .output().unwrap();
+        assert_eq!(output.stdout, format!("2\n{path}/system/test.sh\n").as_bytes());
+    }
+
+    #[test]
+    fn release_updates_use_the_interactive_updater() {
+        let fix = update_the_shell();
+        assert!(fix.updates_the_shell);
+        assert!(fix.exec.is_empty());
+        assert_eq!(fix.commands, ["cae"]);
     }
 
     #[test]

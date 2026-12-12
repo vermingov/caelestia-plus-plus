@@ -8,6 +8,8 @@ export default defineConfig({
     plugins: [vue()],
     base: "./",
     clearScreen: false,
-    server: { port: 1420, strictPort: true },
+    // Resolve shared files from the standalone host's own dependencies.
+    resolve: { dedupe: ["vue", "@tauri-apps/api"] },
+    server: { port: 1420, strictPort: true, fs: { allow: [".", "../bar/src"] } },
     build: { target: "esnext", emptyOutDir: true }
 });

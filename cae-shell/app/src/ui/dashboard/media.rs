@@ -1,27 +1,24 @@
 //! What is playing: its cover, where in it the player is, and the words to
 //! it as they are sung.
 
+mod lyrics;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use cae_core::{config, lyrics, media, web};
+use cae_core::{config, media, paths, web};
 use gpui::{
-    AnyElement, AppContext, Context, FontWeight, IntoElement, ObjectFit, Render, ScrollHandle, SharedString, Task, Window,
-    div, img, point, prelude::*, px,
+    AnyElement, AppContext, Context, FontWeight, IntoElement, ObjectFit, Render, SharedString, Task, Window,
+    div, img, prelude::*, px,
 };
 
 use super::pane::Reach;
-use crate::ease::{Curve, Tween};
+use self::lyrics::Lyrics;
 use crate::theme;
 use crate::ui::glyph::glyph;
 use crate::ui::pictures::Pictures;
-use crate::ui::rsx;
 use crate::ui::slider::{Slide, slider};
-
-/// How tall a line of the words is, which is what lets the one being sung be
-/// kept in the middle by arithmetic.
-const LINE: f32 = 34.;
-const FOLLOW: Duration = Duration::from_millis(420);
+use crate::ui::rsx;
 
 /// Where a player said it was, and when it said so. Between sayings the
 /// position is that, plus however long it has been playing since.
@@ -31,10 +28,41 @@ struct Heard {
     at: Instant,
 }
 
-enum Words {
-    Looking,
-    Found(Vec<lyrics::Line>),
-    None,
+/// Paused players can still seek. Suppress only repeated stationary readings.
+fn position_changed(before: Option<i64>, position: Option<i64>, playing: bool) -> bool {
+    before != position || (playing && position.is_some())
+}
+
+/// Players often send artwork after the title, or change playback status
+/// without changing either. Only refresh the parts whose inputs changed.
+#[derive(Debug, PartialEq)]
+struct Changes {
+    cover: bool,
+    lyrics: bool,
+    position: bool,
+    seek_target: bool,
+}
+
+impl Changes {
+    fn between(before: Option<&media::NowPlaying>, next: &media::NowPlaying) -> Self {
+        let lyrics = before.is_none_or(|old| old.artist != next.artist || old.title != next.title);
+        let seek_target = before.is_none_or(|old| old.bus != next.bus || old.track != next.track);
+        Self {
+            cover: before.is_none_or(|old| old.art != next.art),
+            lyrics,
+            position: lyrics || seek_target,
+            seek_target,
+        }
+    }
+
+    fn retry_missing(&mut self, cover_missing: bool, lyrics_missing: bool) {
+        self.cover |= cover_missing;
+        self.lyrics |= lyrics_missing;
+    }
+}
+
+fn selected<'a>(players: &'a [media::NowPlaying], chosen: &str) -> Option<&'a media::NowPlaying> {
+    players.iter().find(|player| player.bus == chosen).or_else(|| players.first())
 }
 
 pub struct Media {
@@ -43,17 +71,15 @@ pub struct Media {
     /// until somebody chooses.
     chosen: String,
     heard: Option<Heard>,
-    /// The track the cover and the words are of: they are looked for again
-    /// only when this changes.
-    track: (String, String),
+    artwork: Option<Task<()>>,
     cover: Option<PathBuf>,
-    words: Words,
-    sung: Option<usize>,
-    scrolled: Tween,
-    list: ScrollHandle,
+    lyrics: Lyrics,
     seek: Slide,
     pictures: Pictures,
-    next_line: Option<Task<()>>,
+    visible: bool,
+    every: Duration,
+    looking: Option<Task<()>>,
+    polling: Option<Task<()>>,
 }
 
 fn minutes(microseconds: i64) -> String {
@@ -64,125 +90,152 @@ fn minutes(microseconds: i64) -> String {
 /// A cover as a file: a player's own file as it is, one on the web fetched
 /// once into the cache.
 fn cover_of(art: &str) -> Option<PathBuf> {
-    if let Some(path) = art.strip_prefix("file://") {
-        return Some(PathBuf::from(path)).filter(|path| path.is_file());
+    let available = |path: &PathBuf| path.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+    if art.starts_with("file:") {
+        return paths::file_uri(art).filter(available);
     }
-    if !art.starts_with("http") {
+    if !art.starts_with("http://") && !art.starts_with("https://") {
         return None;
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let cache = std::env::var_os("XDG_CACHE_HOME").map_or_else(|| home.join(".cache"), PathBuf::from).join("caelestia/covers");
-    let name: u64 = art.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3));
+    let cache = paths::cache_dir(std::env::var_os("HOME")?).join("covers");
+    let name = paths::cache_key(art.as_bytes());
     let kept = cache.join(format!("{name:016x}"));
-    if kept.is_file() {
+    if available(&kept) {
         return Some(kept);
     }
-    std::fs::create_dir_all(&cache).ok()?;
     web::download(art, &kept).then_some(kept)
 }
 
 impl Media {
     pub fn new(reach: &Reach, cx: &mut Context<Self>) -> Media {
-        let shell = config::read(config::File::Shell);
-        let every = config::lookup(&shell, "dashboard.mediaUpdateInterval").and_then(serde_json::Value::as_u64).unwrap_or(500);
+        let shell = reach.feeds.shell(cx);
+        let every = config::lookup(shell, "dashboard.mediaUpdateInterval").and_then(serde_json::Value::as_u64).unwrap_or(500);
 
         // The bar already hears when what is playing changes. The position is
         // asked for, because no player announces it.
         let tracks = cx.observe(&reach.feeds.media, |page: &mut Media, _, cx| page.look(cx));
         cx.on_release(move |_, _| drop(tracks)).detach();
-        cx.spawn(async move |page, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(every.clamp(100, 5000))).await;
-                if page.update(cx, |page: &mut Media, cx| page.listen(cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
         let mut page = Media {
             players: Vec::new(),
             chosen: String::new(),
             heard: None,
-            track: Default::default(),
+            artwork: None,
             cover: None,
-            words: Words::None,
-            sung: None,
-            scrolled: Tween::still(0.),
-            list: ScrollHandle::new(),
+            lyrics: Lyrics::new(),
             seek: Slide::default(),
             pictures: Pictures::new(cx),
-            next_line: None,
+            visible: true,
+            every: Duration::from_millis(every.clamp(100, 5000)),
+            looking: None,
+            polling: None,
         };
         page.look(cx);
         page
     }
 
     fn shown(&self) -> Option<&media::NowPlaying> {
-        self.players.iter().find(|player| player.bus == self.chosen).or_else(|| self.players.first())
+        selected(&self.players, &self.chosen)
+    }
+
+    pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.visible = visible;
+        if visible {
+            self.look(cx);
+        } else {
+            self.looking = None;
+            self.polling = None;
+            self.lyrics.pause();
+        }
     }
 
     /// Reads the players again, and if the track has changed, finds its
     /// cover and its words.
     fn look(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |page, cx| {
-            let players = cx.background_spawn(async { media::all() }).await;
-            let _ = page.update(cx, |page: &mut Media, cx| {
-                page.players = players;
-                page.follow_track(cx);
-                page.listen(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn follow_track(&mut self, cx: &mut Context<Self>) {
-        let Some(now) = self.shown().cloned() else {
-            (self.track, self.cover, self.words, self.sung) = (Default::default(), None, Words::None, None);
-            return;
-        };
-        let track = (now.title.clone(), now.artist.clone());
-        if track == self.track {
+        if !self.visible {
             return;
         }
-        (self.track, self.cover, self.words, self.sung, self.heard) = (track.clone(), None, Words::Looking, None, None);
-        self.scrolled.jump(0.);
-
-        cx.spawn(async move |page, cx| {
-            let wanted = track.clone();
-            let found = cx
-                .background_spawn(async move {
-                    let shell = config::read(config::File::Shell);
-                    let said = |path: &str| config::lookup(&shell, path).and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
-                    let folder = Some(said("paths.lyricsDir")).filter(|folder| !folder.is_empty()).map_or_else(lyrics::default_folder, PathBuf::from);
-                    let asked = lyrics::Track { title: now.title.clone(), artist: now.artist.clone(), album: now.album.clone(), length: now.length / 1_000_000 };
-                    (cover_of(&now.art), lyrics::find(&asked, lyrics::From::named(&said("services.lyricsBackend")), &folder))
-                })
-                .await;
+        self.looking = Some(cx.spawn(async move |page, cx| {
+            let players = cx.background_spawn(async { media::all() }).await;
             let _ = page.update(cx, |page: &mut Media, cx| {
-                // A slower answer about an earlier song is no answer.
-                if page.track == wanted {
-                    page.cover = found.0;
-                    page.words = found.1.map_or(Words::None, Words::Found);
-                    cx.notify();
+                // A hidden page stopped polling. On return an unchanged
+                // track can still have a missing cover or lyrics to recover.
+                if page.players == players && (players.is_empty() || page.polling.is_some()) {
+                    return;
                 }
-            });
-        })
-        .detach();
-    }
-
-    /// Asks the player where it is.
-    fn listen(&mut self, cx: &mut Context<Self>) {
-        let Some(bus) = self.shown().map(|now| now.bus.clone()) else { return };
-        cx.spawn(async move |page, cx| {
-            let position = cx.background_spawn(async move { media::position(&bus) }).await;
-            let _ = page.update(cx, |page: &mut Media, cx| {
-                page.heard = position.map(|position| Heard { position, at: Instant::now() });
+                let old = std::mem::replace(&mut page.players, players);
+                let before = selected(&old, &page.chosen);
+                let next = page.shown();
+                let changes = next.map(|now| Changes::between(before, now));
+                let repoll = page.polling.is_none() || changes.as_ref().is_none_or(|change| change.position)
+                    || before.map(|p| p.playing) != next.map(|p| p.playing);
+                page.follow_track(changes, cx);
+                if repoll {
+                    page.listen(cx);
+                }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
+    }
+
+    fn follow_track(&mut self, changes: Option<Changes>, cx: &mut Context<Self>) {
+        // Old writes can finish against their original track. A player
+        // change must not replace its last seek or inherit its held thumb.
+        if changes.as_ref().is_none_or(|change| change.seek_target) {
+            self.seek = Slide::default();
+        }
+        let Some(mut changes) = changes else {
+            self.lyrics = Lyrics::new();
+            self.artwork = None;
+            (self.cover, self.heard) = (None, None);
+            return;
+        };
+        if changes.position || self.polling.is_none() {
+            changes.retry_missing(self.cover.is_none() && self.artwork.is_none(), self.lyrics.missing());
+        }
+        if changes.position {
+            self.heard = None;
+        }
+        // Keep independent tasks so local artwork can appear immediately
+        // while a lyrics provider is still answering, and vice versa.
+        if changes.cover {
+            self.cover = None;
+            self.artwork = self.shown().filter(|now| !now.art.is_empty()).map(|now| {
+                let art = now.art.clone();
+                crate::ui::read_after(cx, Duration::ZERO, move || cover_of(&art), |page, cover| {
+                    page.artwork = None;
+                    page.cover = cover;
+                    page.visible && page.cover.is_some()
+                })
+            });
+        }
+        if changes.lyrics && let Some(now) = self.shown() {
+            self.lyrics = Lyrics::load(now, cx);
+        }
+    }
+
+    /// One sequential poller per visible player. Replacing it also discards
+    /// any pending response from the previous player.
+    fn listen(&mut self, cx: &mut Context<Self>) {
+        self.polling = None;
+        let Some(mut bus) = self.shown().map(|now| now.bus.clone()) else { return };
+        let every = self.every;
+        self.polling = Some(cx.spawn(async move |page, cx| {
+            loop {
+                let (position, name) = cx.background_spawn(async move { (media::position(&bus), bus) }).await;
+                bus = name;
+                let landed = page.update(cx, |page: &mut Media, cx| {
+                    let before = page.heard.map(|heard| heard.position);
+                    page.heard = position.map(|position| Heard { position, at: Instant::now() });
+                    if position_changed(before, position, page.shown().is_some_and(|now| now.playing)) {
+                        cx.notify();
+                    }
+                });
+                if landed.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(every).await;
+            }
+        }));
     }
 
     /// Where the player is now, in microseconds.
@@ -230,48 +283,6 @@ impl Media {
             </div>
         }
     }
-
-    fn words(&mut self, position: i64) -> AnyElement {
-        let lines = match &self.words {
-            Words::Found(lines) => lines,
-            Words::Looking => return quiet("lyrics", "Looking for the words"),
-            Words::None => return quiet("music_off", if self.shown().is_some() { "No words found for this one" } else { "Nothing is playing" }),
-        };
-        let sung = lyrics::current(lines, position / 1000);
-        if sung != self.sung {
-            self.sung = sung;
-            self.scrolled.go(sung.unwrap_or(0) as f32, FOLLOW, Curve::Settle);
-        }
-        // The line being sung is kept four lines down: what has been sung is
-        // above it, and more of what is to come is below.
-        let lead = 4.;
-        self.list.set_offset(point(px(0.), px(-(self.scrolled.value() - lead).max(0.) * LINE)));
-
-        rsx! {
-            <div id="words" class="flex flex-col flex-1 min-h-[0px] px-[28px] py-[14px] overflow-y-scroll" track_scroll={&self.list}>
-                {for (index, line) in lines.iter().enumerate() {
-                    <div
-                        key={index}
-                        class="flex flex-none items-center truncate"
-                        h={px(LINE)}
-                        text_size={px(if Some(index) == sung { 17. } else { 14. })}
-                        font_weight={if Some(index) == sung { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }}
-                        text_color={match sung {
-                            Some(sung) if index == sung => theme::accent(),
-                            Some(sung) if index < sung => theme::text_faint(),
-                            _ => theme::text_dim(),
-                        }}
-                    >
-                        {SharedString::from(line.text.clone())}
-                    </div>
-                }}
-                // Room under the last line for it to be sung in the same
-                // place the others were.
-                <div class="flex-none" h={px(LINE * 6.)} />
-            </div>
-        }
-        .into_any_element()
-    }
 }
 
 fn quiet(symbol: &'static str, says: &'static str) -> AnyElement {
@@ -286,28 +297,28 @@ fn quiet(symbol: &'static str, says: &'static str) -> AnyElement {
 
 impl Render for Media {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.pictures.keep_only(self.cover.clone(), window, cx);
-        self.next_line = None;
+        self.pictures.keep_one(self.cover.as_ref(), window, cx);
         let Some(now) = self.shown() else {
             return quiet("music_note", "Nothing is playing");
         };
         let position = self.position();
         let playing = now.playing;
-        let title = if now.title.is_empty() { now.identity.clone() } else { now.title.clone() };
+        let title = SharedString::from(now.display_title());
         let (artist, album, length) = (now.artist.as_str(), now.album.as_str(), now.length);
         let can_seek = now.can_seek && length > 0 && !now.track.is_empty();
         let by = match (artist, album) {
-            ("", album) => album.to_string(),
-            (artist, "") => artist.to_string(),
-            _ => format!("{artist} · {album}"),
+            ("", _) => SharedString::from(&now.album),
+            (_, "") => SharedString::from(&now.artist),
+            _ => format!("{artist} · {album}").into(),
         };
 
-        let seek_to = {
-            let target = (now.bus.clone(), now.track.clone());
-            move |seconds: i64, cx: &mut gpui::App| {
-                let (bus, track) = target.clone();
-                cx.background_spawn(async move { media::set_position(&bus, &track, seconds * 1_000_000) }).detach();
-            }
+        let progress = if can_seek {
+            let bus = SharedString::from(&now.bus);
+            let track = SharedString::from(&now.track);
+            let seek_to = move |seconds: i64| media::set_position(&bus, &track, seconds * 1_000_000);
+            slider(&self.seek, position / 1_000_000, (0, length / 1_000_000), seek_to).into_any_element()
+        } else {
+            rsx! { <div class="flex-none h-[4px] my-[6px] rounded-full" bg={theme::white(0.07)} /> }.into_any_element()
         };
         let shown_at = self.seek.showing(position / 1_000_000) * 1_000_000;
 
@@ -328,33 +339,22 @@ impl Render for Media {
                         text_color={if is_shown { theme::accent() } else { theme::text_dim() }}
                         when={(!is_shown, |button| button.hover(|style| style.bg(theme::white(0.08)).text_color(theme::text())))}
                         onClick={cx.listener(move |page, _, _, cx| {
-                            page.chosen = bus.clone();
-                            page.follow_track(cx);
+                            let changes = selected(&page.players, &bus).map(|next| Changes::between(page.shown(), next));
+                            page.chosen.clone_from(&bus);
+                            page.follow_track(changes, cx);
                             page.listen(cx);
                             cx.notify();
                         })}
                     >
-                        <div class="truncate">{player.identity.clone()}</div>
+                        <div class="truncate">{SharedString::from(&player.identity)}</div>
                     </div>
                 }
                 .into_any_element()
             })
             .collect();
 
-        // Only the line transition needs a repaint every frame. Between
-        // lines, wake when the displayed second or the lyric changes.
-        let words = self.words(position);
-        if !self.scrolled.done() {
-            window.request_animation_frame();
-        } else if playing && self.heard.is_some() && (length <= 0 || position < length)
-            && let Words::Found(lines) = &self.words
-        {
-            let delay = next_change(lines, self.sung, position);
-            self.next_line = Some(cx.spawn(async move |page, cx| {
-                cx.background_executor().timer(delay).await;
-                let _ = page.update(cx, |_, cx| cx.notify());
-            }));
-        }
+        let ticking = playing && self.heard.is_some() && (length <= 0 || position < length);
+        let words = self.lyrics.view(position, ticking, window, cx);
 
         rsx! {
             <div class="flex size-full" image_cache={self.pictures.cache()}>
@@ -373,11 +373,7 @@ impl Render for Media {
                         </div>
                     </div>
                     <div class="flex flex-col gap-[6px]">
-                        {if can_seek {
-                            slider(&self.seek, position / 1_000_000, (0, length / 1_000_000), seek_to).into_any_element()
-                        } else {
-                            rsx! { <div class="flex-none h-[4px] my-[6px] rounded-full" bg={theme::white(0.07)} /> }.into_any_element()
-                        }}
+                        {progress}
                         <div class="flex justify-between" text_size={px(12.)} text_color={theme::text_dim()} font_features={theme::tabular()}>
                             <div>{minutes(shown_at)}</div>
                             <div>{if length > 0 { minutes(length) } else { String::new() }}</div>
@@ -393,24 +389,56 @@ impl Render for Media {
     }
 }
 
-fn next_change(lines: &[lyrics::Line], sung: Option<usize>, position: i64) -> Duration {
-    let second = 1_000_000 - position.rem_euclid(1_000_000);
-    let next = lines.get(sung.map_or(0, |index| index + 1));
-    let until = next.map(|line| line.at.saturating_mul(1000).saturating_sub(position)).unwrap_or(second);
-    Duration::from_micros(until.clamp(1_000, second.max(1_000)) as u64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn wake_at_the_next_lyric_or_clock_tick() {
-        let lines = [lyrics::Line { at: 350, text: String::new() }, lyrics::Line { at: 3100, text: String::new() }];
-        assert_eq!(next_change(&lines, None, 100_000), Duration::from_millis(250));
-        assert_eq!(next_change(&lines, Some(0), 400_000), Duration::from_millis(600));
-        assert_eq!(next_change(&lines, Some(0), 3_040_000), Duration::from_millis(60));
-        assert_eq!(next_change(&lines, Some(1), 3_500_000), Duration::from_millis(500));
+    fn late_artwork_replaces_only_the_cover() {
+        let old = media::NowPlaying { title: "Song".into(), artist: "Artist".into(), ..Default::default() };
+        let mut next = old.clone();
+        next.playing = true;
+        assert_eq!(Changes::between(Some(&old), &next), Changes { cover: false, lyrics: false, position: false, seek_target: false });
+        next.art = "file:///new.jpg".into();
+        assert_eq!(Changes::between(Some(&old), &next), Changes { cover: true, lyrics: false, position: false, seek_target: false });
+        next.bus = "player-2".into();
+        assert_eq!(Changes::between(Some(&old), &next), Changes { cover: true, lyrics: false, position: true, seek_target: true });
+        next.title = "Another".into();
+        next.art.clear();
+        assert_eq!(Changes::between(Some(&old), &next), Changes { cover: false, lyrics: true, position: true, seek_target: true });
+    }
+
+    #[test]
+    fn only_a_different_player_or_track_changes_the_seek_target() {
+        let old = media::NowPlaying { bus: "player".into(), track: "/1".into(), ..Default::default() };
+        let mut next = old.clone();
+        next.artist = "New credit".into();
+        let change = Changes::between(Some(&old), &next);
+        assert!(change.position && !change.seek_target);
+        next.track = "/2".into();
+        assert!(Changes::between(Some(&old), &next).seek_target);
+        next.track.clone_from(&old.track);
+        next.bus = "other".into();
+        assert!(Changes::between(Some(&old), &next).seek_target);
+    }
+
+    #[test]
+    fn reopening_retries_only_missing_results_without_resetting_position() {
+        let song = media::NowPlaying::default();
+        for (missing, lyrics) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut changes = Changes::between(Some(&song), &song);
+            changes.retry_missing(missing, lyrics);
+            assert_eq!(changes, Changes { cover: missing, lyrics, position: false, seek_target: false });
+        }
+    }
+
+    #[test]
+    fn paused_seeks_and_lost_position_still_redraw() {
+        assert!(!position_changed(Some(42), Some(42), false));
+        assert!(position_changed(Some(42), Some(43), false));
+        assert!(position_changed(Some(42), Some(42), true));
+        assert!(position_changed(Some(42), None, false));
+        assert!(!position_changed(None, None, true));
     }
 
     #[test]

@@ -106,14 +106,12 @@ pub fn worth_inspecting(comm: &str, exe: Option<&Exe>) -> bool {
     }
 }
 
-/// Read everything the judgement needs, in increasing order of cost. The
-/// network-stdio test reads four `/proc/net` tables, so it only runs for a
-/// process that could be a reverse shell and is not already a detection.
+/// Only check network stdio for interpreters that haven't already triggered
+/// another detection. Reading the kernel socket tables can be expensive.
 pub fn inspect(pid: u32) -> Snapshot {
     let comm = procfs::comm(pid).unwrap_or_default();
-    let exe = procfs::exe(pid);
-    let (path, deleted) = match &exe {
-        Some(e) => (e.path.clone(), e.deleted),
+    let (path, deleted) = match procfs::exe(pid) {
+        Some(e) => (e.path, e.deleted),
         None => (String::new(), false),
     };
 
@@ -185,21 +183,47 @@ pub fn judge(snap: &Snapshot) -> Option<Detection> {
 /// True when fd 0, 1 or 2 is a network socket rather than a pty, a pipe or a
 /// unix socket.
 fn stdio_on_network(pid: u32) -> bool {
-    let net = procfs::net_socket_inodes();
-    if net.is_empty() {
-        return false;
-    }
-    (0..=2).any(|fd| {
+    let inodes = [0, 1, 2].map(|fd| {
         procfs::fd_link(pid, fd)
             .as_deref()
             .and_then(procfs::socket_inode)
-            .is_some_and(|inode| net.contains(&inode))
+    });
+    has_network_socket(inodes)
+}
+
+fn has_network_socket(inodes: [Option<u64>; 3]) -> bool {
+    // Terminals, files and pipes need no system-wide table reads.
+    if inodes == [None; 3] {
+        return false;
+    }
+    procfs::NET_FAMILIES.into_iter().any(|(_, family)| {
+        procfs::NetTable::read(family)
+            .sockets()
+            .any(|(_, inode)| inodes.contains(&Some(inode)))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_network_sockets_from_desktop_ipc() {
+        use std::net::UdpSocket;
+        use std::os::unix::{io::AsRawFd, net::UnixStream};
+
+        let unix = UnixStream::pair().unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let inode = |fd| {
+            let link = procfs::fd_link(std::process::id(), fd as u32).unwrap();
+            procfs::socket_inode(&link).unwrap()
+        };
+        let ipc = Some(inode(unix.0.as_raw_fd()));
+        let network = Some(inode(udp.as_raw_fd()));
+        assert!(!has_network_socket([None; 3]));
+        assert!(!has_network_socket([ipc, None, ipc]));
+        assert!(has_network_socket([ipc, None, network]));
+    }
 
     fn snap() -> Snapshot {
         Snapshot {

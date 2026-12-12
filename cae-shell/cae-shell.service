@@ -24,9 +24,9 @@ Type=simple
 EnvironmentFile=-%h/.config/caelestia/cae-shell.env
 ExecStart=%h/.local/bin/cae-shell
 # A shell that falls over is a desktop with nothing on it, so it comes back.
-# Not `always`: one that refuses to start is one that should say so in the
-# log rather than spin.
+# A second shell exits with 3 while the original still owns the desktop.
 Restart=on-failure
+RestartPreventExitStatus=3
 RestartSec=1s
 # Stopping the shell stops the shell, and nothing it started for somebody.
 # Apps are started in scopes of their own, but one started by an older

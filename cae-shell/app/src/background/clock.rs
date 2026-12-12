@@ -10,14 +10,13 @@
 
 use cae_core::config;
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, FontWeight, IntoElement, Pixels, Render, Size, Styled, Window,
+    AppContext, Bounds, Context, FontWeight, IntoElement, Pixels, Render, Size, Styled, Task, Window,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, layer_shell::*, point,
     prelude::*, px,
 };
 use serde_json::Value;
 
 use crate::clock;
-use crate::feeds::Feeds;
 use crate::theme;
 use crate::ui::rsx;
 use crate::ui::screen;
@@ -105,7 +104,7 @@ impl Spot {
 }
 
 /// What the settings say about it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     on: bool,
     /// Everything is drawn at this multiple, the rectangle included.
@@ -120,11 +119,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn read() -> Settings {
-        Settings::said_by(&config::read(config::File::Shell))
-    }
-
-    fn said_by(shell: &Value) -> Settings {
+    pub(super) fn said_by(shell: &Value) -> Settings {
         let at = |path: &str| config::lookup(shell, path);
         let flag = |path: &str, otherwise: bool| at(path).and_then(Value::as_bool).unwrap_or(otherwise);
         let number = |path: &str, otherwise: f64| at(path).and_then(Value::as_f64).unwrap_or(otherwise);
@@ -158,27 +153,28 @@ impl Settings {
 }
 
 /// The face, and the windows it is drawn in — one per output.
+#[derive(Default)]
 pub struct Clocks {
-    settings: Settings,
     open: Vec<WindowHandle<Face>>,
-    /// What the open windows were made for, so that nothing is remade while
-    /// nothing has changed.
     showing: Option<(Settings, Vec<DisplayId>)>,
+    minute: Option<Task<()>>,
 }
 
 impl Clocks {
-    pub fn new(cx: &mut Context<Self>) -> Clocks {
-        // The minute turns whether or not anything else happens.
-        cx.spawn(async move |clocks, cx| {
-            loop {
-                cx.background_executor().timer(clock::until_next_minute()).await;
-                if clocks.update(cx, |clocks: &mut Clocks, cx| clocks.retime(cx)).is_err() {
-                    return;
+    // Dropping the task cancels the next tick when the last window closes.
+    fn sync_timer(&mut self, cx: &mut Context<Self>) {
+        if self.open.is_empty() {
+            self.minute = None;
+        } else if self.minute.is_none() {
+            self.minute = Some(cx.spawn(async move |clocks, cx| {
+                loop {
+                    cx.background_executor().timer(clock::until_next_minute()).await;
+                    if clocks.update(cx, |clocks: &mut Clocks, cx| clocks.retime(cx)).is_err() {
+                        return;
+                    }
                 }
-            }
-        })
-        .detach();
-        Clocks { settings: Settings::read(), open: Vec::new(), showing: None }
+            }));
+        }
     }
 
     /// Redraws what is already up, which is all a new minute needs.
@@ -190,17 +186,16 @@ impl Clocks {
 
     /// Opens, closes and moves the windows so that they are what the
     /// settings and the outputs ask for now.
-    pub fn follow(&mut self, ours: bool, cx: &mut Context<Self>) {
-        let wanted = self.settings.on && ours;
+    pub fn follow(&mut self, ours: bool, settings: Settings, cx: &mut Context<Self>) {
+        let wanted = settings.on && ours;
         let displays: Vec<DisplayId> = if wanted { screen::outputs(cx).into_iter().map(|(_, display)| display).collect() } else { Vec::new() };
-        if self.showing.as_ref() == Some(&(self.settings.clone(), displays.clone())) {
+        if self.showing.as_ref().is_some_and(|(previous, outputs)| *previous == settings && *outputs == displays) {
             return;
         }
         for window in self.open.drain(..) {
             let _ = window.update(cx, |_, window, _| window.remove_window());
         }
         for display in &displays {
-            let settings = self.settings.clone();
             let opened = cx.open_window(surface(*display, &settings), |window, cx| {
                 let pad = settings.padding();
                 if pad > px(0.) {
@@ -213,12 +208,8 @@ impl Clocks {
                 Err(error) => eprintln!("cae: cannot draw the desktop clock: {error}"),
             }
         }
-        self.showing = Some((self.settings.clone(), displays));
-    }
-
-    /// Reads the settings again. The windows follow on the next look.
-    pub fn reread(&mut self) {
-        self.settings = Settings::read();
+        self.showing = Some((settings, displays));
+        self.sync_timer(cx);
     }
 }
 
@@ -297,14 +288,6 @@ impl Render for Face {
         };
         rsx! { <div class="size-full" p={self.settings.padding()}>{face}</div> }
     }
-}
-
-/// Kept by the background, which is what holds it for the life of the shell.
-pub fn keep(cx: &mut App, feeds: &Feeds) -> Entity<Clocks> {
-    cx.new(|cx: &mut Context<Clocks>| {
-        cx.observe(&feeds.settings, |clocks: &mut Clocks, _, _| clocks.reread()).detach();
-        Clocks::new(cx)
-    })
 }
 
 #[cfg(test)]

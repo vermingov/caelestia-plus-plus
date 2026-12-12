@@ -3,9 +3,10 @@
 //! Ported from materialyoucolor's `blend/blend.py`.
 
 use super::cam16::Cam16;
-use super::colour::lstar_from_argb;
 use super::hct::Hct;
 use super::math::{difference_degrees, rotation_direction, sanitize_degrees_double};
+use super::solver::solve_to_int;
+use super::viewing;
 
 /// Rotate a colour's hue towards another's — at most 15 degrees, so it stays
 /// recognisably itself while recognisably belonging to the scheme.
@@ -16,26 +17,22 @@ pub fn harmonize(design: u32, source: u32) -> u32 {
     let hue = sanitize_degrees_double(
         from.hue() + rotation * rotation_direction(from.hue(), to.hue()),
     );
-    Hct::from_hct(hue, from.chroma(), from.tone()).to_int()
+    solve_to_int(hue, from.chroma(), from.tone())
 }
 
 /// Blend one hue into another, keeping the first colour's chroma and tone.
 pub fn hct_hue(from: u32, to: u32, amount: f64) -> u32 {
-    let blended = Cam16::from_int(cam16_ucs(from, to, amount));
-    let original = Cam16::from_int(from);
-    Hct::from_hct(blended.hue, original.chroma, lstar_from_argb(from)).to_int()
+    let blended = Cam16::from_int_in(cam16_ucs(from, to, amount), viewing::standard());
+    let original = Hct::from_int(from);
+    solve_to_int(blended.hue, original.chroma(), original.tone())
 }
 
 /// Straight interpolation in CAM16-UCS, where equal steps look equal.
 pub fn cam16_ucs(from: u32, to: u32, amount: f64) -> u32 {
-    let a = Cam16::from_int(from);
-    let b = Cam16::from_int(to);
-    Cam16::from_ucs(
-        a.jstar + (b.jstar - a.jstar) * amount,
-        a.astar + (b.astar - a.astar) * amount,
-        a.bstar + (b.bstar - a.bstar) * amount,
-    )
-    .to_int()
+    let [j1, a1, b1] = Cam16::ucs_from_int(from);
+    let [j2, a2, b2] = Cam16::ucs_from_int(to);
+    let mix = |x: f64, y: f64| x + (y - x) * amount;
+    Cam16::from_ucs(mix(j1, j2), mix(a1, a2), mix(b1, b2)).to_int()
 }
 
 #[cfg(test)]

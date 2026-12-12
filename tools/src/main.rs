@@ -5,9 +5,8 @@
 //! interpreter start to do a few file reads. One of them never exited at all
 //! and held an interpreter resident for the life of the session.
 //!
-//! The shell prefers this binary and falls back to the scripts when it is
-//! absent, so a checkout without a Rust toolchain still works exactly as it
-//! did.
+//! Native Settings requires these helpers for compositor edits. Some
+//! older clients still use the corresponding scripts under assets/.
 
 mod cmd;
 mod difflib;
@@ -27,26 +26,23 @@ fn main() {
         // What this build can do, one line each. The shell asks before using
         // the binary, so an old one falls back per tool rather than failing.
         "list" => {
-            for (name, _) in TOOLS {
+            for (name, ..) in TOOLS {
                 println!("{name}");
             }
             0
         }
-        "gpus" => cmd::gpus::run(),
-        "startup" => cmd::startup::run(rest),
-        "egg-watch" => cmd::egg::run(rest),
-        "hyprmod" => cmd::hyprmod::run(rest),
-        "config-doctor" => cmd::doctor::run(rest),
-        "seccomp" => cmd::seccomp::run(rest),
         "-h" | "--help" | "help" => {
             usage();
             0
         }
-        other => {
-            eprintln!("caelestia-tools: unknown command {other}");
-            usage();
-            2
-        }
+        other => match TOOLS.iter().find(|(name, ..)| *name == other) {
+            Some((_, _, run)) => run(rest),
+            None => {
+                eprintln!("caelestia-tools: unknown command {other}");
+                usage();
+                2
+            }
+        },
     };
     std::process::exit(code);
 }
@@ -56,18 +52,19 @@ fn main() {
 /// new enough for a given tool — a checkout can move ahead of an installed
 /// binary, and a missing subcommand must fall back to its script rather than
 /// fail.
-const TOOLS: [(&str, &str); 6] = [
-    ("gpus", "list render-capable GPUs as JSON"),
-    ("startup", "read and write the startup application list"),
-    ("egg-watch", "watch for the easter egg's key sequence"),
-    ("hyprmod", "the settings UI's bridge to the Hyprland config"),
-    ("config-doctor", "diagnose and repair shell.json"),
-    ("seccomp", "write the sandbox's seccomp filter"),
+type Tool = (&'static str, &'static str, fn(&[String]) -> i32);
+const TOOLS: &[Tool] = &[
+    ("gpus", "list render-capable GPUs as JSON", |_| cmd::gpus::run()),
+    ("startup", "read and write the startup application list", cmd::startup::run),
+    ("egg-watch", "watch for the easter egg's key sequence", cmd::egg::run),
+    ("hyprmod", "the settings UI's bridge to the Hyprland config", cmd::hyprmod::run),
+    ("config-doctor", "diagnose and repair shell.json", cmd::doctor::run),
+    ("seccomp", "write the sandbox's seccomp filter", cmd::seccomp::run),
 ];
 
 fn usage() {
     eprintln!("caelestia-tools <command>\n");
-    for (name, what) in TOOLS {
+    for (name, what, _) in TOOLS {
         eprintln!("  {name:<14} {what}");
     }
     eprintln!("  {:<14} print the command names this build answers to", "list");
@@ -77,24 +74,12 @@ fn usage() {
 mod tests {
     use super::TOOLS;
 
-    /// `list` is what the shell trusts to decide which tools this build has,
-    /// so every name it prints must be one `main` actually dispatches — and
-    /// every name `main` dispatches must be printed.
     #[test]
-    fn the_listed_tools_are_the_dispatched_ones() {
-        let source = include_str!("main.rs");
-        let dispatch: Vec<&str> = source
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix('"')?.split_once("\" =>"))
-            .map(|(name, _)| name)
-            // The help aliases share one arm, and `list` is not a tool.
-            .filter(|name| !name.contains('"') && *name != "list")
-            .collect();
-
-        let listed: Vec<&str> = TOOLS.iter().map(|(name, _)| *name).collect();
-        assert_eq!(dispatch, listed, "the tool list and the dispatch disagree");
-        for (name, what) in TOOLS {
-            assert!(!what.is_empty(), "{name} has no description");
+    fn tool_names_are_unique_and_reachable() {
+        for (i, (name, description, _)) in TOOLS.iter().enumerate() {
+            assert!(!name.is_empty() && !description.is_empty());
+            assert!(!["list", "help", "-h", "--help"].contains(name));
+            assert!(!TOOLS[..i].iter().any(|(other, ..)| other == name));
         }
     }
 }

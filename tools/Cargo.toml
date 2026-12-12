@@ -5,9 +5,7 @@ edition = "2021"
 license = "GPL-3.0-only"
 description = "The helpers the Caelestia++ shell shells out to"
 
-# One binary, one subcommand per helper the shell used to run as a Python
-# script. The shell calls it directly and falls back to the scripts when it
-# is not built, so nothing here can leave a machine without its shell.
+# One binary with a subcommand for each desktop helper.
 [[bin]]
 name = "caelestia-tools"
 path = "src/main.rs"

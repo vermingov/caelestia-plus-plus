@@ -1,0 +1,17 @@
+[package]
+name = "cae-platform"
+description = "Linux desktop services for Caelestia++"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+libc.workspace = true
+zbus.workspace = true
+# Race a queued notification name retry against the existing zbus connection.
+async-io = "2"
+futures-lite = "2"
+png = "0.17"
+url = "2"

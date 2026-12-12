@@ -124,6 +124,9 @@ impl<K: Copy + PartialEq> Chain<K> {
         self.acquiring[slot].1 = Some(image);
 
         let frame = &mut self.frames[image];
+        // SAFETY: wait for the acquired image's previous submission before
+        // reusing its frame. The earlier wait protects the acquire semaphore.
+        unsafe { self.card.device.wait_for_fences(&[frame.done], true, PATIENCE) }?;
         let drawn = frame.drawn;
         draw(&self.card, frame, self.extent, self.pass, key, fill, record, &[acquired], &[drawn])?;
 

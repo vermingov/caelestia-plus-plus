@@ -1,10 +1,9 @@
 # cae
 
 The Caelestia++ shell, rebuilt in Rust on [GPUI](https://www.gpui.rs/) with
-[gpui-rsx](https://github.com/wsafight/gpui-rsx) markup: one process, no web
-engine, nothing kept warm that is not on screen.
+[gpui-rsx](https://github.com/wsafight/gpui-rsx) markup. The native process draws the desktop and shares Linux services with the legacy webviews.
 
-It is taking Quickshell's place a piece at a time. What it draws today:
+See the [architecture and test guide](../ARCHITECTURE.md) for the workspace layout and build prerequisites.
 
 | | |
 |---|---|
@@ -186,12 +185,14 @@ shows the slot so you can distinguish identical cards. **Off** disables
 monitoring. A dash means a reading is unavailable. The shell stops
 polling sensors when both GPU readouts are hidden.
 
-Nearly every setting is a key in one of two files, `shell.json` and
-`prefs.json`, and the QML shell watches both: a switch here is written to the
-file and both shells follow it. The compositor's are the exception, and go
-through `caelestia-tools hyprmod`, which owns the Hyprland config. A page
-that is only a list of such keys is data (`ui/settings/schema.rs`); a page
-that does more is a view of its own (`ui/settings/pages/`).
+Most settings live in `shell.json` and `prefs.json`. Settings tracks external
+changes to both files and finishes queued writes even if the window closes.
+The compositor pages read saved overrides directly and ask
+`caelestia-tools hyprmod` for the values in `variables.lua` on demand.
+The helper handles all compositor edits. If it reports invalid overrides,
+check `~/.config/caelestia/hyprmod-overrides.json` before retrying.
+See the [architecture guide](../ARCHITECTURE.md) for the page registry,
+shared components and build checks.
 
 What the old settings had and these do not, because nothing in cae honours
 it yet: the bar's auto-hide and drag threshold, scroll actions, the tray's
@@ -204,50 +205,48 @@ On Hyprland the window wants one rule, or it tiles:
 hl.window_rule({ match = { class = "caelestia-settings" }, float = true })
 ```
 
-## Standing on its own
-
-`STANDALONE.md` is what is left between this and a desktop with no
-Quickshell on it: a service unit (`./install.sh --standalone`) and the keys
-repointed at the door. Everything the QML shell drew, cae draws — the lock
-screen included, through a GPUI fork that speaks `ext-session-lock-v1`.
-
 ## How it runs
 
-Quickshell starts it. `services/ExternalBar.qml` runs the first of `cae-shell`
-and `caelestia-bar` it finds installed, as its child, restarts it when it
-exits, and stands its own bar, launcher and notification server down while
-one is there. The lock screen's notification dock and the keybinds talk to it
-over the same two sockets the Tauri bar answered on:
+After migration, `cae-shell.service` starts the desktop. The `cae-session`
+helper imports the compositor environment and starts the service for sessions
+that do not activate the graphical session target. Older installations may
+still use Quickshell to supervise the native process. Run `cae status` to
+check ownership and `cae migrate` to review the handover.
+
+The shell accepts commands through three local sockets. Shell and launcher
+connections accept multiple lines of up to 128 KiB each. Both LF and CRLF
+are accepted. Spaces in launcher queries are significant. For example,
+`cae-shell launcher show '>calc '` opens the calculator directly.
 
 - `$XDG_RUNTIME_DIR/caelestia-launcher.sock`: `show [query]`, `hide`, `toggle`
 - `$XDG_RUNTIME_DIR/caelestia-notifs.sock`: the feed out, `centre`, `dnd`,
-  `clear`, `close <id>` in
+  `clear`, `close <id>` in. Keep command lines under 4 KiB. Read the initial
+  snapshot and each update promptly. Clients that stop reading for two
+  seconds during a write or fall more than 32 updates behind can reconnect
+  to receive a fresh snapshot.
 - `$XDG_RUNTIME_DIR/caelestia-shell.sock`: everything else it can be asked
   for: `settings [page]`, and `show`, `hide` or `toggle` for each of
   `dashboard`, `session`, `osd` and `utilities`. `cae-shell settings` is the
   same words from a command line
 
 ```
-./install.sh              build (release) and install ~/.local/bin/cae-shell
-cae restart               hand over, the first time: which bar runs is decided
-                          when Quickshell starts
-./install.sh --uninstall  back to the Tauri bar, or to the QML one without it
-cae preview               look at a build under the bar in use, touching nothing
+./install.sh                 build and install the native binary
+./install.sh --standalone    also install and enable the user service
+cae restart                  restart through the current session owner
+cae preview                  build and open a preview alongside the desktop
 ```
-
-`cae` (the updater) rebuilds it with the CLI and the tools. An install that
-changes nothing restarts nothing.
 
 ## Layout
 
-- `core/`: what the shell knows about the desktop, with nothing in it about
-  how that is drawn. Most of it is the Tauri bar's sources by `#[path]`
-  (`../bar/src-tauri/src`), with that bar's glue behind its `tauri-ui`
-  feature, so that a fix to one is a fix to both. What only cae needs is in
-  `core/src/`: the settings files, the compositor's helper, monitors,
-  per-app volumes, thumbnails. **A change there
-  is a change to both shells**: check the other with
-  `cargo check --features layer-shell` in `bar/src-tauri`.
+- `platform/` owns Linux desktop services shared by the shell, bar and
+  launcher. It has no windowing or webview dependency. Keep system probes,
+  D-Bus clients and process handling here. Check changes with
+  `cargo test --workspace --profile fast` here and
+  `cargo check --features layer-shell` in `../bar/src-tauri`.
+- `core/` re-exports those services and implements native shell features
+  such as settings, monitors, per-app volumes and thumbnails. The audio
+  visualiser, launcher engine and notification server live in `platform/src`.
+  Webview commands and window handling stay in the Tauri hosts.
 - `app/`: the binary. `ui/bar`, `ui/popout`, `ui/launcher`, `ui/notifs`,
   `ui/settings`, `ui/dashboard`, `ui/utilities`, `ui/session.rs`, `ui/osd.rs`,
   `background/`, `ui/eggs/cinema` and `awake.rs` (which are not GPUI's, see
@@ -256,8 +255,10 @@ changes nothing restarts nothing.
   (`ui/field.rs`), the controls (`ui/controls.rs`), the slider, the dial.
 - `rig/`: a desktop nobody is looking at, for trying the shell on. See below.
 
-`cargo build --profile fast` is the working build: dependencies optimised as
-they ship, this workspace's crates compiled quickly. One to two seconds.
+Run `./vendor.sh` before the first Cargo build or after changing the
+patches. The installer and `cae preview` run this step automatically.
+`cargo build --profile fast` uses optimised dependencies and incremental
+builds for the workspace crates.
 
 ## Trying it without touching the desktop
 
@@ -297,10 +298,8 @@ Not shimmed, because they are D-Bus calls and not programs: the power-profile
 dials, the media transport and a tray menu's entries. Those act on the real
 machine from inside the rig.
 
-## The shell it replaced
+## Legacy hosts
 
-Still in the tree and still working: the Tauri bar in `bar/`, and the QML bar,
-launcher and notification server under it in `modules/` and `services/`. The
-branch `before-cae` is the checkout as it was before any of this. A branch and
-not a tag: the shell's update check fetches with `--prune-tags`, which deletes
-every local tag the remote does not have.
+The Tauri bar and launcher remain in [bar](../bar/) and [launcher](../launcher/).
+A Quickshell fallback requires an installed runtime and a separate copy of
+the QML shell. The native checkout no longer contains that QML tree.

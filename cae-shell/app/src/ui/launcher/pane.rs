@@ -1,7 +1,8 @@
 //! The pane: the field, what it found, and which of those is chosen.
 
+mod results;
+
 use std::ops::Range;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use cae_core::launcher as backend;
@@ -50,7 +51,6 @@ const LIST_FOOT: Pixels = px(6.);
 const EMPTY: Pixels = px(106.);
 const FOOTER: Pixels = px(40.);
 const PAD: Pixels = px(20.);
-const TILE_GAP: Pixels = px(10.);
 
 const RESIZE: Duration = Duration::from_millis(190);
 const TRAVEL: Duration = Duration::from_millis(120);
@@ -74,14 +74,16 @@ pub struct Pane {
     height: Tween,
     list: ScrollHandle,
     calculating: Option<Task<()>>,
+    copy_when_ready: bool,
+    activating: Option<Task<()>>,
     /// Nothing has been drawn yet, so whatever comes first arrives rather
     /// than resizes.
     arriving: bool,
     /// Keyboard navigation can jump across the whole list. Pointer motion
     /// leaves the scroll position alone.
     reveal: bool,
-    wallpapers: Pictures,
-    previews: Option<Range<usize>>,
+    pictures: Pictures,
+    visible: Range<usize>,
     loading_preview: bool,
     pictures_changed: bool,
 }
@@ -95,7 +97,7 @@ impl Pane {
         cx: &mut Context<Self>,
     ) -> Pane {
         let field = cx.new(|cx| Field::new("Search for apps and commands…", cx));
-        cx.subscribe(&field, |pane: &mut Pane, _, _: &FieldEvent, cx| pane.search(cx)).detach();
+        cx.subscribe_in(&field, window, |pane: &mut Pane, _, _: &FieldEvent, window, cx| pane.search(window, cx)).detach();
         window.focus(&field.focus_handle(cx), cx);
 
         let mut pane = Pane {
@@ -109,14 +111,16 @@ impl Pane {
             height: Tween::still(0.),
             list: ScrollHandle::new(),
             calculating: None,
+            copy_when_ready: false,
+            activating: None,
             arriving: true,
             reveal: false,
-            wallpapers: Pictures::new(cx),
-            previews: None,
+            pictures: Pictures::new(cx),
+            visible: 0..0,
             loading_preview: false,
             pictures_changed: false,
         };
-        if query.is_empty() { pane.search(cx) } else { pane.fill(query, cx) }
+        if query.is_empty() { pane.search(window, cx) } else { pane.fill(query, cx) }
         pane
     }
 
@@ -130,33 +134,38 @@ impl Pane {
         self.field.read(cx).text().to_string()
     }
 
-    /// Ranks again, on every keystroke and at once: ranking is microseconds,
-    /// and a launcher that lags the keyboard is the one thing it may not do.
-    fn search(&mut self, cx: &mut Context<Self>) {
+    /// Ranking is immediate. Only a parsed calculator command can start
+    /// an external evaluator. Editing cancels the previous reply and any
+    /// pending Enter so an old result cannot replace the new field.
+    fn search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.calculating = None;
+        self.copy_when_ready = false;
+        self.activating = None;
         let asked = self.query(cx);
-        if !asked.contains("calc ") {
-            self.calculating = None;
-            let found = self.index.lock().map(|index| index.search_without_previews(&asked)).unwrap_or_else(|_| empty());
+        let search = self.index.lock().map(|index| index.prepare(&asked)).unwrap_or_else(|_| backend::Search::Ready(empty()));
+        if let backend::Search::Ready(found) = search {
             return self.show(asked, found, cx);
         }
 
-        let index = self.index.clone();
-        self.calculating = Some(cx.spawn(async move |pane, cx| {
+        self.calculating = Some(cx.spawn_in(window, async move |pane, cx| {
             cx.background_executor().timer(CALCULATOR_PAUSE).await;
-            let (query, searching) = (asked.clone(), index.clone());
-            let found = cx
-                .background_spawn(async move { searching.lock().map(|index| index.search_without_previews(&query)).ok() })
-                .await;
-            let _ = pane.update(cx, |pane, cx| {
-                // A slower answer to an earlier question is no answer.
-                if let Some(found) = found.filter(|_| pane.query(cx) == asked) {
+            let found = cx.background_spawn(async move { search.finish() }).await;
+            let _ = pane.update_in(cx, |pane, window, cx| {
+                pane.calculating = None;
+                if pane.field.read(cx).text() == asked {
                     pane.show(asked, found, cx);
+                    if std::mem::take(&mut pane.copy_when_ready) {
+                        pane.run(window, cx);
+                    }
                 }
             });
         }));
     }
 
-    fn show(&mut self, asked: String, found: backend::Results, cx: &mut Context<Self>) {
+    fn show(&mut self, asked: String, mut found: backend::Results, cx: &mut Context<Self>) {
+        if self.found.mode == "wallpapers" && found.mode == "wallpapers" {
+            results::carry_previews(&mut self.found.entries, &mut found.entries);
+        }
         self.found = found;
         self.answered = asked;
         // A new list is read from the top. The old place means nothing in
@@ -164,55 +173,13 @@ impl Pane {
         // and the best match is the first.
         self.selected = 0;
         self.reveal = false;
-        self.previews = None;
+        self.pictures_changed = true;
         self.highlight.jump(0.);
         self.list.set_offset(gpui::point(px(0.), px(0.)));
 
         let strip = self.found.mode == "wallpapers";
         self.field.update(cx, |field, _| field.arrows_navigate = strip);
         cx.notify();
-    }
-
-    /// Resolve only the previews near the viewport. One decode at a time
-    /// keeps peak memory bounded on a folder of high-resolution pictures.
-    fn show_previews(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.previews.as_ref() != Some(&range) {
-            self.previews = Some(range.clone());
-            self.pictures_changed = true;
-        }
-        // Scrolling can replace the visible range while image::open runs.
-        // Let that decode finish before picking another from the latest range.
-        if !self.loading_preview
-            && let Some(i) = range.clone().find(|&i| self.found.entries[i].preview.is_empty())
-        {
-            self.loading_preview = true;
-            let path = self.found.entries[i].id.clone();
-            cx.spawn(async move |pane, cx| {
-                let (path, preview) = cx
-                    .background_spawn(async move {
-                        let preview = cae_core::thumbs::thumbnail(std::path::Path::new(&path))
-                            .map(|small| small.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| backend::wallpapers::preview_for(&path));
-                        (path, preview)
-                    })
-                    .await;
-                let _ = pane.update(cx, |pane, cx| {
-                    pane.loading_preview = false;
-                    if pane.found.mode == "wallpapers"
-                        && let Some(entry) = pane.found.entries.iter_mut().find(|entry| entry.id == path)
-                    {
-                        entry.preview = preview;
-                        pane.pictures_changed = true;
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-        if std::mem::take(&mut self.pictures_changed) {
-            let paths = self.found.entries[range].iter().filter(|e| !e.preview.is_empty()).map(|e| PathBuf::from(&e.preview));
-            self.wallpapers.keep_only(paths, window, cx);
-        }
     }
 
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -227,7 +194,10 @@ impl Pane {
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         if index != self.selected && index < self.found.entries.len() {
             self.selected = index;
-            self.highlight.go(index as f32, TRAVEL, Curve::Settle);
+            // Tiles draw their own selection. Only rows have a moving highlight.
+            if self.found.mode != "wallpapers" {
+                self.highlight.go(index as f32, TRAVEL, Curve::Settle);
+            }
             cx.notify();
         }
     }
@@ -239,50 +209,62 @@ impl Pane {
 
     /// What Enter does to the chosen row.
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Enter can outrun the search it follows. Typed quickly, it arrives
-        // while the list is still the answer to an earlier keystroke, and the
-        // top of that list is not what was asked for.
+        if self.activating.is_some() {
+            return;
+        }
+        if self.calculating.is_some() {
+            self.copy_when_ready = true;
+            return;
+        }
         let query = self.query(cx);
         if self.answered != query {
-            let found = self.index.lock().map(|index| index.search_without_previews(&query)).unwrap_or_else(|_| empty());
-            self.show(query.clone(), found, cx);
+            return;
         }
         let Some(id) = self.found.entries.get(self.selected).map(|entry| entry.id.clone()) else { return };
 
-        // Off this thread: most of what a row does is start a program, but a
-        // scheme or a wallpaper is another program run to its end.
         let index = self.index.clone();
-        cx.spawn_in(window, async move |pane, cx| {
+        self.activating = Some(cx.spawn_in(window, async move |pane, cx| {
             let next = cx
-                .background_spawn(async move { index.lock().map(|mut index| index.activate(&query, &id)).unwrap_or_default() })
+                .background_spawn(async move {
+                    let action = index.lock().map(|mut index| index.activate(&query, id));
+                    action.map(backend::Activation::finish).unwrap_or_default()
+                })
                 .await;
             let _ = pane.update_in(cx, |pane, window, cx| {
-                // Empty is done. Anything else is where the row leads: an
-                // action that completes, a sum with nothing to copy yet.
-                if next.is_empty() { pane.close(window, cx) } else { pane.fill(next, cx) }
+                pane.activating = None;
+                if next.is_empty() {
+                    pane.close(window, cx);
+                } else if next != pane.answered {
+                    pane.fill(next, cx);
+                }
             });
-        })
-        .detach();
+        }));
     }
 
     /// A sum opened in a real calculator, which is the one thing a one-line
     /// answer cannot do. Anywhere else it is Enter.
     fn run_elsewhere(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.found.mode != "calc" {
-            return self.run(window, cx);
-        }
-        let sum = self.found.entries.get(self.selected).map(|entry| entry.comment.clone()).unwrap_or_default();
-        if self.index.lock().is_ok_and(|index| index.open_in_calculator(&sum)) {
-            self.close(window, cx);
+        let query = self.field.read(cx).text();
+        let opened = self.index.lock().ok().and_then(|index| {
+            index.calculator_expression(query).map(|expression| index.open_in_calculator(expression))
+        });
+        match opened {
+            Some(true) => self.close(window, cx),
+            Some(false) => {}
+            None => self.run(window, cx),
         }
     }
 
     /// What Tab would put in the field: the chosen row rather than running
     /// it, which is how to say "this one, but let me keep typing".
-    fn completion(&self, cx: &App) -> Option<String> {
-        let entry = self.found.entries.get(self.selected).filter(|_| self.found.mode != "calc")?;
+    fn completion(&self, cx: &App) -> Option<&str> {
+        let current = self.field.read(cx).text();
+        if self.answered != current || self.found.mode == "calc" {
+            return None;
+        }
+        let entry = self.found.entries.get(self.selected)?;
         let completion = if entry.completion.is_empty() { &entry.name } else { &entry.completion };
-        (!completion.is_empty() && *completion != self.query(cx)).then(|| completion.clone())
+        (!completion.is_empty() && completion != current).then_some(completion.as_str())
     }
 
     /// How tall the pane should be for what it is showing.
@@ -336,20 +318,6 @@ fn tile_width(screen: Size<Pixels>) -> Pixels {
     (screen.width.min(screen.height) * 0.18).clamp(px(150.), px(260.))
 }
 
-/// Fixed-height rows and fixed-width previews share the same scrolling
-/// calculation. Keep one item on either side ready for the next frame.
-fn visible_items(count: usize, stride: Pixels, viewport: Pixels, offset: Pixels, reveal: Option<usize>) -> (Pixels, Range<usize>) {
-    let mut start = -offset;
-    if let Some(index) = reveal {
-        let item = stride * index as f32;
-        start = start.min(item).max(item + stride - viewport);
-    }
-    start = start.min(stride * count as f32 - viewport).max(px(0.));
-    let first = ((start / stride).floor() as usize).saturating_sub(1);
-    let end = (((start + viewport) / stride).ceil() as usize + 1).min(count);
-    (-start, first..end)
-}
-
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let screen = window.viewport_size();
@@ -368,111 +336,12 @@ impl Render for Pane {
         if !(self.height.done() && self.highlight.done()) {
             window.request_animation_frame();
         }
-        let (height, highlight) = (self.height.value(), self.highlight.value());
+        let height = self.height.value();
 
-        let tally = if count == 1 { "1 result".to_string() } else { format!("{count} results") };
         let calculated = self.found.mode == "calc"
             && self.found.entries.get(self.selected).is_some_and(|entry| !entry.id.is_empty());
 
-        let offset = self.list.offset();
-        let width = tile_width(screen);
-        let stride = width + TILE_GAP;
-        let (step, viewport, at) = if strip {
-            (stride, pane_width(screen, true) - px(24.) + TILE_GAP, offset.x)
-        } else {
-            (ROW, self.list_height(screen), offset.y)
-        };
-        let reveal = std::mem::take(&mut self.reveal).then_some(self.selected);
-        let (scroll, visible) = visible_items(count, step, viewport.max(px(1.)), at, reveal);
-        if scroll != at {
-            self.list.set_offset(if strip { gpui::point(scroll, px(0.)) } else { gpui::point(px(0.), scroll) });
-        }
-
-        self.show_previews(if strip { visible.clone() } else { 0..0 }, window, cx);
-
-        let results = if count == 0 {
-            rsx! {
-                <div class="flex flex-col flex-none items-center justify-center gap-[4px]" h={EMPTY}>
-                    <div class="font-medium" text_size={px(14.)} text_color={theme::text_dim()}>{"No results"}</div>
-                    <div text_size={px(12.)} text_color={theme::text_faint()}>{"Try a different search"}</div>
-                </div>
-            }
-            .into_any_element()
-        } else if strip {
-            rsx! {
-                // A box of its own for the cache: a box with an id cannot carry one.
-                <div class="flex flex-col flex-none" image_cache={self.wallpapers.cache()}>
-                    <div
-                        id="wallpapers"
-                        class="flex flex-none mx-[12px] pt-[4px] pb-[12px] overflow-x-scroll"
-                        track_scroll={&self.list}
-                    >
-                        <div
-                            class="flex flex-none"
-                            w={stride * count as f32 - TILE_GAP}
-                            pl={stride * visible.start as f32}
-                            gap={TILE_GAP}
-                        >
-                            {for index in visible.clone() {
-                                <div
-                                    base={rows::tile(&self.found.entries[index], width, index == self.selected)}
-                                    id={("tile", index)}
-                                    onMouseMove={cx.listener(move |pane, _, _, cx| pane.select(index, cx))}
-                                    onClick={cx.listener(move |pane, _, window, cx| {
-                                        pane.select(index, cx);
-                                        pane.run(window, cx);
-                                    })}
-                                />
-                            }}
-                        </div>
-                    </div>
-                </div>
-            }
-            .into_any_element()
-        } else {
-            let travelling = rsx! {
-                <div
-                    class="absolute"
-                    top={ROW * highlight}
-                    left={px(10.)}
-                    right={px(10.)}
-                    h={ROW}
-                    rounded={px(12.)}
-                    bg={theme::highlight()}
-                >
-                    <div class="absolute w-[3px] h-[20px] rounded-full" top={(ROW - px(20.)) / 2.} left={px(0.)} bg={theme::accent()} />
-                </div>
-            };
-
-            rsx! {
-                <div
-                    id="results"
-                    class="relative flex flex-col flex-none px-[6px] overflow-y-scroll"
-                    h={self.list_height(screen)}
-                    mb={LIST_FOOT}
-                    track_scroll={&self.list}
-                >
-                    {travelling}
-                    <div class="flex-none" h={ROW * visible.start as f32} />
-                    {for index in visible.clone() {
-                        <div
-                            base={rows::row(&self.found.entries[index], index == self.selected)}
-                            id={("row", index)}
-                            // Only a pointer that moved chooses a row. One
-                            // that is standing still while the list changes
-                            // under it has not chosen anything.
-                            onMouseMove={cx.listener(move |pane, _, _, cx| pane.select(index, cx))}
-                            onClick={cx.listener(move |pane, _, window, cx| {
-                                pane.select(index, cx);
-                                pane.run(window, cx);
-                            })}
-                        />
-                    }}
-                    <div class="flex-none" h={ROW * (count - visible.end) as f32} />
-                </div>
-            }
-            .into_any_element()
-        };
+        let results = self.results(screen, window, cx);
 
         let glass = rsx! {
             <div
@@ -503,10 +372,13 @@ impl Render for Pane {
 
                 {...(count > 0).then(|| rsx! {
                     <div class="flex flex-none items-center font-medium" h={SECTION} px={PAD} text_size={px(12.)} text_color={theme::text_dim()}>
-                        {SharedString::from(self.found.label.clone())}
+                        {SharedString::from(&self.found.label)}
                     </div>
                 })}
-                {results}
+                // The scrolling elements have IDs, so the wrapper owns the cache.
+                <div class="flex flex-col flex-none" image_cache={self.pictures.cache()}>
+                    {results}
+                </div>
 
                 <div class="flex-none" h={RULE} bg={theme::white(0.06)} />
                 <div class="flex flex-none items-center justify-between" h={FOOTER} px={PAD} text_size={px(12.)} text_color={theme::text_dim()}>
@@ -519,6 +391,11 @@ impl Render for Pane {
                             </div>
                         }
                     } else {
+                        let tally = if count == 1 {
+                            SharedString::from("1 result")
+                        } else {
+                            format!("{count} results").into()
+                        };
                         rsx! { <div class="flex items-center">{tally}</div> }
                     }}
                     {...(count > 0).then(|| rsx! {
@@ -531,7 +408,7 @@ impl Render for Pane {
                                 </div>
                             })}
                             {key("↵")}
-                            {SharedString::from(self.found.action.clone())}
+                            {SharedString::from(&self.found.action)}
                         </div>
                     })}
                 </div>
@@ -556,7 +433,7 @@ impl Render for Pane {
                 on_action={cx.listener(|pane, _: &RunElsewhere, window, cx| pane.run_elsewhere(window, cx))}
                 on_action={cx.listener(|pane, _: &Complete, _, cx| {
                     if let Some(completion) = pane.completion(cx) {
-                        pane.fill(completion, cx);
+                        pane.fill(completion.to_owned(), cx);
                     }
                 })}
                 // A strip of wallpapers is walked sideways, with the keys a
@@ -568,29 +445,5 @@ impl Render for Pane {
                 {pointer::see_out()}
             </div>
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn launcher_only_builds_nearby_rows_and_follows_keyboard_wrap() {
-        let height = ROW * 8.;
-        assert_eq!(visible_items(64, ROW, height, px(0.), None), (px(0.), 0..9));
-        let (end, rows) = visible_items(64, ROW, height, px(0.), Some(63));
-        assert_eq!((end, rows), (ROW * -56., 55..64));
-        assert_eq!(visible_items(64, ROW, height, end, Some(0)), (px(0.), 0..9));
-        assert_eq!(visible_items(2, ROW, height, end, None), (px(0.), 0..2));
-        assert_eq!(visible_items(0, ROW, height, end, None), (px(0.), 0..0));
-    }
-
-    #[test]
-    fn partial_tiles_stay_visible_and_keyboard_scrolls_only_as_needed() {
-        let choose = |i| visible_items(30, px(200.), px(850.), px(-450.), Some(i));
-        assert_eq!(choose(5), (px(-450.), 1..8));
-        assert_eq!(choose(6), (px(-550.), 1..8));
-        assert_eq!(choose(2), (px(-400.), 1..8));
     }
 }

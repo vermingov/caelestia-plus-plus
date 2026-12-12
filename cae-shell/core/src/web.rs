@@ -5,19 +5,27 @@
 //! words to a song, would cost more than every one of those processes put
 //! together; and `curl` is on every machine this shell is.
 
+use std::fmt::Write;
+use std::process::Command;
+
 use serde_json::Value;
 
 /// Who is asking. OpenStreetMap's usage policy requires one that says, and
 /// it is only polite to the others.
 const AGENT: &str = "caelestia-plus-plus (+https://github.com/vermingov/caelestia-plus-plus)";
 
+fn curl() -> Command {
+    let mut request = Command::new("curl");
+    request.args(["-fsS", "--max-time", "12", "-A", AGENT]);
+    request
+}
+
 /// What is at `url`, as JSON. Nothing when the network is not there, when
 /// the answer is not JSON, or when the far end says no. `referer` is for the
 /// services that will not answer a request that does not look like it came
 /// from their own pages.
 pub fn json(url: &str, referer: Option<&str>) -> Option<Value> {
-    let mut asking = std::process::Command::new("curl");
-    asking.args(["-fsS", "--max-time", "12", "-A", AGENT]);
+    let mut asking = curl();
     if let Some(referer) = referer {
         asking.args(["-e", referer]);
     }
@@ -28,18 +36,26 @@ pub fn json(url: &str, referer: Option<&str>) -> Option<Value> {
 /// Fetches what is at `url` into `file`. For a picture: a cover, which a
 /// player names by where it is on the web.
 pub fn download(url: &str, file: &std::path::Path) -> bool {
-    let fetched = std::process::Command::new("curl").args(["-fsS", "--max-time", "12", "-A", AGENT, "-o"]).arg(file).arg(url).status();
-    fetched.is_ok_and(|status| status.success())
+    crate::paths::replace_with(file, |temp| {
+        let status = curl().arg("-o").arg(temp).arg(url).status()?;
+        if status.success() && temp.metadata()?.len() > 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("incomplete cover download"))
+        }
+    }).is_ok()
 }
 
 /// `text` as it goes in a URL's query.
 pub fn encoded(text: &str) -> String {
-    text.bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (byte as char).to_string(),
-            other => format!("%{other:02X}"),
-        })
-        .collect()
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => encoded.push(byte as char),
+            other => write!(encoded, "%{other:02X}").unwrap(),
+        }
+    }
+    encoded
 }
 
 #[cfg(test)]

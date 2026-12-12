@@ -35,17 +35,45 @@ rev=$(sed -n 's/.*zed", rev = "\([0-9a-f]*\)".*/\1/p' "$here/app/Cargo.toml" | h
 # has one must make again — keyed on the revision alone, a new patch never
 # reached anybody who had built the shell before it.
 made_of="$rev $(cat "$patches"/*.patch | sha256sum | cut -c1-16)"
-if [[ -f $fork/.caelestia-patched && $(cat "$fork/.caelestia-patched") == "$made_of" ]]; then
+# Cargo needs a static path. A checkout-local link keeps the patched
+# workspace outside cae-shell/ and follows whichever cache the builder uses.
+link="$here/../.cae-gpui"
+link_fork() {
+    [[ $link -ef $fork ]] && return 0
+    if [[ -e $link && ! -L $link ]]; then
+        echo "vendor: refusing to replace $link" >&2
+        exit 1
+    fi
+    ln -sfnT -- "$(realpath -- "$fork")" "$link"
+}
+
+ready() {
+    [[ -f $fork/.caelestia-patched && $(<"$fork/.caelestia-patched") == "$made_of" &&
+        -f $fork/crates/gpui/Cargo.toml && -f $fork/crates/gpui_platform/Cargo.toml ]]
+}
+
+# An install and a preview can both start on a fresh machine. Recheck
+# after acquiring the lock in case the other build finished first.
+if ! ready; then
+    mkdir -p "$(dirname "$fork")"
+    exec 9>"$fork.lock"
+    flock 9
+fi
+if ready; then
+    link_fork
     echo "vendor: $fork is already $rev with the patches"
     exit 0
 fi
 
-# Whatever is there is either a different revision or a half-made copy, and
-# either way it is about to be replaced. Build beside it and move it into
-# place at the end, so an interrupted run leaves the old copy rather than a
-# directory that looks finished and is not.
-staging=$fork.making
-rm -rf "$staging" && mkdir -p "$staging"
+# A custom cache may point at a developer's checkout. Only replace
+# a copy managed by this script or an empty directory.
+if [[ -e $fork && ! -f $fork/.caelestia-patched ]] && ! rmdir -- "$fork" 2>/dev/null; then
+    echo "vendor: $fork is not a managed cache. Set CAE_GPUI_FORK to a separate cache path." >&2
+    exit 1
+fi
+
+# Assemble beside the cache so a failed fetch or patch preserves the old copy.
+staging=$(mktemp -d "$fork.making.XXXXXXXX")
 trap 'rm -rf "$staging"' EXIT
 
 # A machine where cargo has never fetched a git dependency has no checkouts
@@ -76,7 +104,7 @@ except Exception: pass' 2>/dev/null)
     if [[ -z $full ]]; then
         echo "vendor: could not resolve zed $rev to a full revision." >&2
         echo "        GitHub was unreachable or would not say. Try again, or point" >&2
-        echo "        CAE_GPUI_FORK at a checkout of that revision you already have." >&2
+        echo "        CAE_GPUI_FORK at a patched cache for this revision." >&2
         exit 1
     fi
 
@@ -102,8 +130,8 @@ for patch_file in "$patches"/*.patch; do
 done
 printf '%s\n' "$made_of" > "$staging/.caelestia-patched"
 
-rm -rf "$fork"
-mkdir -p "$(dirname "$fork")"
-mv "$staging" "$fork"
+rm -rf -- "$fork"
+mv -- "$staging" "$fork"
 trap - EXIT
+link_fork
 echo "vendor: $fork is ready"

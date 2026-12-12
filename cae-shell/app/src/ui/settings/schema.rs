@@ -11,6 +11,14 @@
 //! what the QML shell reads those are its plugin's; for what this shell reads
 //! they are `cae_core`'s, and `tests` holds the two together.
 
+mod compositor;
+mod desktop;
+mod services;
+
+use gpui::SharedString;
+
+pub use desktop::{BAR, LOOK, VISUALISER};
+
 use super::Page;
 use super::store::{Source, Store, knob, prefs, shell};
 
@@ -139,49 +147,6 @@ fn on_or_off(store: &Store, at: Source, otherwise: bool) -> String {
     if store.flag(at, otherwise) { "On" } else { "Off" }.to_string()
 }
 
-const UNITS: &[(&str, Pick)] = &[("°C", Pick::Flag(false)), ("°F", Pick::Flag(true))];
-
-/// The sections of `page`, when it is one of the pages that is only a list.
-pub fn sections(page: &Page) -> Option<&'static [Section]> {
-    Some(match page {
-        Page::Panels => PANELS,
-        Page::Compositor => COMPOSITOR,
-        Page::Dashboard => DASHBOARD,
-        Page::BarWorkspaces => BAR_WORKSPACES,
-        Page::BarStatus => BAR_STATUS,
-        Page::Visualiser => VISUALISER,
-        Page::Launcher => LAUNCHER,
-        Page::Sidebar => SIDEBAR,
-        Page::Services => SERVICES,
-        Page::Notifications => NOTIFICATIONS,
-        Page::Region => REGION,
-        Page::WindowLooks => WINDOW_LOOKS,
-        Page::Gaps => GAPS,
-        Page::Input => INPUT,
-        Page::LaunchedApps => LAUNCHED_APPS,
-        Page::Keys => KEYS,
-        _ => return None,
-    })
-}
-
-const PANELS: &[Section] = &[Section {
-    title: "",
-    items: &[
-        Item::Leads { glyph: "dock_to_bottom", to: || Page::Bar, says: |_| "Layout, workspaces and status icons".to_string() },
-        Item::Leads { glyph: "apps", to: || Page::Launcher, says: |_| "Search results, shortcuts and commands".to_string() },
-        Item::Leads {
-            glyph: "dashboard",
-            to: || Page::Dashboard,
-            says: |store| on_or_off(store, shell("dashboard.enabled"), true),
-        },
-        Item::Leads {
-            glyph: "dock_to_right",
-            to: || Page::Sidebar,
-            says: |store| on_or_off(store, shell("sidebar.enabled"), true),
-        },
-    ],
-}];
-
 const GPU_MONITOR: Item = Item::Row(Row {
     label: "GPU to monitor",
     note: "The bar and dashboard use the same graphics card",
@@ -190,501 +155,34 @@ const GPU_MONITOR: Item = Item::Row(Row {
     needs: None,
 });
 
-const DASHBOARD: &[Section] = &[
-    Section {
-        title: "",
-        items: &[
-            switch("Enabled", shell("dashboard.enabled"), true),
-            switch("Show on hover", shell("dashboard.showOnHover"), true)
-                .noted("Move the pointer to the bottom left of the screen to open the dashboard")
-                .needs(shell("dashboard.enabled"), true),
-        ],
-    },
-    Section {
-        title: "Tabs",
-        items: &[
-            switch("Dashboard", shell("dashboard.showDashboard"), true),
-            switch("Media", shell("dashboard.showMedia"), true),
-            switch("Performance", shell("dashboard.showPerformance"), true),
-            switch("Weather", shell("dashboard.showWeather"), true),
-        ],
-    },
-    Section {
-        title: "Performance metrics",
-        items: &[
-            switch("Battery", shell("dashboard.performance.showBattery"), true),
-            switch("GPU", shell("dashboard.performance.showGpu"), true),
-            GPU_MONITOR,
-            switch("CPU", shell("dashboard.performance.showCpu"), true),
-            switch("Memory", shell("dashboard.performance.showMemory"), true),
-            switch("Storage", shell("dashboard.performance.showStorage"), true),
-            switch("Network", shell("dashboard.performance.showNetwork"), true),
-        ],
-    },
-];
-
 pub(super) const CLOCK_POSITION: Source = shell("background.desktopClock.position");
 
-/// The nine places the desktop clock can sit, row by row from the top left.
-/// The last is where it is by default.
-const CLOCK_SPOTS: &[(&str, Pick)] = &[
-    ("Top left", Pick::Word("top-left")),
-    ("Top centre", Pick::Word("top-center")),
-    ("Top right", Pick::Word("top-right")),
-    ("Middle left", Pick::Word("middle-left")),
-    ("Middle", Pick::Word("middle-center")),
-    ("Middle right", Pick::Word("middle-right")),
-    ("Bottom left", Pick::Word("bottom-left")),
-    ("Bottom centre", Pick::Word("bottom-center")),
-    ("Bottom right", Pick::Word("bottom-right")),
+/// Search and navigation share the same ordered list, including the
+/// sections embedded in Appearance, Bar and Sound visualiser.
+const PAGES: &[(Page, &[Section])] = &[
+    (Page::Panels, desktop::PANELS),
+    (Page::Look, LOOK),
+    (Page::Bar, BAR),
+    (Page::Dashboard, desktop::DASHBOARD),
+    (Page::BarWorkspaces, desktop::BAR_WORKSPACES),
+    (Page::BarStatus, desktop::BAR_STATUS),
+    (Page::Visualiser, VISUALISER),
+    (Page::Launcher, desktop::LAUNCHER),
+    (Page::Sidebar, desktop::SIDEBAR),
+    (Page::Services, services::SERVICES),
+    (Page::Notifications, services::NOTIFICATIONS),
+    (Page::Region, services::REGION),
+    (Page::Compositor, compositor::COMPOSITOR),
+    (Page::WindowLooks, compositor::WINDOW_LOOKS),
+    (Page::Gaps, compositor::GAPS),
+    (Page::Input, compositor::INPUT),
+    (Page::LaunchedApps, compositor::LAUNCHED_APPS),
+    (Page::Keys, compositor::KEYS),
 ];
 
-/// What the page about how the desktop looks lists under the wallpaper.
-pub const LOOK: &[Section] = &[
-    Section {
-        title: "",
-        items: &[
-            switch("Show wallpaper", shell("background.wallpaperEnabled"), true),
-            switch("Transparency", shell("appearance.transparency.enabled"), true).noted("Show the desktop through shell panels"),
-            choice("Glass tint", shell("appearance.transparency.tint"), 1, &[
-                ("Clear", Pick::Word("clear")),
-                ("Balanced", Pick::Word("balanced")),
-                ("Dense", Pick::Word("dense")),
-            ]).needs(shell("appearance.transparency.enabled"), true),
-            switch("Reduce motion", shell("appearance.reduceMotion"), false).noted("Limit movement in panels and controls"),
-        ],
-    },
-    Section {
-        title: "Desktop clock",
-        items: &[
-            switch("Show desktop clock", shell("background.desktopClock.enabled"), false).noted("Display the time behind your windows"),
-            choice("Position", CLOCK_POSITION, 8, CLOCK_SPOTS).needs(shell("background.desktopClock.enabled"), false),
-            scaled("Clock size", shell("background.desktopClock.scale"), 1., (40., 400., 10.), 100., "%")
-                .needs(shell("background.desktopClock.enabled"), false),
-            switch("Clock background", shell("background.desktopClock.background.enabled"), true)
-                .noted("Improve contrast on bright wallpapers")
-                .needs(shell("background.desktopClock.enabled"), false),
-            scaled("Background opacity", shell("background.desktopClock.background.opacity"), 0.7, (10., 100., 5.), 100., "%")
-                .needs(shell("background.desktopClock.background.enabled"), true),
-            switch("Background shadow", shell("background.desktopClock.shadow.enabled"), true)
-                .needs(shell("background.desktopClock.background.enabled"), true),
-        ],
-    },
-    Section {
-        title: "When wallpaper is off",
-        items: &[
-            switch("Animated DNA helix", prefs("dnaEnabled"), true).noted("Play a background animation on the desktop"),
-            switch("Use theme colour", prefs("dnaUseThemeColor"), true).needs(prefs("dnaEnabled"), true),
-            text("Custom colour", prefs("dnaCustomColor"), "#ff5449")
-                .noted("Enter a hex colour to use when the theme colour is off")
-                .needs(prefs("dnaEnabled"), true),
-        ],
-    },
-];
-
-/// What the bar page lists under what the bar carries.
-pub const BAR: &[Section] = &[
-    Section {
-        title: "",
-        items: &[
-            switch("Logo", prefs("barLogoShow"), true),
-            switch("Window title", prefs("barShowActiveWindow"), false).noted("Show the active window title in the centre of the bar"),
-        ],
-    },
-    Section {
-        title: "System monitor",
-        items: &[
-            switch("CPU", prefs("barShowCpu"), true),
-            switch("Memory", prefs("barShowRam"), true),
-            switch("GPU", prefs("barShowGpu"), true),
-            GPU_MONITOR,
-        ],
-    },
-    Section {
-        title: "",
-        items: &[
-            Item::Leads { glyph: "workspaces", to: || Page::BarWorkspaces, says: |_| "Workspace count, indicator and labels".to_string() },
-            Item::Leads { glyph: "signal_cellular_alt", to: || Page::BarStatus, says: |_| "Choose which system icons to display".to_string() },
-        ],
-    },
-];
-
-const BAR_WORKSPACES: &[Section] = &[
-    Section {
-        title: "",
-        items: &[
-            stepper("Workspaces shown", shell("bar.workspaces.shown"), 5., (1., 20., 1.), ""),
-            switch("Track behind occupied workspaces", shell("bar.workspaces.occupiedBg"), true),
-            switch("Trail behind the marker", shell("bar.workspaces.activeTrail"), true)
-                .noted("The marker stretches as it travels instead of jumping"),
-            switch("Window icons", shell("bar.workspaces.showWindows"), false)
-                .noted("An icon for each window open on a workspace"),
-            switch("Per-monitor workspaces", shell("bar.workspaces.perMonitorWorkspaces"), false)
-                .noted("Each screen's bar shows only the workspaces on that screen"),
-        ],
-    },
-    Section {
-        title: "Labels",
-        items: &[
-            text("Every workspace", shell("bar.workspaces.label"), "The number").noted("Text drawn in place of the number"),
-            text("Occupied", shell("bar.workspaces.occupiedLabel"), "The number"),
-            text("Focused", shell("bar.workspaces.activeLabel"), "The number"),
-        ],
-    },
-];
-
-const BAR_STATUS: &[Section] = &[Section {
-    title: "",
-    items: &[
-        switch("Network", shell("bar.status.showNetwork"), true),
-        switch("Bluetooth", shell("bar.status.showBluetooth"), true),
-        switch("Battery", shell("bar.status.showBattery"), true),
-        switch("Speakers", shell("bar.status.showAudio"), false),
-        switch("Microphone", shell("bar.status.showMicrophone"), false),
-        switch("Keyboard layout", shell("bar.status.showKbLayout"), false),
-        switch("Caps lock", shell("bar.status.showLockStatus"), false),
-    ],
-}];
-
-const LAUNCHER: &[Section] = &[
-    Section {
-        title: "",
-        items: &[
-            stepper("Results shown", shell("launcher.maxShown"), 8., (1., 20., 1.), "").noted("Scroll to see additional results"),
-            stepper("Wallpapers shown", shell("launcher.maxWallpapers"), 9., (1., 30., 1.), ""),
-        ],
-    },
-    Section {
-        title: "Keys and commands",
-        items: &[
-            switch("Vim keys", shell("launcher.vimKeybinds"), true).noted("Use Ctrl+J and Ctrl+K to move through results"),
-            text("Command prefix", shell("launcher.actionPrefix"), ">").noted("Start a search with this text to run a command"),
-            switch("Dangerous commands", shell("launcher.enableDangerousActions"), false)
-                .noted("Lets the launcher shut down, reboot and log out"),
-        ],
-    },
-];
-
-const SIDEBAR: &[Section] = &[Section {
-    title: "",
-    items: &[
-        switch("Enabled", shell("sidebar.enabled"), true),
-        stepper("Drag threshold", shell("sidebar.dragThreshold"), 80., (0., 200., 5.), "px")
-            .noted("How far a drag has to go before it opens")
-            .needs(shell("sidebar.enabled"), true),
-    ],
-}];
-
-pub const VISUALISER: &[Section] = &[Section {
-    title: "",
-    items: &[
-        choice("Placement", shell("bar.visualiser.placement"), 0, &[
-            ("Free space", Pick::Word("free")), ("Full bar", Pick::Word("full")),
-        ]),
-        choice("Colour", shell("bar.visualiser.colour"), 0, &[
-            ("Accent", Pick::Word("accent")), ("Blend", Pick::Word("blend")), ("White", Pick::Word("white")),
-        ]),
-        stepper("Visualiser bars", shell("services.visualiserBars"), 60., (10., 120., 2.), "")
-            .noted("Detail on each side of the centre"),
-        stepper("Height", shell("bar.visualiser.height"), 65., (20., 90., 5.), "%"),
-        stepper("Opacity", shell("bar.visualiser.opacity"), 60., (10., 100., 5.), "%"),
-        choice("Refresh rate", shell("bar.visualiser.refresh"), 1, &[
-            ("Eco", Pick::Word("eco")), ("Balanced", Pick::Word("balanced")), ("Smooth", Pick::Word("smooth")),
-        ]).noted("8, 15 or 30 frames per second during playback"),
-    ],
-}];
-
-const SERVICES: &[Section] = &[
-    Section {
-        title: "",
-        items: &[Item::Leads {
-            glyph: "notifications",
-            to: || Page::Notifications,
-            says: |_| "Timeouts, fullscreen, toasts".to_string(),
-        }],
-    },
-    Section {
-        title: "Refresh intervals",
-        items: &[
-            stepper("Media position", shell("dashboard.mediaUpdateInterval"), 500., (100., 2000., 50.), "ms"),
-            scaled("System monitor", shell("dashboard.resourceUpdateInterval"), 1000., (0.5, 10., 0.5), 0.001, "s")
-                .noted("CPU, memory and GPU on the dashboard"),
-        ],
-    },
-    Section {
-        title: "Media",
-        items: &[choice(
-            "Lyrics source",
-            shell("services.lyricsBackend"),
-            0,
-            &[("Auto", Pick::Word("Auto")), ("Local", Pick::Word("Local")), ("LRCLIB", Pick::Word("LRCLIB")), ("NetEase", Pick::Word("NetEase"))],
-        )],
-    },
-    Section {
-        title: "Steps",
-        items: &[
-            scaled("Volume step", shell("services.audioIncrement"), 0.1, (1., 50., 1.), 100., "%").noted("Volume change per scroll step"),
-            scaled("Brightness step", shell("services.brightnessIncrement"), 0.1, (1., 50., 1.), 100., "%"),
-            scaled("Maximum volume", shell("services.maxVolume"), 1., (50., 200., 5.), 100., "%"),
-        ],
-    },
-    Section {
-        title: "Tuning",
-        items: &[
-            Item::Leads { glyph: "graphic_eq", to: || Page::Visualiser, says: |_| "Style, colour and refresh rate".to_string() },
-            switch("Scheme from the wallpaper", shell("services.smartScheme"), true)
-                .noted("Match light or dark mode and palette style to the wallpaper"),
-            GPU_MONITOR,
-        ],
-    },
-];
-
-const FULLSCREEN_TOASTS: &[(&str, Pick)] =
-    &[("Never", Pick::Word("off")), ("Important", Pick::Word("important")), ("Always", Pick::Word("all"))];
-
-const NOTIFICATIONS: &[Section] = &[
-    Section {
-        title: "",
-        items: &[
-            choice("Over fullscreen windows", shell("notifs.fullscreen"), 1, &[("Hidden", Pick::Word("off")), ("Shown", Pick::Word("on"))]),
-            switch("Auto-dismiss notifications", shell("notifs.expire"), true)
-                .noted("Turn off to keep notifications visible until dismissed"),
-            stepper("Default timeout", shell("notifs.defaultExpireTimeout"), 5000., (1000., 60000., 500.), "ms")
-                .noted("Applies when the sender sets no timeout")
-                .needs(shell("notifs.expire"), true),
-            switch("Expand notifications by default", shell("notifs.openExpanded"), false),
-            stepper("Previews per group", shell("notifs.groupPreviewNum"), 3., (1., 10., 1.), "").noted("Expand a group to see all its notifications"),
-            switch("Run single actions on click", shell("notifs.actionOnClick"), false),
-        ],
-    },
-    Section {
-        title: "Shell messages",
-        items: &[
-            choice("Over fullscreen windows", shell("utilities.toasts.fullscreen"), 0, FULLSCREEN_TOASTS),
-            stepper("Maximum visible messages", shell("utilities.maxToasts"), 4., (1., 10., 1.), ""),
-        ],
-    },
-    Section {
-        title: "Show a message when",
-        items: &[
-            switch("Charging starts or stops", shell("utilities.toasts.chargingChanged"), true),
-            switch("Game mode changes", shell("utilities.toasts.gameModeChanged"), true),
-            switch("Do not disturb changes", shell("utilities.toasts.dndChanged"), true),
-            switch("The audio output changes", shell("utilities.toasts.audioOutputChanged"), true),
-            switch("The audio input changes", shell("utilities.toasts.audioInputChanged"), true),
-            switch("Caps lock changes", shell("utilities.toasts.capsLockChanged"), true),
-            switch("Num lock changes", shell("utilities.toasts.numLockChanged"), true),
-            switch("The keyboard layout changes", shell("utilities.toasts.kbLayoutChanged"), true),
-            switch("The VPN connects or disconnects", shell("utilities.toasts.vpnChanged"), true),
-            switch("A new track starts", shell("utilities.toasts.nowPlaying"), false),
-        ],
-    },
-];
-
-const REGION: &[Section] = &[
-    Section {
-        title: "Units",
-        items: &[
-            choice("Weather", shell("services.useFahrenheit"), 0, UNITS),
-            choice("CPU and GPU temperatures", shell("services.useFahrenheitPerformance"), 0, UNITS),
-        ],
-    },
-    Section {
-        title: "Time",
-        items: &[choice(
-            "Clock",
-            shell("services.useTwelveHourClock"),
-            0,
-            &[("24-hour", Pick::Flag(false)), ("12-hour", Pick::Flag(true))],
-        )],
-    },
-];
-
-const COMPOSITOR: &[Section] = &[Section {
-    title: "",
-    items: &[
-        Item::Leads {
-            glyph: "blur_on",
-            to: || Page::WindowLooks,
-            says: |store| format!("Blur {}", if store.flag(knob("blurEnabled"), false) { "on" } else { "off" }),
-        },
-        Item::Leads {
-            glyph: "space_dashboard",
-            to: || Page::Gaps,
-            says: |store| {
-                format!("{} px between windows, {} px at the edges", store.number(knob("windowGapsIn"), 5.), store.number(knob("windowGapsOut"), 10.))
-            },
-        },
-        Item::Leads {
-            glyph: "touchpad_mouse",
-            to: || Page::Input,
-            says: |_| "Touchpad, gestures, volume keys, cursor".to_string(),
-        },
-        Item::Leads { glyph: "apps", to: || Page::LaunchedApps, says: |store| store.text(knob("terminal"), "") },
-        Item::Leads { glyph: "keyboard", to: || Page::Keys, says: |_| "Workspaces, windows, apps, the shell".to_string() },
-        Item::Leads { glyph: "keyboard_command_key", to: || Page::CustomKeys, says: |_| "Run a custom command with a shortcut".to_string() },
-        Item::Leads { glyph: "monitor", to: || Page::Monitors, says: |_| "Arrangement, resolution and scale".to_string() },
-        Item::Leads { glyph: "manufacturing", to: || Page::AllOptions, says: |_| "Search all Hyprland settings".to_string() },
-    ],
-}];
-
-const WINDOW_LOOKS: &[Section] = &[
-    Section {
-        title: "Blur",
-        items: &[
-            switch("Enabled", knob("blurEnabled"), false).noted("Behind translucent windows. Turns itself off on battery"),
-            switch("Popups", knob("blurPopups"), false).needs(knob("blurEnabled"), false),
-            switch("Input methods", knob("blurInputMethods"), false).needs(knob("blurEnabled"), false),
-            switch("Special workspace", knob("blurSpecialWs"), false).needs(knob("blurEnabled"), false),
-            switch("X-ray", knob("blurXray"), false)
-                .noted("Blurs only what is directly beneath. Cheaper, and less true")
-                .needs(knob("blurEnabled"), false),
-            stepper("Size", knob("blurSize"), 5., (1., 15., 1.), "").needs(knob("blurEnabled"), false),
-            stepper("Passes", knob("blurPasses"), 2., (1., 6., 1.), "")
-                .noted("More passes smooth the blur and use more GPU time")
-                .needs(knob("blurEnabled"), false),
-        ],
-    },
-    Section {
-        title: "Shadows",
-        items: &[
-            switch("Enabled", knob("shadowEnabled"), false),
-            stepper("Range", knob("shadowRange"), 15., (0., 40., 1.), "px").needs(knob("shadowEnabled"), false),
-            stepper("Falloff", knob("shadowRenderPower"), 4., (1., 4., 1.), "").needs(knob("shadowEnabled"), false),
-        ],
-    },
-    Section {
-        title: "Windows",
-        items: &[
-            stepper("Corner rounding", knob("windowRounding"), 15., (0., 30., 1.), "px"),
-            scaled("Opacity", knob("windowOpacity"), 1., (50., 100., 1.), 100., "%").noted("Applies when the compositor reloads"),
-            stepper("Border", knob("windowBorderSize"), 2., (0., 10., 1.), "px"),
-        ],
-    },
-];
-
-const GAPS: &[Section] = &[Section {
-    title: "",
-    items: &[
-        stepper("Between windows", knob("windowGapsIn"), 5., (0., 50., 1.), "px"),
-        stepper("At the screen's edges", knob("windowGapsOut"), 10., (0., 50., 1.), "px"),
-        stepper("At the edges, with one window", knob("singleWindowGapsOut"), 20., (0., 60., 1.), "px")
-            .noted("Applies when the compositor reloads"),
-        stepper("Between workspaces", knob("workspaceGaps"), 20., (0., 100., 1.), "px").noted("Visible when switching workspaces"),
-    ],
-}];
-
-const INPUT: &[Section] = &[
-    Section {
-        title: "Touchpad",
-        items: &[
-            switch("Off while typing", knob("touchpadDisableTyping"), true),
-            scaled("Scroll speed", knob("touchpadScrollFactor"), 0.3, (5., 100., 5.), 100., "%"),
-        ],
-    },
-    Section {
-        title: "Gestures",
-        items: &[
-            stepper("Fingers", knob("gestureFingers"), 3., (3., 5., 1.), "")
-                .noted("For the special workspace and window gestures. Applies on reload"),
-            stepper("Fingers to change workspace", knob("workspaceSwipeFingers"), 4., (3., 5., 1.), "").noted("Applies on reload"),
-            stepper("Fingers to sleep", knob("gestureFingersMore"), 4., (3., 5., 1.), "").noted("A swipe down. Applies on reload"),
-            text("Sleep gesture runs", knob("sleepGestureCmd"), "systemctl suspend"),
-        ],
-    },
-    Section {
-        title: "Volume keys",
-        items: &[
-            stepper("Step", knob("volumeStep"), 10., (1., 25., 1.), "%").noted("Applies on reload"),
-            stepper("Limit", knob("volumeMax"), 100., (100., 150., 10.), "%"),
-        ],
-    },
-    Section {
-        title: "Cursor",
-        items: &[text("Theme", knob("cursorTheme"), "Adwaita"), stepper("Size", knob("cursorSize"), 24., (16., 48., 4.), "px")],
-    },
-];
-
-const LAUNCHED_APPS: &[Section] = &[Section {
-    title: "Apps opened by shortcuts and gestures after reload",
-    items: &[
-        text("Terminal", knob("terminal"), "kitty"),
-        text("Browser", knob("browser"), "firefox"),
-        text("Editor", knob("editor"), "code"),
-        text("File manager", knob("fileExplorer"), "thunar"),
-        text("Audio mixer", knob("audioSettings"), "pavucontrol"),
-    ],
-}];
-
-const fn key(label: &'static str, name: &'static str) -> Item {
-    text(label, knob(name), "SUPER + T")
+pub fn sections(page: &Page) -> Option<&'static [Section]> {
+    PAGES.iter().find_map(|(id, sections)| (id == page).then_some(*sections))
 }
-
-const KEYS: &[Section] = &[
-    Section {
-        title: "Workspaces",
-        items: &[
-            key("Go to workspace", "kbGoToWs"),
-            key("Go to workspace group", "kbGoToWsGroup"),
-            key("Move window to workspace", "kbMoveWinToWs"),
-            key("Move window to workspace group", "kbMoveWinToWsGroup"),
-            key("Next workspace", "kbNextWs"),
-            key("Previous workspace", "kbPrevWs"),
-        ],
-    },
-    Section {
-        title: "Windows",
-        items: &[
-            key("Move", "kbMoveWindow"),
-            key("Resize", "kbResizeWindow"),
-            key("Close", "kbCloseWindow"),
-            key("Fullscreen", "kbWindowFullscreen"),
-            key("Fullscreen with borders", "kbWindowBorderedFullscreen"),
-            key("Float", "kbToggleWindowFloating"),
-            key("Pin", "kbPinWindow"),
-            key("Picture in picture", "kbWindowPip"),
-        ],
-    },
-    Section {
-        title: "Window groups",
-        items: &[
-            key("Group", "kbToggleGroup"),
-            key("Ungroup", "kbUngroup"),
-            key("Next in group", "kbWindowGroupCycleNext"),
-            key("Previous in group", "kbWindowGroupCyclePrev"),
-        ],
-    },
-    Section {
-        title: "Special workspaces",
-        items: &[
-            key("Special workspace", "kbSpecialWs"),
-            key("System monitor", "kbSystemMonitorWs"),
-            key("Music", "kbMusicWs"),
-            key("Communication", "kbCommunicationWs"),
-            key("To do", "kbTodoWs"),
-        ],
-    },
-    Section {
-        title: "Apps",
-        items: &[
-            key("Terminal", "kbTerminal"),
-            key("Browser", "kbBrowser"),
-            key("Editor", "kbEditor"),
-            key("File manager", "kbFileExplorer"),
-        ],
-    },
-    Section {
-        title: "Shell",
-        items: &[
-            key("Session menu", "kbSession"),
-            key("Sidebar", "kbShowSidebar"),
-            key("Panels", "kbShowPanels"),
-            key("Clear notifications", "kbClearNotifs"),
-            key("Lock", "kbLock"),
-            key("Restore the lock screen", "kbRestoreLock"),
-        ],
-    },
-];
 
 /// A row the search can find: the row, the page it is on, and the heading it
 /// is under there, which is what tells one "Enabled" from another.
@@ -692,12 +190,13 @@ pub struct Listed {
     pub row: &'static Row,
     pub page: Page,
     pub under: &'static str,
+    pub place: SharedString,
 }
 
-/// Use the same destinations in search and navigation. These are the four
-/// lists that lead to subpages, including the list embedded in Bar.
+/// Destinations are the same links that appear on the list pages.
 pub fn destinations() -> impl Iterator<Item = (&'static str, Page)> {
-    [PANELS, BAR, SERVICES, COMPOSITOR].into_iter().flatten()
+    PAGES.iter()
+        .flat_map(|(_, sections)| sections.iter())
         .flat_map(|section| section.items)
         .filter_map(|item| match item {
             Item::Leads { glyph, to, .. } => Some((*glyph, to())),
@@ -705,44 +204,20 @@ pub fn destinations() -> impl Iterator<Item = (&'static str, Page)> {
         })
 }
 
-/// Every row on every list page, for the search.
 pub fn every_row() -> impl Iterator<Item = Listed> {
-    LISTED.iter().flat_map(|page| {
-        let listed = match page {
-            Page::Bar => Some(BAR),
-            Page::Look => Some(LOOK),
-            page => sections(page),
-        };
-        let sections = listed.into_iter().flatten();
-        sections.flat_map(move |section| {
+    PAGES.iter().flat_map(|(page, sections)| {
+        // The search index keeps the same breadcrumb for every row in a section.
+        let path = page.clone().trail().iter().map(Page::title).collect::<Vec<_>>().join(" › ");
+        sections.iter().flat_map(move |section| {
+            let under = section.title;
+            let place: SharedString = if under.is_empty() { path.as_str().into() } else { format!("{path} › {under}").into() };
             section.items.iter().filter_map(move |item| match item {
-                Item::Row(row) => Some(Listed { row, page: page.clone(), under: section.title }),
+                Item::Row(row) => Some(Listed { row, page: page.clone(), under, place: place.clone() }),
                 Item::Leads { .. } => None,
             })
         })
     })
 }
-
-/// The pages with rows of their own to find. Two are views of their own
-/// with a list in them, and are here by hand.
-const LISTED: &[Page] = &[
-    Page::Look,
-    Page::Bar,
-    Page::Dashboard,
-    Page::BarWorkspaces,
-    Page::BarStatus,
-    Page::Visualiser,
-    Page::Launcher,
-    Page::Sidebar,
-    Page::Services,
-    Page::Notifications,
-    Page::Region,
-    Page::WindowLooks,
-    Page::Gaps,
-    Page::Input,
-    Page::LaunchedApps,
-    Page::Keys,
-];
 
 #[cfg(test)]
 mod tests {
@@ -874,9 +349,13 @@ mod tests {
     }
 
     #[test]
-    fn every_page_that_is_searched_has_rows_to_find() {
-        for page in LISTED {
-            assert!(every_row().any(|listed| listed.page == *page), "{page:?} is listed and has no rows");
+    fn each_page_is_registered_once_and_has_content() {
+        for (index, (page, sections)) in PAGES.iter().enumerate() {
+            assert!(!PAGES[..index].iter().any(|(prior, _)| prior == page), "{page:?} registered twice");
+            assert!(sections.iter().any(|section| !section.items.is_empty()), "{page:?} is empty");
+            if !matches!(page, Page::Panels | Page::Compositor) {
+                assert!(every_row().any(|listed| listed.page == *page), "{page:?} has no searchable rows");
+            }
         }
     }
 }

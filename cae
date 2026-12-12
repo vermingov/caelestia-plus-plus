@@ -35,7 +35,8 @@ PACKAGES=(caelestia++-quickshell caelestia++-shell caelestia++-cli)
 # where only ~/.zshrc adds it — finds the packaged Python `caelestia` instead,
 # and that one starts the shell with this caller's environment rather than
 # handing the start to the compositor.
-PATH="${XDG_BIN_HOME:-$HOME/.local/bin}:$PATH"
+BIN_DIR=${XDG_BIN_HOME:-$HOME/.local/bin}
+PATH="$BIN_DIR:$PATH"
 
 bold=$(tput bold 2>/dev/null || true)
 dim=$(tput dim 2>/dev/null || true)
@@ -51,11 +52,18 @@ die()  { printf '%s!!%s %s\n' "$red" "$reset" "$*" >&2; exit 1; }
 ok()   { printf '%s  ok%s %s\n' "$green" "$reset" "$*"; }
 
 [[ $EUID -eq 0 ]] && die "run as your normal user; the parts that need root ask for themselves"
-[[ -d $SHELL_DIR/.git ]] || die "no Caelestia++ checkout at $SHELL_DIR"
+[[ -e $SHELL_DIR/.git ]] || die "no Caelestia++ checkout at $SHELL_DIR"
 
 # Root actions are queued as shell lines and run together at the end
 root_actions=()
 queue_root() { root_actions+=("$1"); }
+
+# The staged script runs under Bash. Quote each argument exactly once.
+queue_command() {
+    local line
+    printf -v line '%q ' "$@"
+    queue_root "$line"
+}
 
 ROOT_SCRIPT=""
 cleanup_root_script() { [[ -n $ROOT_SCRIPT ]] && rm -f "$ROOT_SCRIPT"; ROOT_SCRIPT=""; }
@@ -108,33 +116,19 @@ stop_shell() {
     sleep 1
 }
 
-# Whether anything has put a bar on the screen. What a loaded config meant
-# for the QML shell, asked of the compositor instead: cae's log says nothing
-# as useful, and a surface on screen is the thing actually wanted.
-bar_is_up() {
-    local _
-    for _ in {1..40}; do
-        hyprctl layers 2>/dev/null | grep -q 'caelestia-bar' && return 0
-        sleep 0.25
-    done
-    return 1
-}
+BAR_CHECK=$SHELL_DIR/cae-shell/bar_ready.py
 
 # Starts the shell and waits until its own log says the config loaded, so a
 # QML error is reported here instead of leaving a blank desktop behind
-start_shell() {
-    if standalone; then
-        systemctl --user start "$CAE_UNIT" || return 1
-        bar_is_up
-        return
-    fi
+start_quickshell() {
     local before after logdir
-    before=$(ls -d /run/user/"$(id -u)"/quickshell/by-id/*/ 2>/dev/null | sort || true)
-    setsid -f caelestia shell -d >/dev/null 2>&1 || true
+    local logs=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/quickshell/by-id
+    before=$(ls -d "$logs"/*/ 2>/dev/null | sort || true)
+    setsid -f caelestia shell -d 9<&- >/dev/null 2>&1 || true
 
     for _ in {1..40}; do
         sleep 0.25
-        after=$(ls -d /run/user/"$(id -u)"/quickshell/by-id/*/ 2>/dev/null | sort || true)
+        after=$(ls -d "$logs"/*/ 2>/dev/null | sort || true)
         logdir=$(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after") | tail -1)
         [[ -n $logdir && -f $logdir/log.log ]] || continue
         if grep -q 'Configuration Loaded' "$logdir/log.log" 2>/dev/null; then
@@ -152,8 +146,9 @@ restart_shell() {
         # systemd stops the old one and starts the new one in that order,
         # with no gap to fall into: never two, never none.
         systemctl --user restart "$CAE_UNIT" || { warn "systemd would not restart $CAE_UNIT"; return 1; }
-        if bar_is_up; then
-            ok "shell restarted (pid $(shell_pid), through $CAE_UNIT)"
+        local pid
+        if pid=$(python3 "$BAR_CHECK" --wait); then
+            ok "shell restarted (pid $pid, through $CAE_UNIT)"
             return 0
         fi
         warn "cae did not put a bar on the screen"
@@ -162,7 +157,7 @@ restart_shell() {
         return 1
     fi
     stop_shell
-    if start_shell; then
+    if start_quickshell; then
         ok "shell restarted (pid $(shell_pid))"
         return 0
     fi
@@ -231,22 +226,58 @@ pull_checkout() {
     fi
 }
 
+# URLs and optional byte counts come from the same release response.
+package_assets() {
+    if [[ $1 != *'"assets"'* ]] || ! command -v python3 >/dev/null; then
+        grep -o 'https://[^"]*\.pkg\.tar\.zst' <<<"$1" | sort -u
+        return
+    fi
+    python3 -c 'import json, sys
+assets = {}
+for item in json.load(sys.stdin)["assets"]:
+    url = item.get("browser_download_url", "")
+    if url.startswith("https://") and url.endswith(".pkg.tar.zst"):
+        size = item.get("size")
+        assets[url] = size if type(size) is int else ""
+for url in sorted(assets):
+    print(url, assets[url])' <<<"$1"
+}
+
+package_complete() {
+    [[ -f $1 && -s $1 && ( -z $2 || $(stat -Lc %s -- "$1") == "$2" ) ]]
+}
+
+# Keep incomplete transfers out of the cache used by both update and revert.
+download_package() (
+    local url=$1 size=$2 target=$3 tmp
+    tmp=$(mktemp "$PKG_CACHE/.download.XXXXXXXX") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    curl -fL --progress-bar -o "$tmp" "$url" &&
+        package_complete "$tmp" "$size" &&
+        mv -fT -- "$tmp" "$target"
+)
+
 # Downloads any release package newer than what is installed, into PKG_CACHE,
 # and leaves their paths in NEW_PACKAGES
 fetch_newer_packages() {
-    local json urls url name version installed
+    local json assets asset url size name version installed
     NEW_PACKAGES=()
     json=$(curl -fsSL --max-time 25 "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null) || {
         warn "could not reach the release API; skipping package updates"
         return 0
     }
-    mapfile -t urls < <(grep -o 'https://[^"]*\.pkg\.tar\.zst' <<<"$json" | sort -u)
-    ((${#urls[@]})) || return 0
+    [[ $json == *.pkg.tar.zst* ]] || return 0
+    mapfile -t assets < <(package_assets "$json")
+    wait "$!" || { warn "could not read release packages"; return 0; }
+    ((${#assets[@]})) || return 0
 
     mkdir -p "$PKG_CACHE"
-    for url in "${urls[@]}"; do
+    for asset in "${assets[@]}"; do
+        read -r url size <<<"$asset"
+        [[ $url == https://*.pkg.tar.zst && $url != *"'"* ]] || continue
         # GitHub percent-encodes '+' in asset URLs
-        name=$(basename "$url" | sed 's/%2[Bb]/+/g')
+        name=${url##*/}
+        name=${name//%2[Bb]/+}
         local pkgname=${name%-*-*-*}
         version=${name#"$pkgname"-}
         version=${version%-*.pkg.tar.zst}
@@ -261,9 +292,9 @@ fetch_newer_packages() {
             [[ $pkgname == caelestia++-quickshell && -n ${NEED_QS_REBUILD:-} ]] || continue
         fi
 
-        if [[ ! -f $PKG_CACHE/$name ]]; then
+        if ! package_complete "$PKG_CACHE/$name" "$size"; then
             step "downloading $name"
-            curl -fL --progress-bar -o "$PKG_CACHE/$name" "$url" || { warn "download failed: $name"; continue; }
+            download_package "$url" "$size" "$PKG_CACHE/$name" || { warn "download failed: $name"; continue; }
         fi
         NEW_PACKAGES+=("$PKG_CACHE/$name")
     done
@@ -297,20 +328,25 @@ no_shell_advice() {
 
 # Root halves stamp their version in /etc/caelestia; only ones already
 # installed are upgraded, never silently enabled
-queue_root_half_upgrades() {
-    local dir name repo_ver inst_ver
-    for dir in "$SHELL_DIR"/system/*/; do
+check_root_halves() {
+    local mode=$1 dir name repo_ver inst_ver
+    source "$SHELL_DIR/assets/root-versions.sh"
+    for dir in "$SHELL_DIR"/system/*; do
         [[ -f $dir/install.sh ]] || continue
-        name=$(basename "$dir")
-        # Not every system/ dir is a versioned root half; pipefail would
-        # otherwise abort the loop on the first one without the line
-        repo_ver=$(grep -m1 '^root_half_version=' "$dir/install.sh" | cut -d= -f2 || true)
+        name=${dir##*/}
+        read_half_versions "$dir/install.sh" "/etc/caelestia/$name.version"
         [[ -n $repo_ver ]] || continue
-        inst_ver=$(cat "/etc/caelestia/$name.version" 2>/dev/null || true)
-        [[ -n $inst_ver ]] || continue
-        if (( repo_ver > inst_ver )); then
-            step "$name privileged half: v$inst_ver -> v$repo_ver"
-            queue_root "bash '${dir%/}/install.sh'"
+        if [[ $mode == update ]]; then
+            if [[ -n $inst_ver ]] && (( 10#$repo_ver > 10#$inst_ver )); then
+                step "$name privileged half: v$inst_ver -> v$repo_ver"
+                queue_command bash "$dir/install.sh"
+            fi
+        elif [[ -z $inst_ver ]]; then
+            printf '     %-26s %s\n' "$name" "not installed"
+        elif (( 10#$repo_ver > 10#$inst_ver )); then
+            printf '     %-26s %s\n' "$name" "v$inst_ver ${yellow}(v$repo_ver available)${reset}"
+        else
+            printf '     %-26s %s\n' "$name" "v$inst_ver"
         fi
     done
 }
@@ -331,18 +367,35 @@ run_migrations() {
     [[ -f $manifest ]] || return 0
     command -v python3 >/dev/null || return 0
 
-    local count
-    count=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("migrations",[])))' "$manifest" 2>/dev/null || echo 0)
-    (( count )) || return 0
+    # Read the manifest once. NUL separates fields without consuming the
+    # terminal that agreed() needs for its prompts, even for multiline steps.
+    local -a fields
+    mapfile -d '' -t fields < <(python3 -c 'import json, sys
+try:
+    manifest = json.load(open(sys.argv[1]))
+except (OSError, ValueError) as error:
+    sys.exit(str(error))
+steps = manifest.get("migrations", []) if isinstance(manifest, dict) else None
+if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
+    sys.exit("migrations must be a list of objects")
+keys = ("name", "label", "says", "done", "run", "after")
+fields = [str(step.get(key, "")).rstrip("\n") for step in steps for key in keys]
+if any("\0" in field for field in fields):
+    sys.exit("invalid NUL in migration")
+sys.stdout.write("".join(field + "\0" for field in fields))' "$manifest")
+
+    # mapfile sees EOF on both success and failure. Check the decoder before
+    # executing any step, even if it already wrote some fields.
+    wait "$!" || die "could not read migrations from $manifest"
 
     local index name label says finished run after
-    for (( index = 0; index < count; index++ )); do
-        name=$(migration_field "$manifest" "$index" name)
-        label=$(migration_field "$manifest" "$index" label)
-        says=$(migration_field "$manifest" "$index" says)
-        finished=$(migration_field "$manifest" "$index" done)
-        run=$(migration_field "$manifest" "$index" run)
-        after=$(migration_field "$manifest" "$index" after)
+    for (( index = 0; index + 5 < ${#fields[@]}; index += 6 )); do
+        name=${fields[index]}
+        label=${fields[index+1]}
+        says=${fields[index+2]}
+        finished=${fields[index+3]}
+        run=${fields[index+4]}
+        after=${fields[index+5]}
         [[ -n $run ]] || continue
 
         if [[ -n $finished ]] && eval "$finished" >/dev/null 2>&1; then
@@ -358,19 +411,13 @@ run_migrations() {
             continue
         fi
         if eval "$run"; then
-            [[ -n $after ]] && step "$after"
+            if [[ -n $after ]]; then step "$after"; fi
         else
             # Not "the machine is as it was": only the step knows what it
             # managed before it stopped, and it has just said so above.
             warn "${label:-$name} did not finish — see what it said; 'cae migrate' tries again"
         fi
     done
-}
-
-migration_field() {
-    python3 -c 'import json,sys
-step = json.load(open(sys.argv[1]))["migrations"][int(sys.argv[2])]
-sys.stdout.write(str(step.get(sys.argv[3], "")))' "$1" "$2" "$3" 2>/dev/null
 }
 
 # Yes unless told otherwise, and yes without asking where there is nobody to
@@ -386,7 +433,12 @@ agreed() {
 # --- commands ---------------------------------------------------------------
 
 cmd_update() {
-    NEW_PACKAGES=()
+    # Two concurrent updates could replace one another's rollback copy.
+    # Reuse the lock across exec. Older scripts hand over without an fd.
+    if [[ ${CAE_HANDED_OVER:-} != 1 || ! /dev/fd/9 -ef $SHELL_DIR ]]; then
+        exec 9<"$SHELL_DIR"
+    fi
+    flock -n 9 || die "another update is using $SHELL_DIR"
 
     # A hand-over has already fetched and merged. Keep its rollback point
     # and build that exact checkout even if another tag appears meanwhile.
@@ -399,6 +451,10 @@ cmd_update() {
         say "updating the shell checkout"
         pull_checkout
     fi
+
+    local updated_head
+    updated_head=$(git -C "$SHELL_DIR" rev-parse HEAD)
+    source "$SHELL_DIR/cae-shell/update.sh"
 
     say "checking packages"
     if quickshell_broken; then
@@ -417,48 +473,26 @@ cmd_update() {
     # stamp, and verifies the binary starts before we restart anything
     local pkg qs_pkg="" plain_pkgs=()
     for pkg in ${NEW_PACKAGES[@]+"${NEW_PACKAGES[@]}"}; do
-        case $(basename "$pkg") in
+        case ${pkg##*/} in
             caelestia++-quickshell-*) qs_pkg=$pkg ;;
             *) plain_pkgs+=("$pkg") ;;
         esac
     done
-    ((${#plain_pkgs[@]})) && queue_root "pacman -U --noconfirm --ask=22 $(printf "'%s' " "${plain_pkgs[@]}")"
+    ((${#plain_pkgs[@]})) && queue_command pacman -U --noconfirm --ask=22 "${plain_pkgs[@]}"
     if [[ -n $qs_pkg ]]; then
-        queue_root "bash '$SHELL_DIR/system/quickshell/install.sh' --pkg '$qs_pkg'"
+        queue_command bash "$SHELL_DIR/system/quickshell/install.sh" --pkg "$qs_pkg"
     elif [[ -n ${NEED_QS_REBUILD:-} ]]; then
         # Broken and nothing newer to install: rebuild against the Qt that is here
-        queue_root "bash '$SHELL_DIR/system/quickshell/install.sh' --force"
+        queue_command bash "$SHELL_DIR/system/quickshell/install.sh" --force
     fi
 
     say "checking privileged halves"
-    queue_root_half_upgrades
+    check_root_halves update
     ((${#root_actions[@]})) || step "privileged halves already current"
 
     run_root_actions
 
-    # The fast CLI is a user-level binary built from this checkout, so a pull
-    # that changes it leaves the installed one stale. Cargo is incremental:
-    # with nothing to do this costs a tenth of a second.
-    if command -v cargo >/dev/null; then
-        say "checking the Rust binaries"
-        # cae-shell is the bar, the launcher and the notifications. Its
-        # installer changes nothing, and so restarts nothing, when the build
-        # comes out the same as what is installed.
-        local rust_dir output
-        for rust_dir in cli tools cae-shell; do
-            [[ -x $SHELL_DIR/$rust_dir/install.sh ]] || continue
-            if output=$("$SHELL_DIR/$rust_dir/install.sh" 2>&1); then
-                step "$rust_dir current"
-            elif [[ $rust_dir == cae-shell ]]; then
-                printf '%s\n' "$output" >&2
-                die "cae-shell failed to install. Fix the error above and run 'cae' again."
-            else
-                warn "$rust_dir did not build; its Python fallback stays in charge"
-            fi
-        done
-    elif [[ -x $SHELL_DIR/cae-shell/install.sh ]]; then
-        die "cargo is needed to update cae-shell. Install Rust and run 'cae' again."
-    fi
+    install_binaries
 
     if quickshell_broken; then
         die "quickshell still cannot start; run 'qs --version' to see why. The shell was not restarted."
@@ -470,39 +504,16 @@ cmd_update() {
 
     say "restarting the shell"
     if restart_shell; then
+        native_confirmed=true
+        # Already migrated desktops can still have old generated global shortcuts.
+        if [[ -f $HOME/.config/caelestia/hyprmod-overrides.lua && -x $BIN_DIR/caelestia-tools ]]; then
+            "$BIN_DIR/caelestia-tools" hyprmod sync-binds || warn "could not refresh custom shortcuts"
+        fi
         say "up to date: $(git -C "$SHELL_DIR" log -1 --format='%h %s' | cut -c1-60)"
         return 0
     fi
 
-    local now
-    now=$(git -C "$SHELL_DIR" rev-parse HEAD)
-    if [[ -n $PREVIOUS_HEAD && $now != "$PREVIOUS_HEAD" ]]; then
-        warn "rolling the checkout back to $(git -C "$SHELL_DIR" log -1 --format=%h "$PREVIOUS_HEAD")"
-        # --keep rather than --hard: it moves the checkout back all the same,
-        # but refuses rather than throw away what somebody changed in it by
-        # hand. A failed update is no reason to lose a day's work.
-        if git -C "$SHELL_DIR" reset --keep "$PREVIOUS_HEAD" >/dev/null 2>&1; then
-            restart_shell && die "the new commits broke the shell; rolled back and restarted. Report the log above."
-        else
-            warn "the checkout has local changes in the way; left on $(git -C "$SHELL_DIR" log -1 --format=%h)"
-        fi
-    fi
-    # Out of ways to get a shell up. If the session was handed to cae, it no
-    # longer starts Quickshell either, and leaving it that way means the next
-    # login draws nothing at all and says nothing about why. Rolling the
-    # checkout back does not undo that — the session is a different machine
-    # change — so put Quickshell back and let cae be the thing that is
-    # broken, rather than the desktop.
-    if standalone; then
-        warn "cae will not draw, and the session no longer starts Quickshell:"
-        warn "putting Quickshell back so the next login has a desktop"
-        if python3 "$SHELL_DIR/cae-shell/standalone.py" --undo; then
-            start_shell >/dev/null 2>&1 || true
-            die "Quickshell starts the session again. Report the log above; 'cae migrate' tries cae once it is fixed."
-        fi
-        die "the shell is not running, and the session could not be put back. Try: $(no_shell_advice)"
-    fi
-    die "the shell is not running. Try: $(no_shell_advice)"
+    recover_shell "$updated_head"
 }
 
 # Upstream's own packages. caelestia-shell pulls quickshell in itself.
@@ -552,7 +563,7 @@ EOF
         name=$(basename "$dir")
         [[ -f /etc/caelestia/$name.version ]] || continue
         step "uninstalling the $name privileged half"
-        queue_root "bash '${dir}uninstall.sh' || true"
+        queue_root "bash $(printf '%q' "${dir}uninstall.sh") || true"
     done
     queue_root "sed -i '/^IgnorePkg.*caelestia++/d' /etc/pacman.conf"
     queue_root "pacman -Rdd --noconfirm ${PACKAGES[*]} || true"
@@ -633,26 +644,12 @@ cmd_status() {
         installed=$(pacman -Q "$name" 2>/dev/null | awk '{print $2}' || true)
         printf '     %-26s %s\n' "$name" "${installed:-not installed}"
     done
-    quickshell_broken && warn "qs cannot start: $(timeout 20 qs --version 2>&1 | head -1 | cut -c1-90)" || ok "qs starts"
+    if ! standalone; then
+        quickshell_broken && warn "qs cannot start: $(timeout 20 qs --version 2>&1 | head -1 | cut -c1-90)" || ok "qs starts"
+    fi
 
     say "privileged halves"
-    local dir repo_ver inst_ver
-    for dir in "$SHELL_DIR"/system/*/; do
-        [[ -f $dir/install.sh ]] || continue
-        name=$(basename "$dir")
-        # Not every system/ dir is a versioned root half; pipefail would
-        # otherwise abort the loop on the first one without the line
-        repo_ver=$(grep -m1 '^root_half_version=' "$dir/install.sh" | cut -d= -f2 || true)
-        [[ -n $repo_ver ]] || continue
-        inst_ver=$(cat "/etc/caelestia/$name.version" 2>/dev/null || echo "-")
-        if [[ $inst_ver == "-" ]]; then
-            printf '     %-26s %s\n' "$name" "not installed"
-        elif (( repo_ver > inst_ver )); then
-            printf '     %-26s %s\n' "$name" "v$inst_ver ${yellow}(v$repo_ver available)${reset}"
-        else
-            printf '     %-26s %s\n' "$name" "v$inst_ver"
-        fi
-    done
+    check_root_halves status
 
     say "process"
     if standalone; then
@@ -701,17 +698,20 @@ cmd_preview() {
     command -v cargo >/dev/null || die "cargo is needed to build cae-shell (rustup, or pacman -S rust)"
 
     say "building cae-shell"
-    [[ -d $workspace/target/fast ]] || step "the first build is a few minutes; every one after it is seconds"
+    local target_dir=${CARGO_TARGET_DIR:-target}
+    local preview=$target_dir/fast/cae-shell
+    [[ $preview == /* ]] || preview=$workspace/$preview
+    [[ -x $preview ]] || step "the first build is a few minutes; every one after it is seconds"
     # Said only when it fails: a build that worked has nothing to say that
     # is worth a screenful between the command and the shell it shows.
     local output
-    if ! output=$(cd "$workspace" && cargo build --profile fast --bin cae-shell --color always 2>&1); then
+    if ! output=$(cd "$workspace" && ./vendor.sh 2>&1 && cargo build --profile fast --bin cae-shell --target-dir "$target_dir" --color always 2>&1); then
         printf '%s\n' "$output" >&2
         die "cae-shell did not build"
     fi
 
     say "previewing under the bar — Ctrl+C to take it down"
-    exec "$workspace/target/fast/cae-shell" --preview "$@"
+    exec "$preview" --preview "$@"
 }
 
 case ${1:-update} in

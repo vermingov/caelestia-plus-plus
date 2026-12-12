@@ -115,7 +115,7 @@ class Doctor:
         # Entries marked for removal are filtered in one pass at apply time,
         # so index-based problem reports stay valid while checking
         self._entries = []
-        self._entry_drops = []
+        self._entry_drops = set()
 
     def add(self, severity, problem, action, fix):
         self.issues.append({"severity": severity, "problem": problem, "action": action, "fix": fix})
@@ -124,10 +124,9 @@ class Doctor:
         self._walk(cfg, self.schema, "")
 
     def _walk(self, node, schema, path):
-        for key in list(node.keys()):
+        for key, value in node.items():
             where = f"{path}.{key}" if path else key
             expected = schema.get(key)
-            value = node[key]
 
             if expected is None:
                 self._unknown_key(node, schema, key, where)
@@ -146,8 +145,7 @@ class Doctor:
                 self._bad_type(node, key, where, expected, value)
 
     def _unknown_key(self, node, schema, key, where):
-        taken = set(node.keys())
-        candidates = [k for k in schema if k not in taken]
+        candidates = [k for k in schema if k not in node]
         match = difflib.get_close_matches(key, candidates, n=1, cutoff=0.6)
         if match:
             self.add("warn", f"{where}: unknown setting (typo?)", f"rename '{key}' to '{match[0]}'",
@@ -168,12 +166,12 @@ class Doctor:
                      lambda n=node, k=key: n.pop(k))
 
     def _check_entries(self, entries):
-        drop = []
+        drop = set()
         for i, entry in enumerate(entries):
             where = f"bar.entries[{i}]"
             if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
                 self.add("warn", f"{where}: not an {{\"id\": …}} object — the bar cannot render it",
-                         "remove this entry", lambda d=drop, e=entry: d.append(id(e)))
+                         "remove this entry", lambda d=drop, e=entry: d.add(id(e)))
                 continue
             if entry["id"] not in self.bar_ids:
                 match = difflib.get_close_matches(entry["id"], self.bar_ids, n=1, cutoff=0.6)
@@ -183,7 +181,7 @@ class Doctor:
                              lambda e=entry, m=match[0]: e.__setitem__("id", m))
                 else:
                     self.add("warn", f"{where}: id \"{entry['id']}\" is not a bar module — silently dropped. Valid: {', '.join(self.bar_ids)}",
-                             "remove this entry", lambda d=drop, e=entry: d.append(id(e)))
+                             "remove this entry", lambda d=drop, e=entry: d.add(id(e)))
             if "enabled" in entry and not isinstance(entry["enabled"], bool):
                 ok, coerced = coerce(entry["enabled"], "boolean")
                 if ok:

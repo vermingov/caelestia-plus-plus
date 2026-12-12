@@ -4,41 +4,16 @@
 //! The socket itself, its authorisation and its framing are shared with
 //! redguard and live in `redcommon::ui_sock`.
 
-use std::sync::Arc;
-
-use redcommon::json::{self, Json};
+use redcommon::json::Json;
 use redcommon::ui_sock::{Clients, Handler};
 
 use crate::firewall::{Action, Firewall};
 
-pub struct Ui {
-    fw: Arc<Firewall>,
-}
-
-impl Ui {
-    pub fn new(fw: Arc<Firewall>) -> Ui {
-        Ui { fw }
-    }
-}
-
-impl Handler for Ui {
+impl Handler for Firewall {
     /// Catch a freshly-launched bar up: current rules, current state, and any
     /// prompt already waiting for an answer.
     fn on_connect(&self, clients: &Clients, client: u64) {
-        clients.send_to(
-            client,
-            &json::obj([("t", json::s("rules")), ("rules", self.fw.rules_snapshot())]),
-        );
-        clients.send_to(
-            client,
-            &json::obj([
-                ("t", json::s("state")),
-                ("enabled", Json::Bool(self.fw.enabled())),
-            ]),
-        );
-        for ask in self.fw.waiting_asks() {
-            clients.send_to(client, &ask);
-        }
+        clients.send_initial(client, self.rules_snapshot(), || self.enabled(), || self.waiting_asks());
     }
 
     fn on_message(&self, msg: &Json) {
@@ -46,23 +21,22 @@ impl Handler for Ui {
             Some("verdict") => {
                 let Some(id) = msg.get("id").and_then(Json::as_u64) else { return };
                 let action = Action::from_ui(msg.str_field("action").unwrap_or("deny"));
-                self.fw
-                    .apply_verdict(id, action, msg.bool_field("remember", true));
+                self.apply_verdict(id, action, msg.bool_field("remember", true));
             }
             Some("setrule") => {
                 let Some(exe) = msg.str_field("exe") else { return };
                 let action = Action::from_ui(msg.str_field("action").unwrap_or("deny"));
-                self.fw.set_rule(exe, action, msg.str_field("name"));
+                self.set_rule(exe, action, msg.str_field("name"));
             }
             Some("delrule") => {
                 if let Some(exe) = msg.str_field("exe") {
-                    self.fw.delete_rule(exe);
+                    self.delete_rule(exe);
                 }
             }
-            Some("getrules") => self.fw.push_rules(),
+            Some("getrules") => self.push_rules(),
             // Only ever answered under --simulate, where no packet is held.
-            Some("simconnect") => self.fw.inject(msg),
-            Some("setenabled") => self.fw.set_enabled(msg.bool_field("enabled", true)),
+            Some("simconnect") => self.inject(msg),
+            Some("setenabled") => self.set_enabled(msg.bool_field("enabled", true)),
             _ => {}
         }
     }
@@ -71,6 +45,6 @@ impl Handler for Ui {
     /// straight through in that state — so anything still held has to go
     /// through too, or a shell reload would strand it.
     fn on_idle(&self) {
-        self.fw.release_all("no UI connected");
+        self.release_all("no UI connected");
     }
 }

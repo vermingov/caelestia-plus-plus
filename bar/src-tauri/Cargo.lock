@@ -350,19 +350,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "caelestia-bar"
+name = "cae-platform"
 version = "0.1.0"
 dependencies = [
- "gtk",
- "gtk-layer-shell",
+ "async-io",
+ "futures-lite",
  "libc",
  "png 0.17.16",
  "serde",
  "serde_json",
+ "url",
+ "zbus",
+]
+
+[[package]]
+name = "caelestia-bar"
+version = "0.1.0"
+dependencies = [
+ "cae-platform",
+ "gtk",
+ "gtk-layer-shell",
+ "libc",
+ "serde",
  "tauri",
  "tauri-build",
  "webkit2gtk",
- "zbus",
 ]
 
 [[package]]

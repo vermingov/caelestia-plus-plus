@@ -8,7 +8,7 @@ import { act, close, dismiss, hold, pointer } from "./api.js";
 import Avatar from "./Avatar.vue";
 import Body from "./Body.vue";
 import { CRITICAL } from "./glyph.js";
-import { plain } from "./markup.js";
+import { parseBody } from "./markup.js";
 import { useSwipe } from "./swipe.js";
 
 const props = defineProps({
@@ -20,7 +20,9 @@ const props = defineProps({
 const root = ref(null);
 const expanded = ref(props.config.openExpanded);
 
-const preview = computed(() => plain(props.notif.body));
+// Progress pushes replace the whole notification, often with identical text.
+const body = computed(() => props.notif.body);
+const markup = computed(() => parseBody(body.value));
 const critical = computed(() => props.notif.urgency === CRITICAL);
 
 const swipe = useSwipe({
@@ -59,7 +61,9 @@ function released() {
     hold(props.notif.id, false);
 }
 
-onBeforeUnmount(() => stopWatching?.());
+// A newer toast can push this one below the display limit while it is
+// still in the server's list. Restart its deadline just as on pointer leave.
+onBeforeUnmount(released);
 
 function clicked(event) {
     if (event.button !== 0 || !swipe.wasClick()) return;
@@ -104,13 +108,13 @@ function pressed(event) {
                 <span class="time">{{ ago(notif.time, now) }}</span>
             </div>
 
-            <div v-if="preview" class="fold" :class="{ open: !expanded }">
-                <div class="fold-inner preview">{{ preview }}</div>
+            <div v-if="markup.preview" class="fold" :class="{ open: !expanded }">
+                <div class="fold-inner preview">{{ markup.preview }}</div>
             </div>
 
             <div class="fold" :class="{ open: expanded }">
                 <div class="fold-inner">
-                    <Body v-if="notif.body" :body="notif.body" />
+                    <Body v-if="body" :parts="markup.parts" />
                     <Actions :notif="notif" />
                 </div>
             </div>

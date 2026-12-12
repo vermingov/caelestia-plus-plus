@@ -1,5 +1,6 @@
 //! Bluetooth: what is paired, one device in full, and pairing another.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cae_core::bluetooth::{self, Adapter, Info};
@@ -7,18 +8,17 @@ use cae_core::services;
 use gpui::{AnyElement, AppContext, Context, IntoElement, Render, SharedString, Window, div, prelude::*, px};
 
 use super::super::Page;
-use super::super::frame::Reach;
-use super::super::rows::{button, chosen_mark, fact, group, leads, nothing, page, pick, press, press_twice, pressable, row, rule, section_title};
+use super::super::frame::{Nav, Reach};
+use super::super::rows::{Confirmation, button, chosen_mark, fact, group, leads, nothing, page, pick, press, press_twice, pressable, row, rule, section_title};
 use crate::theme;
 use crate::ui::controls::{meter, switch};
 use crate::ui::glyph::glyph;
-use crate::ui::rsx;
+use crate::ui::{read_after, rsx};
 
 /// BlueZ answers a command before the device has.
 const SETTLED: Duration = Duration::from_millis(1500);
 /// How often the list of what is nearby is read while something is looking.
 const LOOK: Duration = Duration::from_secs(2);
-const ARMED: Duration = Duration::from_secs(4);
 
 /// The glyph for what BlueZ says a device is.
 fn glyph_for(kind: &str) -> &'static str {
@@ -45,44 +45,39 @@ fn status(device: &Info) -> String {
 
 fn failure_line(failure: &str) -> Option<AnyElement> {
     (!failure.is_empty()).then(|| {
-        rsx! { <div class="pt-[10px]" text_size={px(12.)} text_color={theme::alert()}>{SharedString::from(failure.to_string())}</div> }
+        rsx! { <div class="pt-[10px]" text_size={px(12.)} text_color={theme::alert()}>{SharedString::from(failure)}</div> }
             .into_any_element()
     })
 }
 
 pub struct Bluetooth {
-    reach: Reach,
+    powered: bool,
+    nav: Nav,
     paired: Vec<Info>,
     adapter: Adapter,
     /// Devices a connection has been asked of and not yet answered for.
     busy: Vec<String>,
+    reading: Option<gpui::Task<()>>,
 }
 
 impl Bluetooth {
     pub fn new(reach: &Reach, cx: &mut Context<Self>) -> Bluetooth {
-        crate::ui::redraw_on(cx, &reach.feeds.services);
-        let mut page = Bluetooth { reach: reach.clone(), paired: Vec::new(), adapter: Adapter::default(), busy: Vec::new() };
+        let powered = crate::ui::watch_value(cx, &reach.feeds.services, |feed| feed.value.bluetooth.powered, |page| &mut page.powered);
+        let mut page = Bluetooth {
+            powered, nav: reach.nav.clone(), paired: Vec::new(), adapter: Adapter::default(), busy: Vec::new(), reading: None,
+        };
         page.look(Duration::ZERO, cx);
         page
     }
 
     fn look(&mut self, after: Duration, cx: &mut Context<Self>) {
-        cx.spawn(async move |page, cx| {
-            cx.background_executor().timer(after).await;
-            let found = cx
-                .background_spawn(async {
-                    let mut paired: Vec<Info> = services::devices().iter().map(|device| bluetooth::info(&device.address)).collect();
-                    paired.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-                    (paired, bluetooth::adapter())
-                })
-                .await;
-            let _ = page.update(cx, |page: &mut Bluetooth, cx| {
-                (page.paired, page.adapter) = found;
-                page.busy.clear();
-                cx.notify();
-            });
-        })
-        .detach();
+        self.reading = Some(read_after(cx, after, bluetooth::paired, |page, (paired, adapter)| {
+            if page.paired == paired && page.adapter == adapter {
+                return false;
+            }
+            (page.paired, page.adapter) = (paired, adapter);
+            true
+        }));
     }
 
     fn power(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -94,8 +89,15 @@ impl Bluetooth {
         self.busy.push(address.clone());
         cx.notify();
         cx.spawn(async move |page, cx| {
-            cx.background_spawn(async move { services::connect_device(&address, connect) }).await;
-            let _ = page.update(cx, |page: &mut Bluetooth, cx| page.look(Duration::from_millis(300), cx));
+            let done = cx.background_spawn(async move {
+                services::connect_device(&address, connect);
+                address
+            }).await;
+            let _ = page.update(cx, |page: &mut Bluetooth, cx| {
+                page.busy.retain(|address| *address != done);
+                page.look(Duration::from_millis(300), cx);
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -111,11 +113,11 @@ impl Bluetooth {
 
 impl Render for Bluetooth {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let powered = self.reach.feeds.services.read(cx).value.bluetooth.powered;
-        let nav = self.reach.nav.clone();
+        let powered = self.powered;
+        let nav = self.nav.clone();
         let adapter = self.adapter;
 
-        let devices: Vec<AnyElement> = self
+        let devices = self
             .paired
             .iter()
             .enumerate()
@@ -145,8 +147,7 @@ impl Render for Bluetooth {
                     </div>
                 }
                 .into_any_element()
-            })
-            .collect();
+            });
 
         rsx! {
             <div base={page()}>
@@ -154,13 +155,13 @@ impl Render for Bluetooth {
                     <div base={pressable(row("Bluetooth", "", true))} id="power" onClick={cx.listener(move |page, _, _, cx| page.power(!powered, cx))}>
                         {switch(powered)}
                     </div>
-                    {...powered.then(|| devices).into_iter().flatten()}
+                    {...powered.then_some(devices).into_iter().flatten()}
                     {...(powered && self.paired.is_empty()).then(|| nothing("devices_other", "No paired devices"))}
                     {...(!powered).then(|| nothing("bluetooth_disabled", "Bluetooth is off"))}
                 </div>
 
                 {...powered.then(|| {
-                    let nav = self.reach.nav.clone();
+                    let nav = self.nav.clone();
                     rsx! {
                         <div class="flex flex-col flex-none">
                             <div class="flex-none h-[18px]" />
@@ -195,38 +196,41 @@ impl Render for Bluetooth {
 
 /// One paired device.
 pub struct Device {
-    reach: Reach,
+    nav: Nav,
     device: Info,
     busy: bool,
-    forgetting: bool,
+    forgetting: Confirmation<String>,
+    reading: Option<gpui::Task<()>>,
     failure: String,
 }
 
 impl Device {
     pub fn new(address: String, name: String, reach: &Reach, cx: &mut Context<Self>) -> Device {
-        let mut page =
-            Device { reach: reach.clone(), device: Info { address, name, ..Info::default() }, busy: false, forgetting: false, failure: String::new() };
+        let mut page = Device {
+            nav: reach.nav.clone(),
+            device: Info { address, name, ..Info::default() },
+            busy: false,
+            forgetting: Confirmation::default(),
+            reading: None,
+            failure: String::new(),
+        };
         page.look(Duration::ZERO, cx);
         page
     }
 
     fn look(&mut self, after: Duration, cx: &mut Context<Self>) {
         let address = self.device.address.clone();
-        cx.spawn(async move |page, cx| {
-            cx.background_executor().timer(after).await;
-            let device = cx.background_spawn(async move { bluetooth::info(&address) }).await;
-            let _ = page.update(cx, |page: &mut Device, cx| {
-                (page.device, page.busy) = (device, false);
-                cx.notify();
-            });
-        })
-        .detach();
+        self.reading = Some(read_after(cx, after, move || bluetooth::info(&address), |page, device| {
+            (page.device, page.busy) = (device, false);
+            true
+        }));
     }
 
     /// Does one thing to the device and reads it again, saying why if the
     /// thing could not be done.
     fn ask(&mut self, work: impl FnOnce(&str) -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
         let address = self.device.address.clone();
+        self.reading = None;
         self.failure.clear();
         cx.spawn(async move |page, cx| {
             let asked = cx.background_spawn(async move { work(&address) }).await;
@@ -252,29 +256,16 @@ impl Device {
     }
 
     fn forget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.forgetting {
-            self.forgetting = true;
-            cx.notify();
-            cx.spawn(async move |page, cx| {
-                cx.background_executor().timer(ARMED).await;
-                let _ = page.update(cx, |page: &mut Device, cx| {
-                    page.forgetting = false;
-                    cx.notify();
-                });
-            })
-            .detach();
-            return;
-        }
-        let address = self.device.address.clone();
+        let Some(address) = self.forgetting.press(self.device.address.clone(), cx) else { return };
         cx.background_spawn(async move { services::forget_device(&address) }).detach();
-        self.reach.nav.back(window, cx);
+        self.nav.back(window, cx);
     }
 }
 
 impl Render for Device {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let device = self.device.clone();
-        let says = if self.busy { "Working on it".to_string() } else if device.paired { status(&device) } else { "Not paired".to_string() };
+        let device = &self.device;
+        let says = if self.busy { "Working on it".to_string() } else if device.paired { status(device) } else { "Not paired".to_string() };
         let flip = |label: &'static str, note: &'static str, id: &'static str, on: bool, set: fn(&str, bool) -> Result<(), String>, cx: &mut Context<Self>| {
             rsx! {
                 <div base={pressable(row(label, note, true))} id={id} onClick={cx.listener(move |page, _, _, cx| page.ask(move |address| set(address, !on), cx))}>
@@ -290,7 +281,11 @@ impl Render for Device {
                         {glyph(glyph_for(&device.kind), px(24.))}
                     </div>
                     <div class="flex-1 min-w-[0px] truncate" text_size={px(15.)}>{says}</div>
-                    <div base={press_twice("delete", self.forgetting, "Forget")} id="forget" onClick={cx.listener(|page, _, window, cx| page.forget(window, cx))} />
+                    <div
+                        base={press_twice("delete", self.forgetting.target() == Some(&device.address), "Forget")}
+                        id="forget"
+                        onClick={cx.listener(|page, _, window, cx| page.forget(window, cx))}
+                    />
                     <div
                         base={button(if device.connected { "link_off" } else { "link" }, if device.connected { "Disconnect" } else { "Connect" }, !device.connected)}
                         id="connect"
@@ -326,22 +321,37 @@ impl Render for Device {
 
 /// Looking for something to pair with, for as long as this page is open.
 pub struct Pairing {
-    reach: Reach,
+    nav: Nav,
     nearby: Vec<(String, String)>,
     pairing: String,
+    _poll: gpui::Task<()>,
     failure: String,
 }
 
 impl Pairing {
     pub fn new(reach: &Reach, cx: &mut Context<Self>) -> Pairing {
-        crate::feeds::act(cx, || services::set_discovering(true));
-        // Scanning is a mode the adapter stays in, and costs battery on both
-        // sides: it ends with the page that asked for it.
-        cx.on_release(|_, cx| crate::feeds::act(cx, || services::set_discovering(false))).detach();
+        // A quick Back must release the same discovery session even if
+        // BlueZ is still answering the start request. Keep both calls off UI.
+        let scan = Arc::new(Mutex::new(None));
+        let owner = scan.clone();
+        let start = cx.background_spawn(async move {
+            *owner.lock().unwrap() = bluetooth::discover();
+        });
+        let reader = scan.clone();
+        cx.on_release(move |_, cx| {
+            cx.background_spawn(async move {
+                start.await;
+                drop(scan.lock().unwrap().take());
+            }).detach();
+        }).detach();
 
-        cx.spawn(async move |page, cx| {
+        let poll = cx.spawn(async move |page, cx| {
             loop {
-                let nearby = cx.background_spawn(async { bluetooth::nearby() }).await;
+                let scan = reader.clone();
+                let nearby = cx.background_spawn(async move {
+                    bluetooth::reap_finished(&mut scan.lock().unwrap());
+                    bluetooth::nearby()
+                }).await;
                 let looked = page.update(cx, |page: &mut Pairing, cx| {
                     if page.nearby != nearby {
                         page.nearby = nearby;
@@ -353,9 +363,8 @@ impl Pairing {
                 }
                 cx.background_executor().timer(LOOK).await;
             }
-        })
-        .detach();
-        Pairing { reach: reach.clone(), nearby: Vec::new(), pairing: String::new(), failure: String::new() }
+        });
+        Pairing { nav: reach.nav.clone(), nearby: Vec::new(), pairing: String::new(), failure: String::new(), _poll: poll }
     }
 
     fn pair(&mut self, address: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -370,7 +379,7 @@ impl Pairing {
             let _ = page.update_in(cx, |page: &mut Pairing, window, cx| {
                 page.pairing.clear();
                 match paired {
-                    Ok(()) => page.reach.nav.back(window, cx),
+                    Ok(()) => page.nav.back(window, cx),
                     Err(why) => {
                         page.failure = why;
                         cx.notify();

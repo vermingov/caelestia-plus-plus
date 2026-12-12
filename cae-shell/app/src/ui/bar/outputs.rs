@@ -3,7 +3,7 @@
 //! Outputs come and go: a laptop is docked, a projector is plugged in. Each
 //! needs a bar of its own, and a bar whose output has gone has to go with it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use gpui::{AnyWindowHandle, App, DisplayId, Entity};
 
@@ -12,23 +12,25 @@ use crate::ui::screen::{self, Screens};
 
 /// Brings the bars into line with the outputs: opens what is missing, closes
 /// what has lost its screen.
-fn sync(bars: &mut HashMap<DisplayId, AnyWindowHandle>, feeds: &Feeds, preview: bool, cx: &mut App) {
+fn sync(bars: &mut HashMap<(String, DisplayId), AnyWindowHandle>, feeds: &Feeds, preview: bool, cx: &mut App) {
     let wanted = screen::outputs(cx);
 
-    bars.retain(|display, window| {
-        let stays = wanted.iter().any(|(_, wanted)| wanted == display);
+    // A provisional screen-0 can acquire its real output name without
+    // changing display ID. Workspace and fullscreen state follow the name.
+    bars.retain(|output, window| {
+        let stays = wanted.contains(output);
         if !stays {
             let _ = window.update(cx, |_, window, _| window.remove_window());
         }
         stays
     });
 
-    for (output, display) in wanted {
-        if bars.contains_key(&display) {
-            continue;
-        }
-        if let Some(window) = super::open(cx, display, output, feeds, preview) {
-            bars.insert(display, window);
+    for output in wanted {
+        if let Entry::Vacant(slot) = bars.entry(output) {
+            let (name, display) = slot.key();
+            if let Some(window) = super::open(cx, *display, name, feeds, preview) {
+                slot.insert(window);
+            }
         }
     }
 }

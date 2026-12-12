@@ -7,9 +7,8 @@
 
 use cae_core::guards::Detail;
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, Global, IntoElement, KeyBinding,
-    Render, SharedString, Size, Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, actions, div, layer_shell::*, point, prelude::*, px,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, Global, IntoElement, KeyBinding,
+    Render, SharedString, Styled, Window, WindowHandle, actions, div, layer_shell::KeyboardInteractivity, prelude::*, px,
 };
 use serde_json::Value;
 
@@ -17,12 +16,9 @@ use crate::feeds::Feeds;
 use crate::theme;
 use crate::ui::controls::chip;
 use crate::ui::glyph::glyph;
-use crate::ui::screen::{self, STRETCH};
-use crate::ui::{pointer, rsx};
+use crate::ui::{pointer, rsx, screen, surface};
 
 actions!(guard, [Allow, Once, Block]);
-
-const NAMESPACE: &str = "caelestia-panel";
 
 /// Once, at startup: the three answers, on keys that cannot be pressed by
 /// accident while typing somewhere else, since the prompt takes the keyboard.
@@ -52,7 +48,7 @@ struct Waiting {
 }
 
 impl Waiting {
-    fn of(which: &str, ask: &Value) -> Option<Waiting> {
+    fn of(which: &str, id: i64, ask: &Value) -> Waiting {
         let word = |name: &str| ask.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
         let number = |name: &str| ask.get(name).and_then(Value::as_i64).unwrap_or_default();
         let exe = word("exe");
@@ -61,16 +57,17 @@ impl Waiting {
             (Some(host), None) => host.to_string(),
             _ => String::new(),
         };
-        Some(Waiting {
+        let name = word("name");
+        Waiting {
             which: which.to_string(),
-            id: ask.get("id").and_then(Value::as_i64)?,
-            name: if word("name").is_empty() { exe.rsplit('/').next().unwrap_or_default().to_string() } else { word("name") },
+            id,
+            name: if name.is_empty() { exe.rsplit('/').next().unwrap_or_default().to_string() } else { name },
             exe,
             parent: word("parent"),
             pid: number("pid"),
             detail: word("detail"),
             reaching,
-        })
+        }
     }
 
     fn by_the_firewall(&self) -> bool {
@@ -78,13 +75,12 @@ impl Waiting {
     }
 }
 
-/// The first thing waiting anywhere, and how many there are in all.
-fn waiting(guards: &[Detail]) -> (Option<Waiting>, usize) {
-    let all: Vec<Waiting> = guards
-        .iter()
-        .flat_map(|daemon| daemon.pending.iter().filter_map(|ask| Waiting::of(&daemon.name, ask)))
-        .collect();
-    (all.first().cloned(), all.len())
+/// Keep daemon order and skip requests without an integer ID. Only the first
+/// needs its strings formatted. The prompt just counts the rest.
+fn pending(guards: &[Detail]) -> impl Iterator<Item = (&str, i64, &Value)> {
+    guards.iter().flat_map(|daemon| {
+        daemon.pending.iter().filter_map(move |ask| Some((daemon.name.as_str(), ask.get("id")?.as_i64()?, ask)))
+    })
 }
 
 struct Prompts {
@@ -126,7 +122,7 @@ pub fn keep(cx: &mut App, feeds: &Feeds) {
 
 impl Prompts {
     fn follow(&mut self, cx: &mut Context<Self>) {
-        let (first, _) = waiting(&self.feeds.guards.read(cx).value);
+        let first = pending(&self.feeds.guards.read(cx).value).next().map(|(which, id, ask)| Waiting::of(which, id, ask));
         if first == self.asking {
             // Still the same question, or still none: whatever is on screen
             // is right. The count may have moved, which the prompt redraws
@@ -142,23 +138,8 @@ impl Prompts {
         let (feeds, prompts) = (self.feeds.clone(), cx.weak_entity());
         // Where the person is looking: a question nobody sees is a program
         // that never starts.
-        let display = screen::focused_display(cx).or_else(|| screen::outputs(cx).first().map(|(_, display)| *display));
-        let options = WindowOptions {
-            titlebar: None,
-            display_id: display,
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), Size::new(STRETCH, STRETCH)))),
-            app_id: Some(NAMESPACE.to_string()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: NAMESPACE.to_string(),
-                layer: Layer::Overlay,
-                anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-                exclusive_zone: Some(px(-1.)),
-                keyboard_interactivity: KeyboardInteractivity::Exclusive,
-                ..Default::default()
-            }),
-            ..crate::ui::surface::options()
-        };
+        let display = screen::focused_or_first(cx);
+        let options = surface::panel(display, KeyboardInteractivity::Exclusive);
         let opened = cx.open_window(options, move |window, cx| cx.new(|cx| Prompt::new(first, &feeds, prompts, window, cx)));
         self.open = opened.map_err(|error| eprintln!("cae: cannot ask about a frozen program: {error}")).ok();
     }
@@ -166,24 +147,25 @@ impl Prompts {
 
 pub struct Prompt {
     asking: Waiting,
-    feeds: Feeds,
+    waiting: usize,
+    watcher: std::sync::Arc<cae_core::guards::Watcher>,
     prompts: gpui::WeakEntity<Prompts>,
     focus: FocusHandle,
 }
 
 impl Prompt {
     fn new(asking: Waiting, feeds: &Feeds, prompts: gpui::WeakEntity<Prompts>, window: &mut Window, cx: &mut Context<Self>) -> Prompt {
-        crate::ui::redraw_on(cx, &feeds.guards);
+        let waiting = crate::ui::watch_value(cx, &feeds.guards, |feed| pending(&feed.value).count(), |prompt| &mut prompt.waiting);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Prompt { asking, feeds: feeds.clone(), prompts, focus }
+        Prompt { asking, waiting, watcher: feeds.watcher.clone(), prompts, focus }
     }
 
     /// Says the word, and takes the question away: the next one, if there is
     /// one, is put up by the watcher.
     fn answer(&mut self, action: &'static str, remember: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (which, id) = (self.asking.which.clone(), self.asking.id);
-        let watcher = self.feeds.watcher.clone();
+        let watcher = self.watcher.clone();
         cx.background_spawn(async move { watcher.verdict(&which, id, action, remember) }).detach();
         let prompts = self.prompts.clone();
         window.remove_window();
@@ -220,15 +202,11 @@ fn line(label: &'static str, value: impl Into<SharedString>) -> AnyElement {
 
 impl Render for Prompt {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let asking = self.asking.clone();
-        let (_, waiting_now) = waiting(&self.feeds.guards.read(cx).value);
+        let asking = &self.asking;
+        let waiting_now = self.waiting;
         let firewall = asking.by_the_firewall();
         let heading = if firewall { "Connection request" } else { "Program frozen" };
-        let said = if asking.detail.is_empty() {
-            if firewall { "Something it has not done before".to_string() } else { asking.detail.clone() }
-        } else {
-            asking.detail.clone()
-        };
+        let said = if firewall && asking.detail.is_empty() { "Something it has not done before".to_string() } else { asking.detail.clone() };
 
         rsx! {
             <div
@@ -306,5 +284,36 @@ impl Render for Prompt {
                 {pointer::see_out()}
             </div>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn only_requests_with_integer_ids_count_in_daemon_order() {
+        let guards = [
+            Detail {
+                name: "firewall".into(),
+                pending: vec![json!({}), json!({"id": "3"}), json!({"id": 5, "exe": "/bin/viewer", "dst": "example.org", "port": 443})],
+                ..Default::default()
+            },
+            Detail {
+                name: "protection".into(),
+                pending: vec![json!({"id": 2, "name": "Editor"}), json!({"id": 2.5}), json!({"id": 3})],
+                ..Default::default()
+            },
+        ];
+        let mut queue = pending(&guards);
+        let (which, id, ask) = queue.next().unwrap();
+        let first = Waiting::of(which, id, ask);
+        assert!(first.by_the_firewall());
+        assert_eq!(first.id, 5);
+        assert_eq!(first.name, "viewer");
+        assert_eq!(first.reaching, "example.org:443");
+        assert_eq!(queue.map(|(which, id, _)| (which, id)).collect::<Vec<_>>(), [("protection", 2), ("protection", 3)]);
     }
 }

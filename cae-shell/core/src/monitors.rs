@@ -8,6 +8,7 @@
 //! that draws, so that it can be tested without a screen.
 
 use serde::Deserialize;
+use serde_json::Value;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +43,20 @@ impl Monitor {
     /// The mode it is in, the way the config writes one.
     pub fn mode(&self) -> String {
         format!("{}x{}@{}", self.width, self.height, self.refresh_rate.round())
+    }
+
+    /// One edit must keep the display's other settings, including rotation,
+    /// mirroring and variable refresh rate. Fill missing layout fields only.
+    pub fn edit(&self, saved: Option<Value>, key: &str, value: Value) -> Value {
+        let mut fields = match saved {
+            Some(Value::Object(fields)) => fields,
+            _ => Default::default(),
+        };
+        fields.insert(key.into(), value);
+        fields.entry("mode").or_insert_with(|| self.mode().into());
+        fields.entry("position").or_insert_with(|| format!("{}x{}", self.x, self.y).into());
+        fields.entry("scale").or_insert_with(|| self.scale.into());
+        Value::Object(fields)
     }
 
     /// Where it is and how much room it takes among the others, which is
@@ -174,6 +189,21 @@ mod tests {
 
         let on_its_side = Monitor { transform: 1, ..panel };
         assert_eq!((on_its_side.placed().w, on_its_side.placed().h), (1200, 1920));
+    }
+
+    #[test]
+    fn layout_edits_keep_unrelated_settings_and_prior_edits() {
+        use serde_json::json;
+        let monitor = Monitor { x: 1200, width: 1920, height: 1080, refresh_rate: 60., scale: 1.25, ..Default::default() };
+        let saved = json!({"transform": 1, "vrr": 2, "mirror": "DP-2", "disabled": false, "mode": "preferred"});
+        let moved = monitor.edit(Some(saved), "position", "0x0".into());
+        let scaled = monitor.edit(Some(moved), "scale", 1.5.into());
+        assert_eq!(scaled, json!({
+            "position": "0x0", "scale": 1.5, "mode": "preferred", "vrr": 2,
+            "transform": 1, "mirror": "DP-2", "disabled": false
+        }));
+        let fresh = monitor.edit(None, "transform", 2.into());
+        assert_eq!(fresh, json!({"mode": "1920x1080@60", "position": "1200x0", "scale": 1.25, "transform": 2}));
     }
 
     #[test]

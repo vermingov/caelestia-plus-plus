@@ -6,11 +6,12 @@
 //! this page's own, and cost nothing when nobody is looking at them.
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::time::Duration;
 
 use cae_core::{config, machine};
 use gpui::{
-    AnyElement, AppContext, Bounds, Context, FontWeight, Hsla, IntoElement, PathBuilder, Pixels, Render, SharedString, Styled, Window,
+    AnyElement, AppContext, Bounds, Context, FontWeight, Hsla, IntoElement, PathBuilder, Pixels, Render, SharedString, Styled, Task, Window,
     canvas, div, point, prelude::*, px, relative,
 };
 
@@ -41,10 +42,9 @@ struct Shown {
 }
 
 impl Shown {
-    fn read() -> Shown {
-        let shell = config::read(config::File::Shell);
-        let flag = |path: &str, otherwise: bool| config::lookup(&shell, path).and_then(serde_json::Value::as_bool).unwrap_or(otherwise);
-        let every = config::lookup(&shell, "dashboard.resourceUpdateInterval").and_then(serde_json::Value::as_u64).unwrap_or(1000);
+    fn from_shell(shell: &serde_json::Value) -> Shown {
+        let flag = |path, otherwise| config::flag(shell, path, otherwise);
+        let every = config::lookup(shell, "dashboard.resourceUpdateInterval").and_then(serde_json::Value::as_u64).unwrap_or(1000);
         Shown {
             cpu: flag("dashboard.performance.showCpu", true),
             gpu: flag("dashboard.performance.showGpu", true),
@@ -59,6 +59,7 @@ impl Shown {
 }
 
 /// What is read on every tick.
+#[derive(PartialEq)]
 struct Reading {
     cpu_celsius: Option<f64>,
     traffic: machine::Traffic,
@@ -67,50 +68,94 @@ struct Reading {
 pub struct Performance {
     reach: Reach,
     shown: Shown,
-    cpu_name: String,
+    cpu_name: SharedString,
     reading: Option<Reading>,
     disks: Vec<machine::Disk>,
     /// Which disk the storage part is about, by where it is mounted.
     disk: String,
-    down: VecDeque<f64>,
-    up: VecDeque<f64>,
+    history: Rc<VecDeque<[f64; 2]>>,
+    sampling: Option<Task<()>>,
+    storage_read: Option<Task<()>>,
+    system: Option<gpui::Subscription>,
+}
+
+fn record(history: &mut VecDeque<[f64; 2]>, traffic: machine::Traffic) {
+    if history.len() == HISTORY {
+        history.pop_front();
+    }
+    history.push_back([traffic.down, traffic.up]);
 }
 
 impl Performance {
     pub fn new(reach: &Reach, cx: &mut Context<Self>) -> Performance {
-        crate::ui::redraw_on(cx, &reach.feeds.system);
-        let shown = Shown::read();
-        let every = shown.every;
+        let shown = Shown::from_shell(reach.feeds.shell(cx));
+        if shown.cpu {
+            cx.spawn(async move |page, cx| {
+                let name = cx.background_spawn(async { machine::cpu_name() }).await;
+                let _ = page.update(cx, |page: &mut Performance, cx| {
+                    page.cpu_name = name.into();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
 
-        cx.spawn(async move |page, cx| {
-            let name = cx.background_spawn(async { machine::cpu_name() }).await;
-            let _ = page.update(cx, |page: &mut Performance, cx| {
-                page.cpu_name = name;
-                cx.notify();
-            });
-        })
-        .detach();
+        let mut page = Performance {
+            reach: reach.clone(),
+            shown,
+            cpu_name: SharedString::default(),
+            reading: None,
+            disks: Vec::new(),
+            disk: String::new(),
+            history: Rc::default(),
+            sampling: None,
+            storage_read: None,
+            system: None,
+        };
+        page.set_visible(true, cx);
+        page
+    }
 
+    pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !visible {
+            self.system = None;
+            self.sampling = None;
+            self.storage_read = None;
+            return;
+        }
+        let shown = &self.shown;
+        if shown.cpu || shown.gpu || shown.memory || shown.battery {
+            self.system = Some(cx.observe(&self.reach.feeds.system, |_, _, cx| cx.notify()));
+        }
+        if shown.cpu || shown.network {
+            self.sampling = Some(self.sample(cx));
+        }
+        if shown.storage {
+            self.storage_read = Some(Self::read_disks(cx));
+        }
+    }
+
+    fn sample(&self, cx: &mut Context<Self>) -> Task<()> {
+        let (every, cpu, network) = (self.shown.every, self.shown.cpu, self.shown.network);
         cx.spawn(async move |page, cx| {
-            // The meter lives with the loop that reads it: a rate is the
-            // difference between two readings, and these are them.
-            let mut meter = Some(machine::TrafficMeter::new());
+            // A fresh baseline on each visit keeps time on another tab out
+            // of the first rate, and the initial /proc read off the UI thread.
+            let mut meter = cx.background_spawn(async move { network.then(machine::TrafficMeter::new) }).await;
             loop {
                 cx.background_executor().timer(every).await;
-                let mut held = meter.take().unwrap_or_default();
                 let (reading, held) = cx
                     .background_spawn(async move {
-                        let reading = Reading { cpu_celsius: machine::cpu_celsius(), traffic: held.read() };
-                        (reading, held)
+                        let cpu_celsius = if cpu { machine::cpu_celsius() } else { None };
+                        let traffic = meter.as_mut().map(machine::TrafficMeter::read).unwrap_or_default();
+                        (Reading { cpu_celsius, traffic }, meter)
                     })
                     .await;
-                meter = Some(held);
+                meter = held;
                 let landed = page.update(cx, |page: &mut Performance, cx| {
-                    for (history, rate) in [(&mut page.down, reading.traffic.down), (&mut page.up, reading.traffic.up)] {
-                        history.push_back(rate);
-                        while history.len() > HISTORY {
-                            history.pop_front();
-                        }
+                    if network {
+                        record(Rc::make_mut(&mut page.history), reading.traffic);
+                    } else if page.reading.as_ref() == Some(&reading) {
+                        return;
                     }
                     page.reading = Some(reading);
                     cx.notify();
@@ -120,12 +165,16 @@ impl Performance {
                 }
             }
         })
-        .detach();
+    }
 
+    fn read_disks(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |page, cx| {
             loop {
                 let disks = cx.background_spawn(async { machine::disks() }).await;
                 let landed = page.update(cx, |page: &mut Performance, cx| {
+                    if disks == page.disks {
+                        return;
+                    }
                     if !disks.iter().any(|disk| disk.mount == page.disk) {
                         page.disk = disks.first().map(|disk| disk.mount.clone()).unwrap_or_default();
                     }
@@ -138,18 +187,6 @@ impl Performance {
                 cx.background_executor().timer(DISKS_EVERY).await;
             }
         })
-        .detach();
-
-        Performance {
-            reach: reach.clone(),
-            shown,
-            cpu_name: String::new(),
-            reading: None,
-            disks: Vec::new(),
-            disk: String::new(),
-            down: VecDeque::new(),
-            up: VecDeque::new(),
-        }
     }
 
     fn degrees(&self, celsius: Option<f64>) -> String {
@@ -162,7 +199,7 @@ impl Performance {
 
     /// The processor, or the graphics card: what it is, how busy, how hot.
     fn worker(
-        &self, symbol: &'static str, what: &'static str, name: String, busy: Option<f64>,
+        &self, symbol: &'static str, what: &'static str, name: SharedString, busy: Option<f64>,
         celsius: Option<f64>, vram: Option<(u64, u64)>,
     ) -> gpui::Div {
         // Hot is where a laptop starts to slow itself down to cool off.
@@ -183,7 +220,7 @@ impl Performance {
                         <div text_color={theme::text_dim()}>{glyph(symbol, px(18.))}</div>
                         {what}
                     </div>
-                    <div class="truncate" text_size={px(12.)} text_color={theme::text_dim()}>{SharedString::from(name)}</div>
+                    <div class="truncate" text_size={px(12.)} text_color={theme::text_dim()}>{name}</div>
                     <div class="flex items-center gap-[8px] pt-[6px]" text_size={px(12.)} text_color={if hot { theme::alert() } else { theme::text_dim() }}>
                         {glyph(if hot { "thermometer_alert" } else { "thermometer" }, px(16.))}
                         <div font_features={theme::tabular()}>{self.degrees(celsius)}</div>
@@ -282,7 +319,7 @@ impl Performance {
 
     fn network(&self) -> gpui::Div {
         let traffic = self.reading.as_ref().map(|reading| reading.traffic).unwrap_or_default();
-        let (down, up): (Vec<f64>, Vec<f64>) = (self.down.iter().copied().collect(), self.up.iter().copied().collect());
+        let history = self.history.clone();
         let rate = |symbol: &'static str, name: &'static str, amount: String, colour: Hsla| {
             rsx! {
                 <div class="flex items-center gap-[8px]" text_size={px(12.)}>
@@ -305,7 +342,7 @@ impl Performance {
                     <canvas
                         class="absolute size-full"
                         prepaint={|_, _, _| ()}
-                        paint={move |bounds, _, window, _| paint_traffic(bounds, &down, &up, window)}
+                        paint={move |bounds, _, window, _| paint_traffic(bounds, &history, window)}
                     />
                 </div>
                 {rate("download", "Down", format!("{}/s", machine::bytes(traffic.down)), theme::accent())}
@@ -350,11 +387,11 @@ fn hours(minutes: i64) -> String {
 
 /// The last minute of traffic as two lines, down over up, to the scale of
 /// whichever was the busier.
-fn paint_traffic(bounds: Bounds<Pixels>, down: &[f64], up: &[f64], window: &mut Window) {
+fn paint_traffic(bounds: Bounds<Pixels>, readings: &VecDeque<[f64; 2]>, window: &mut Window) {
     // A floor under the scale, so that a quiet network is a flat line and
     // not its own noise blown up to fill the height.
-    let most = down.iter().chain(up).copied().fold(64. * 1024., f64::max);
-    let line = |readings: &[f64]| {
+    let most = readings.iter().flatten().copied().fold(64. * 1024., f64::max);
+    let line = |channel: usize| {
         if readings.len() < 2 {
             return None;
         }
@@ -366,55 +403,59 @@ fn paint_traffic(bounds: Bounds<Pixels>, down: &[f64], up: &[f64], window: &mut 
             point(first + step * index as f32, bounds.bottom() - px(1.) - (bounds.size.height - px(2.)) * up)
         };
         let mut path = PathBuilder::stroke(px(1.5));
-        path.move_to(at(0, readings[0]));
+        path.move_to(at(0, readings[0][channel]));
         for (index, reading) in readings.iter().enumerate().skip(1) {
-            path.line_to(at(index, *reading));
+            path.line_to(at(index, reading[channel]));
         }
         path.build().ok()
     };
-    if let Some(sent) = line(up) {
+    if let Some(sent) = line(1) {
         window.paint_path(sent, theme::white(0.5));
     }
-    if let Some(received) = line(down) {
+    if let Some(received) = line(0) {
         window.paint_path(received, theme::accent());
     }
 }
 
+fn separated<const N: usize>(parts: [Option<gpui::Div>; N]) -> Vec<AnyElement> {
+    let count = parts.iter().flatten().count();
+    let mut row = Vec::with_capacity((2 * count).saturating_sub(1));
+    for part in parts.into_iter().flatten() {
+        if !row.is_empty() {
+            let rule = rsx! { <div class="flex-none w-[1px] h-full" bg={theme::white(0.06)} /> };
+            row.push(rule.into_any_element());
+        }
+        row.push(part.into_any_element());
+    }
+    row
+}
+
 impl Render for Performance {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let system = &self.reach.feeds.system.read(cx).value;
-        let reading = self.reading.as_ref();
-        let has_gpu = self.shown.gpu && gpu::visible(system);
-        let down_rule = || rsx! { <div class="flex-none w-[1px] h-full" bg={theme::white(0.06)} /> };
-
-        let workers: Vec<AnyElement> = [
-            self.shown.cpu.then(|| self.worker(
-                "memory", "Processor", self.cpu_name.clone(), Some(system.cpu), reading.and_then(|reading| reading.cpu_celsius), None,
-            )),
-            has_gpu.then(|| self.worker(
-                "desktop_windows", "Graphics", gpu::monitored(system), system.gpu, system.gpu_celsius, system.gpu_vram,
-            )),
-        ]
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .flat_map(|(index, part)| [(index > 0).then(|| down_rule().into_any_element()), Some(part.into_any_element())])
-        .flatten()
-        .collect();
+        // A storage or network-only page must not read the system feed.
+        // GPUI would invalidate the whole window on every CPU tick.
+        let workers = if self.shown.cpu || self.shown.gpu {
+            let system = &self.reach.feeds.system.read(cx).value;
+            let has_gpu = self.shown.gpu && gpu::visible(system);
+            separated([
+                self.shown.cpu.then(|| self.worker(
+                    "memory", "Processor", self.cpu_name.clone(), Some(system.cpu), self.reading.as_ref().and_then(|reading| reading.cpu_celsius), None,
+                )),
+                has_gpu.then(|| self.worker(
+                    "desktop_windows", "Graphics", gpu::monitored(system).into(), system.gpu, system.gpu_celsius, system.gpu_vram,
+                )),
+            ])
+        } else {
+            Vec::new()
+        };
 
         let battery = self.shown.battery.then(|| self.battery(cx)).flatten();
-        let lower: Vec<AnyElement> = [
+        let lower = separated([
             self.shown.memory.then(|| self.memory(cx)),
             self.shown.storage.then(|| self.storage(cx)),
             self.shown.network.then(|| self.network()),
             battery,
-        ]
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .flat_map(|(index, part)| [(index > 0).then(|| down_rule().into_any_element()), Some(part.into_any_element())])
-        .flatten()
-        .collect();
+        ]);
 
         if workers.is_empty() && lower.is_empty() {
             return rsx! {
@@ -429,6 +470,31 @@ impl Render for Performance {
                 {...(!workers.is_empty()).then(|| rsx! { <div class="flex flex-none" bg={theme::glass_well()}>{...workers}</div> })}
                 {...(!lower.is_empty()).then(|| rsx! { <div class="flex flex-1 min-h-[0px]">{...lower}</div> })}
             </div>
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_visible_parts_are_separated() {
+        assert!(separated([None, None]).is_empty());
+        assert_eq!(separated([None, Some(div()), None]).len(), 1);
+        assert_eq!(separated([Some(div()), None, Some(div())]).len(), 3);
+    }
+
+    #[test]
+    fn traffic_keeps_the_last_minute_of_paired_rates() {
+        let mut history = VecDeque::new();
+        for index in 0..HISTORY + 5 {
+            record(&mut history, machine::Traffic { down: index as f64, up: 2. * index as f64, ..Default::default() });
+        }
+        assert_eq!(history.len(), HISTORY);
+        for (index, sample) in history.iter().enumerate() {
+            let down = (index + 5) as f64;
+            assert_eq!(*sample, [down, down * 2.]);
         }
     }
 }

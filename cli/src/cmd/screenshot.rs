@@ -5,6 +5,9 @@
 //! selection to the shell's own picker or crops with grim and opens the
 //! editor — or, asked for, copies it and says so.
 
+use std::fs;
+use std::io::Write;
+
 use crate::cmd::shell;
 use crate::{clock, hypr, paths, proc};
 
@@ -58,11 +61,11 @@ fn open_picker(args: &Args) -> i32 {
 /// Does the rest of what a screenshot is — the editor, or the clipboard and
 /// a word about it — to a picture somebody else has already taken.
 fn already_taken(path: &str, clipboard: bool) -> i32 {
-    let Ok(image) = std::fs::read(path) else {
+    let Ok(image) = fs::read(path) else {
         eprintln!("caelestia: cannot read {path}");
         return 1;
     };
-    let _ = std::fs::remove_file(path);
+    let _ = fs::remove_file(path);
     finish(image, clipboard)
 }
 
@@ -79,7 +82,7 @@ fn finish(image: Vec<u8>, clipboard: bool) -> i32 {
         proc::spawn_detached_with_input("swappy", &["-f", "-"], &image);
         return 0;
     }
-    proc::pipe("wl-copy", &["--type", "image/png"], &image);
+    proc::pipe("wl-copy", &["--type", "image/png"], image);
     proc::spawn_detached(
         "notify-send",
         &["-a", "caelestia-cli", "Screenshot taken", "Screenshot copied to clipboard"],
@@ -102,15 +105,15 @@ fn fullscreen() -> i32 {
     proc::pipe("wl-copy", &[], &image);
 
     let cache = paths::screenshots_cache_dir();
-    if std::fs::create_dir_all(&cache).is_err() {
-        eprintln!("caelestia: cannot write to {}", cache.display());
-        return 1;
-    }
-    let saved = cache.join(clock::now().compact());
-    if std::fs::write(&saved, &image).is_err() {
-        eprintln!("caelestia: cannot write {}", saved.display());
-        return 1;
-    }
+    let stamp = clock::now().compact();
+    // Release the capture before waiting for a notification action.
+    let saved = match paths::write_new(&cache, &stamp, "", move |file, _| file.write_all(&image)) {
+        Ok(saved) => saved,
+        Err(error) => {
+            eprintln!("caelestia: cannot write to {}: {error}", cache.display());
+            return 1;
+        }
+    };
 
     let path = saved.display().to_string();
     let hint = format!("STRING:image-path:{path}");
@@ -132,9 +135,7 @@ fn fullscreen() -> i32 {
         }
         "save" => {
             let keep_dir = paths::screenshots_dir();
-            let _ = std::fs::create_dir_all(&keep_dir);
-            let kept = keep_dir.join(format!("{}.png", saved.file_name().unwrap().to_string_lossy()));
-            if std::fs::rename(&saved, &kept).is_ok() {
+            if let Ok(kept) = paths::move_new(&saved, &keep_dir, &stamp, ".png") {
                 proc::notify(&["Screenshot saved", &format!("Saved to {}", kept.display())]);
             }
         }

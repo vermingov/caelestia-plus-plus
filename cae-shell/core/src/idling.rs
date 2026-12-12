@@ -89,7 +89,7 @@ impl Settings {
         Settings::said_by(&config::read(config::File::Shell))
     }
 
-    fn said_by(shell: &Value) -> Settings {
+    pub fn said_by(shell: &Value) -> Settings {
         let at = |path: &str| config::lookup(shell, path);
         let flag = |path: &str, otherwise: bool| at(path).and_then(Value::as_bool).unwrap_or(otherwise);
         let listed = at("general.idle.timeouts").and_then(Value::as_array);

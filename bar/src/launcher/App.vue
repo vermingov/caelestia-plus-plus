@@ -1,6 +1,6 @@
 <script setup>
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { useListen } from "../listen.js";
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 
 import ResultRow from "./components/ResultRow.vue";
@@ -33,28 +33,48 @@ const completion = computed(() => (isCalc.value ? "" : current.value?.completion
 // it may not do. The calculator is the exception — it shells out to qalc, so
 // it waits for a pause rather than spawning a process per character.
 let pending = null;
-// The query the list on screen answers, which is not always the one in the
-// field: the search for the last keystroke may still be on its way back.
-let answered = "";
-async function refresh() {
-    const asked = query.value;
-    const answer = await invoke("search", { query: asked });
-    // A slower earlier request must not overwrite a newer one's results.
-    if (asked !== query.value) return;
-    results.value = answer;
-    answered = asked;
-    document.documentElement.style.setProperty("--max-shown", answer.maxShown);
-    // A new list is read from the top. The old position means nothing in it:
-    // every keystroke re-ranks, so row three is simply a different thing now,
-    // and the best match is the first one.
-    selected.value = 0;
+// The promise identifies this revision, even when a new session opens with
+// identical text. A key can start the search early or join one in progress.
+let search = null;
+let showingEmptyQuery = false;
+
+function invalidate() {
+    clearTimeout(pending);
+    search = null;
 }
 
-watch(query, () => {
+// On reopen the default selection follows the new top result. A choice the
+// user already made follows that app through a change in ranking.
+function selectedApp(clicked = false) {
+    if (!query.value && showingEmptyQuery && (clicked || selected.value > 0)) return current.value?.id;
+}
+
+function refresh() {
+    if (search) return search;
     clearTimeout(pending);
+    const request = invoke("search", { query: query.value }).then(answer => {
+        if (request !== search) return;
+        const chosen = selectedApp();
+        selected.value = chosen ? Math.max(0, answer.entries.findIndex(entry => entry.id === chosen)) : 0;
+        results.value = answer;
+        showingEmptyQuery = !query.value;
+        document.documentElement.style.setProperty("--max-shown", answer.maxShown);
+    }).catch(error => {
+        if (request !== search) return;
+        search = null;
+        console.error("Launcher search failed", error);
+    });
+    search = request;
+    return request;
+}
+
+function scheduleSearch() {
+    invalidate();
     const calculating = query.value.includes("calc ");
     pending = setTimeout(refresh, calculating ? 90 : 0);
-});
+}
+
+watch(query, scheduleSearch, { flush: "sync" });
 
 // Rows on their way out stay in the DOM until they have faded, ahead of the
 // ones replacing them, so counting them finds the wrong row for an index.
@@ -88,7 +108,7 @@ watch([entries, selected], ([arrived], [shown]) => {
     const replaced = arrived !== shown;
     nextTick(() => {
         syncCursor(!replaced);
-        if (replaced) list.value?.scrollTo({ top: 0, left: 0, behavior: "instant" });
+        if (replaced && selected.value === 0) list.value?.scrollTo({ top: 0, left: 0, behavior: "instant" });
         else rowAt(selected.value)?.scrollIntoView({ block: "nearest", inline: "nearest" });
     });
 });
@@ -116,41 +136,43 @@ function hover(event, index) {
 // A click names its own row: hovering no longer has to have selected it first.
 function pick(index) {
     selected.value = index;
-    activate();
+    activate("click");
 }
 
-async function activate() {
-    // Enter can outrun the search it follows. Typed quickly, it arrives while
-    // the list is still the answer to an earlier keystroke, and the top of
-    // that list is not what was asked for.
-    if (answered !== query.value) {
-        clearTimeout(pending);
-        await refresh();
+async function activate(key = "Enter", ctrlKey = false) {
+    const chosen = selectedApp(key === "click");
+    const request = refresh();
+    await request;
+    if (request !== search || !current.value) return;
+    if (chosen && current.value.id !== chosen) {
+        const index = entries.value.findIndex(entry => entry.id === chosen);
+        if (index < 0) return;
+        selected.value = index;
     }
-    if (!current.value) return;
+
+    if (key === "Tab") {
+        if (completion.value && completion.value !== query.value) {
+            query.value = completion.value;
+            focusField();
+        }
+        return;
+    }
+    if (ctrlKey && isCalc.value) {
+        return invoke("open_in_calculator", { expression: current.value.comment ?? "" });
+    }
     // A command can ask to lead somewhere rather than close — an
     // `autocomplete` action, or a calculation with nothing to copy yet.
     const next = await invoke("activate", { query: query.value, id: current.value.id });
-    if (next) {
+    if (next && request === search) {
         query.value = next;
         focusField();
     }
 }
 
-// Tab fills the field with the selected result rather than running it: the
-// way to say "this one, but let me keep typing". An action row completes to
-// its own prefix, so tabbing `>sch` lands on `>scheme ` ready for a name.
-function autocomplete() {
-    const entry = current.value;
-    if (!entry || isCalc.value) return;
-    const completion = entry.completion || entry.name;
-    if (query.value === completion) return;
-    query.value = completion;
-    focusField();
-}
-
-function openInCalculator() {
-    invoke("open_in_calculator", { expression: current.value?.comment ?? "" });
+function dismiss() {
+    // Cancel pending keys before the host acknowledges the close.
+    invalidate();
+    invoke("dismiss");
 }
 
 function onKeydown(event) {
@@ -160,7 +182,7 @@ function onKeydown(event) {
 
     switch (event.key) {
         case "Escape":
-            invoke("dismiss");
+            dismiss();
             break;
         case forward:
             move(1);
@@ -169,11 +191,8 @@ function onKeydown(event) {
             move(-1);
             break;
         case "Enter":
-            if (event.ctrlKey && isCalc.value) openInCalculator();
-            else activate();
-            break;
         case "Tab":
-            autocomplete();
+            activate(event.key, event.ctrlKey);
             break;
         // The vim keys the shell's launcher answers to, so muscle memory
         // carries over.
@@ -239,42 +258,65 @@ function syncPaneHeight() {
 // the pane can change size without the window doing so, which means the
 // empty space around it is ours to answer for.
 function onBackdrop(event) {
-    if (event.target === event.currentTarget) invoke("dismiss");
+    if (event.target === event.currentTarget) dismiss();
+}
+
+const listen = useListen();
+let observer;
+
+// A keybind resets the query immediately. The watcher will refresh changed
+// queries by itself, so only issue an explicit search if the text is unchanged.
+function resetQuery(text) {
+    settleInstantly = true;
+    if (query.value !== text) {
+        query.value = text;
+        return;
+    }
+    invalidate();
+    refresh();
 }
 
 onMounted(async () => {
     window.addEventListener("keydown", onKeydown);
     // Fires for anything that changes the content's height: a mode switch, a
     // result count, an expression growing a line.
-    new ResizeObserver(syncPaneHeight).observe(content.value);
-    await refresh();
+    observer = new ResizeObserver(syncPaneHeight);
+    observer.observe(content.value);
+    // Register the session handlers before dispatching the first search.
+    // A close or a keybind can arrive while that search is still pending.
+    await Promise.all([
+        listen("launcher-closed", () => {
+            // Prefill the next opening only if the list still needs resetting.
+            if (query.value || !showingEmptyQuery) resetQuery("");
+            else invalidate();
+            selected.value = 0;
+            pointerAt = null;
+        }),
+        listen("launcher-shown", () => {
+            // The app index can change while hidden. Invalidate now so Enter
+            // joins a fresh search. A following mode keybind can replace it.
+            if (!query.value) {
+                settleInstantly = true;
+                scheduleSearch();
+            }
+            focusField();
+        }),
+        listen("launcher-opened", event => {
+            resetQuery(event.payload ?? "");
+            focusField();
+        }),
+        refresh()
+    ]);
     focusField();
     nextTick(() => syncCursor(false));
-
-    // Reset on the way out, not on the way in: by the time the window is
-    // shown again the list is already the right one, so the first painted
-    // frame is correct and nothing has to be waited for.
-    await listen("launcher-closed", () => {
-        query.value = "";
-        settleInstantly = true;
-        // Wherever the pointer is next time is where it was left, not a move.
-        pointerAt = null;
-        refresh();
-    });
-
-    await listen("launcher-shown", () => focusField());
-
-    // Only sent when a keybind asked for a particular mode — `>wallpaper `
-    // for the picker, `>calc ` for the calculator.
-    await listen("launcher-opened", event => {
-        query.value = event.payload ?? "";
-        settleInstantly = true;
-        refresh();
-        focusField();
-    });
 });
 
-onUnmounted(() => window.removeEventListener("keydown", onKeydown));
+onUnmounted(() => {
+    window.removeEventListener("keydown", onKeydown);
+    observer?.disconnect();
+    cancelAnimationFrame(frame);
+    invalidate();
+});
 </script>
 
 <template>

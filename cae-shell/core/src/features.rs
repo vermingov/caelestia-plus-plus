@@ -1,16 +1,15 @@
 //! The machine's modes: the few switches that change how it behaves rather
 //! than how it looks.
 //!
-//! Maximum performance and anti-heat have a privileged half apiece, which
-//! installs itself the first time the switch is turned on and stays
-//! installed. Nothing here is that half: this writes the same state files
-//! the shell has always written, and asks for the same installer. Keeping
-//! the lid open is a `systemd-inhibit` held for as long as the switch is on.
+//! Each power mode has a privileged half installed on first activation.
+//! This module writes the watched files and requests setup when needed.
+//! A `systemd-inhibit` process holds the lid switch while enabled.
 
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
-use crate::{services, tell};
+use crate::services::{self, ModeFlag};
+use crate::tell;
 
 /// One switch: what it is called, what it does, and whether it is on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,53 +23,11 @@ pub struct Mode {
     pub ready: bool,
 }
 
-/// Where the shell keeps what it has been told.
-fn state_dir() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let state = std::env::var_os("XDG_STATE_HOME").map_or_else(|| std::path::PathBuf::from(home).join(".local/state"), std::path::PathBuf::from);
-    Some(state.join("caelestia"))
-}
-
-fn flag(name: &str) -> bool {
-    state_dir()
-        .and_then(|dir| std::fs::read_to_string(dir.join(name)).ok())
-        .is_some_and(|text| text.trim() == "1")
-}
-
-fn set_flag(name: &str, on: bool) {
-    let Some(dir) = state_dir() else { return };
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join(name), if on { "1\n" } else { "0\n" });
-}
-
-/// The two that share one file, since they are the shell's own business
-/// rather than a daemon's.
-fn modes_file() -> serde_json::Value {
-    state_dir()
-        .and_then(|dir| std::fs::read_to_string(dir.join("features.json")).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_else(|| serde_json::json!({}))
-}
-
-fn said_in_file(key: &str) -> bool {
-    modes_file().get(key).and_then(serde_json::Value::as_bool).unwrap_or(false)
-}
-
-fn write_to_file(key: &str, on: bool) {
-    let Some(dir) = state_dir() else { return };
-    let mut modes = modes_file();
-    if let Some(object) = modes.as_object_mut() {
-        object.insert(key.to_string(), serde_json::Value::Bool(on));
-    }
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join("features.json"), format!("{modes:#}\n"));
-}
-
 /// Whether a feature's privileged half is installed, by the unit it leaves
 /// behind.
-fn installed(unit: &str) -> bool {
+fn installed(mode: ModeFlag) -> bool {
     Command::new("systemctl")
-        .args(["is-enabled", "--quiet", unit])
+        .args(["is-enabled", "--quiet", &format!("{}-sync.path", mode.file())])
         .status()
         .is_ok_and(|status| status.success())
 }
@@ -88,100 +45,124 @@ pub fn is_laptop() -> bool {
 
 /// Every mode there is, in the order the menu shows them.
 pub fn modes() -> Vec<Mode> {
-    let mut modes = vec![
-        Mode {
-            id: "maxPerf",
-            name: "Maximum performance",
-            said: "Pins the processor and the fans to their fastest",
-            glyph: "bolt",
-            enabled: flag("max-perf"),
-            ready: installed("max-perf-sync.path"),
-        },
-        Mode {
-            id: "antiHeat",
-            name: "Anti-Heat",
-            said: "Undervolts and lets the fans lead the heat",
-            glyph: "ac_unit",
-            enabled: flag("anti-heat"),
-            ready: installed("anti-heat-sync.path"),
-        },
-        Mode {
-            id: "dynamic",
-            name: "Dynamic power",
-            said: "Switches the power profile by what the machine is doing",
-            glyph: "auto_mode",
-            enabled: flag("dynamic"),
-            ready: installed("dynamic-sync.path"),
-        },
-    ];
+    refresh(&[], None)
+}
+
+/// Read flags on each tick. The service state is only needed on opening,
+/// when a flag changes, or after a particular installer finishes.
+pub fn refresh(previous: &[Mode], recheck: Option<&str>) -> Vec<Mode> {
+    let mut modes = power_modes(previous, recheck, ModeFlag::enabled, installed);
     if is_laptop() {
         modes.push(Mode {
             id: "lidStay",
             name: "Stay awake on lid close",
             said: "Closing the lid neither suspends nor idles the machine",
             glyph: "laptop_windows",
-            enabled: said_in_file("lidStay"),
+            enabled: services::lid_stay(),
             ready: true,
         });
     }
     modes
 }
 
-/// Turns one on or off. Blocking: a state file, a profile over the bus, and
-/// on the first turn of two of them an installer that asks for a password.
+fn power_modes(
+    previous: &[Mode],
+    recheck: Option<&str>,
+    read: impl Fn(ModeFlag) -> bool,
+    installed: impl Fn(ModeFlag) -> bool,
+) -> Vec<Mode> {
+    let mode = |flag, id, name, said, glyph| {
+        let enabled = read(flag);
+        let ready = previous
+            .iter()
+            .find(|old| old.id == id && old.enabled == enabled && Some(old.id) != recheck)
+            .map_or_else(|| installed(flag), |old| old.ready);
+        Mode { id, name, said, glyph, enabled, ready }
+    };
+    vec![
+        mode(
+            ModeFlag::MaxPerf, "maxPerf", "Maximum performance",
+            "Pins the processor and the fans to their fastest", "bolt",
+        ),
+        mode(ModeFlag::AntiHeat, "antiHeat", "Anti-Heat", "Undervolts and lets the fans lead the heat", "ac_unit"),
+        mode(
+            ModeFlag::Dynamic, "dynamic", "Dynamic power",
+            "Switches the power profile by what the machine is doing", "auto_mode",
+        ),
+    ]
+}
+
+/// Change the mode, leaving any password prompt to run independently.
 pub fn set(id: &str, on: bool) {
-    match id {
+    set_then(id, on, || {});
+}
+
+/// Signal completion even when the installer is missing, cancelled or
+/// unsuccessful. Never tie the lifetime of the installer to its menu.
+pub fn set_then(id: &str, on: bool, finished: impl FnOnce() + Send + 'static) {
+    let mode = match id {
         "maxPerf" => {
-            set_flag("max-perf", on);
-            if on {
-                // Both of these drive the power profile; never both at once.
-                set_flag("dynamic", false);
-            }
+            ModeFlag::MaxPerf.set(on);
             services::set_power_profile(if on { "performance" } else { "balanced" });
             crate::gamemode::set(on);
-            if on {
-                install("max-perf");
-            }
+            Some(ModeFlag::MaxPerf)
         }
         "antiHeat" => {
-            set_flag("anti-heat", on);
-            if on {
-                install("anti-heat");
-            }
-            tell::said(
-                if on { "Anti-Heat on" } else { "Anti-Heat off" },
-                if on { "Undervolted, and the fans lead the heat" } else { "Stock voltages and fan behaviour" },
-                "ac_unit",
-            );
+            ModeFlag::AntiHeat.set(on);
+            Some(ModeFlag::AntiHeat)
         }
         "dynamic" => {
             services::set_dynamic(on);
-            if on {
-                install("dynamic");
-            }
+            Some(ModeFlag::Dynamic)
         }
         "lidStay" => {
-            write_to_file("lidStay", on);
-            hold_the_lid(on);
+            hold_the_lid(Some(on));
+            None
         }
-        _ => {}
+        _ => None,
+    };
+    let setup = mode.filter(|_| on).and_then(install);
+    if id == "antiHeat" {
+        tell::said(
+            if on { "Anti-Heat on" } else { "Anti-Heat off" },
+            if on { "Undervolted, and the fans lead the heat" } else { "Stock voltages and fan behaviour" },
+            "ac_unit",
+        );
+    }
+    if let Some(mut command) = setup {
+        // Start the waiter first. If the OS cannot create it, no installer
+        // is left behind, and the menu's completion token is released.
+        let result = std::thread::Builder::new().spawn(move || {
+            if let Err(error) = command.status() {
+                eprintln!("cae: cannot start setup: {error}");
+            }
+            finished();
+        });
+        if let Err(error) = result {
+            eprintln!("cae: cannot create setup worker: {error}");
+        }
+    } else {
+        finished();
     }
 }
 
-/// Asks for the privileged half of a feature, once. The installer is the
-/// shell's own script, run through `pkexec`, and it is the only thing here
-/// that ever asks for a password.
-fn install(feature: &str) {
-    let Some(home) = std::env::var_os("HOME") else { return };
+/// Ask the shell's own installer for the privileged half once.
+fn install(mode: ModeFlag) -> Option<Command> {
+    // The menu might have been open while a service changed elsewhere.
+    if installed(mode) {
+        return None;
+    }
+    let feature = mode.file();
+    let home = std::env::var_os("HOME")?;
     let script = std::path::PathBuf::from(home).join(format!(".config/quickshell/caelestia/system/{feature}/install.sh"));
     if !script.is_file() {
-        return eprintln!("cae: no installer for {feature} at {}", script.display());
+        eprintln!("cae: no installer for {feature} at {}", script.display());
+        return None;
     }
     tell::said("Setting up", "The privileged half wants your password", "key");
-    let _ = Command::new("setsid")
-        .args(["-f", "timeout", "600", "pkexec", "bash"])
-        .arg(script)
-        .status();
+    let mut command = Command::new("setsid");
+    command.args(["-f", "--wait", "timeout", "600", "pkexec", "bash"]).arg(script);
+    Some(command)
 }
 
 /// What holds the lid open: one `systemd-inhibit`, for as long as the switch
@@ -191,8 +172,21 @@ fn holder() -> &'static Mutex<Option<Child>> {
     HOLDER.get_or_init(|| Mutex::new(None))
 }
 
-fn hold_the_lid(on: bool) {
+fn hold_the_lid(change: Option<bool>) {
+    // Serialize the saved switch with its process, including startup resume.
     let Ok(mut held) = holder().lock() else { return };
+    let on = match change {
+        Some(on) => {
+            let Some(dir) = crate::paths::state_dir() else { return };
+            let file = dir.join("features.json");
+            if let Err(error) = crate::config::write_at(&file, "lidStay", on.into()) {
+                return eprintln!("cae: {error}");
+            }
+            on
+        }
+        None if services::lid_stay() && held.is_none() => true,
+        None => return,
+    };
     if let Some(mut holding) = held.take() {
         let _ = holding.kill();
         let _ = holding.wait();
@@ -220,7 +214,26 @@ fn hold_the_lid(on: bool) {
 /// Takes up again whatever was on when the shell last ran: the lid holder is
 /// a process, and processes do not survive a restart.
 pub fn resume() {
-    if said_in_file("lidStay") {
-        hold_the_lid(true);
+    hold_the_lid(None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn only_a_changed_or_completed_mode_needs_another_service_check() {
+        let calls = RefCell::new(Vec::new());
+        let probe = |flag: ModeFlag| {
+            calls.borrow_mut().push(flag.file());
+            true
+        };
+        let open = power_modes(&[], None, |_| false, probe);
+        assert_eq!(calls.take(), ["max-perf", "anti-heat", "dynamic"]);
+        assert_eq!(power_modes(&open, None, |_| false, probe), open);
+        assert!(calls.take().is_empty());
+        power_modes(&open, Some("dynamic"), |flag| matches!(flag, ModeFlag::AntiHeat), probe);
+        assert_eq!(calls.take(), ["anti-heat", "dynamic"]);
     }
 }

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use cae_core::{machine, weather};
-use gpui::{App, Bounds, PathBuilder, Pixels, canvas, linear_color_stop, linear_gradient, point, AnyElement, AppContext, Context, FontWeight, IntoElement, ObjectFit, Render, ScrollWheelEvent, Window, div, img, prelude::*, px, relative};
+use gpui::{App, Bounds, PathBuilder, Pixels, canvas, linear_color_stop, linear_gradient, point, AnyElement, AppContext, Context, FontWeight, IntoElement, ObjectFit, Render, ScrollWheelEvent, SharedString, Window, div, img, prelude::*, px, relative};
 
 use super::pane::Reach;
 use crate::ui::glyph::glyph;
@@ -16,8 +16,11 @@ pub struct Home {
     reach: Reach,
     /// The month the calendar is turned to.
     month: (i32, u32),
-    disk: f64,
+    load: (i64, i64),
+    song: Option<(SharedString, SharedString, bool)>,
+    disk: i64,
     uptime: Duration,
+    minute: Option<gpui::Task<()>>,
     face: Option<PathBuf>,
 }
 
@@ -36,31 +39,19 @@ fn said(uptime: Duration) -> String {
 impl Home {
     pub fn new(reach: &Reach, cx: &mut Context<Self>) -> Home {
         // A microphone or network change cannot alter this page.
-        crate::ui::redraw_when(cx, &reach.feeds.system, |feed| {
+        let load = crate::ui::watch_value(cx, &reach.feeds.system, |feed| {
             (feed.value.cpu.round() as i64, feed.value.memory.round() as i64)
-        });
-        crate::ui::redraw_on(cx, &reach.feeds.media);
+        }, |home| &mut home.load);
+        let song = crate::ui::watch_value(cx, &reach.feeds.media, |feed| {
+            feed.value.as_ref().map(|now| (now.display_title().into(), (&now.artist).into(), now.playing))
+        }, |home| &mut home.song);
         crate::ui::redraw_on(cx, &reach.forecast);
         reach.forecast.update(cx, |forecast, cx| forecast.refresh(cx));
-
-        // The minute turns while it is open.
-        let minute = cx.spawn(async move |home, cx| {
-            loop {
-                cx.background_executor().timer(clock::until_next_minute()).await;
-                if home.update(cx, |home: &mut Home, cx| {
-                    home.uptime = machine::uptime();
-                    cx.notify();
-                }).is_err() {
-                    break;
-                }
-            }
-        });
-        cx.on_release(move |_, _| drop(minute)).detach();
 
         cx.spawn(async move |home, cx| {
             let disk = cx.background_spawn(async { machine::disks().first().map_or(0., machine::Disk::percent) }).await;
             let _ = home.update(cx, |home: &mut Home, cx| {
-                home.disk = disk;
+                home.disk = disk.round() as i64;
                 cx.notify();
             });
         })
@@ -68,7 +59,29 @@ impl Home {
 
         let (year, month, _) = clock::today();
         let face = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".face")).filter(|face| face.is_file());
-        Home { reach: reach.clone(), month: (year, month), disk: 0., uptime: machine::uptime(), face }
+        let mut home = Home { reach: reach.clone(), month: (year, month), load, song, disk: 0, uptime: Duration::ZERO, minute: None, face };
+        home.set_visible(true, cx);
+        home
+    }
+
+    pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !visible {
+            self.minute = None;
+            return;
+        }
+        self.uptime = machine::uptime();
+        self.minute = Some(cx.spawn(async move |home, cx| {
+            loop {
+                cx.background_executor().timer(clock::until_next_minute()).await;
+                let uptime = cx.background_spawn(async { machine::uptime() }).await;
+                if home.update(cx, |home: &mut Home, cx| {
+                    home.uptime = uptime;
+                    cx.notify();
+                }).is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     fn turn(&mut self, by: i32, cx: &mut Context<Self>) {
@@ -247,9 +260,9 @@ impl Home {
         }
     }
 
-    fn machine(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let system = &self.reach.feeds.system.read(cx).value;
-        let reading = |symbol: &'static str, name: &'static str, percent: f64| {
+    fn machine(&self) -> impl IntoElement {
+        let (cpu, memory) = self.load;
+        let reading = |symbol: &'static str, name: &'static str, percent: i64| {
             rsx! {
                 <div class="flex items-center gap-[12px]" text_size={px(13.)}>
                     <div class="flex flex-none items-center gap-[9px] w-[86px]">
@@ -257,30 +270,27 @@ impl Home {
                         {name}
                     </div>
                     <div class="flex-1 h-[6px] rounded-full overflow-hidden" bg={theme::white(0.10)}>
-                        <div class="h-full rounded-full" w={relative((percent.round() / 100.).clamp(0., 1.) as f32)} bg={theme::accent()} />
+                        <div class="h-full rounded-full" w={relative(percent.clamp(0, 100) as f32 / 100.)} bg={theme::accent()} />
                     </div>
                     <div class="flex-none w-[40px] text-right" font_features={theme::tabular()} font_weight={FontWeight::MEDIUM}>
-                        {format!("{}%", percent.round() as i64)}
+                        {format!("{percent}%")}
                     </div>
                 </div>
             }
         };
         rsx! {
             <div class="flex flex-col flex-1 justify-center gap-[20px]">
-                {reading("memory", "CPU", system.cpu)}
-                {reading("memory_alt", "Memory", system.memory)}
+                {reading("memory", "CPU", cpu)}
+                {reading("memory_alt", "Memory", memory)}
                 {reading("hard_drive", "Disk", self.disk)}
             </div>
         }
     }
 
-    fn playing(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let playing = self.reach.feeds.media.read(cx).value.as_ref();
-        let (title, artist, is_playing) = match playing {
-            Some(now) => (if now.title.is_empty() { now.identity.clone() } else { now.title.clone() }, now.artist.clone(), now.playing),
-            None => ("Nothing is playing".to_string(), String::new(), false),
-        };
-        let there = playing.is_some();
+    fn playing(&self) -> impl IntoElement {
+        let (title, artist, is_playing) = self.song.clone()
+            .unwrap_or_else(|| ("Nothing is playing".into(), SharedString::default(), false));
+        let there = self.song.is_some();
         let press = |symbol: &'static str, id: &'static str, action: &'static str| {
             rsx! {
                 <div
@@ -372,9 +382,9 @@ impl Render for Home {
                 <div class="flex-none w-[1px] my-[32px]" bg={theme::white(0.08)} />
                 <div class="flex flex-col flex-1 min-w-[0px] h-full px-[24px] pt-[36px]">
                     {self.somebody()}
-                    {self.machine(cx)}
+                    {self.machine()}
                     <div class="flex-none h-[1px] w-full" bg={theme::white(0.08)} />
-                    {self.playing(cx)}
+                    {self.playing()}
                 </div>
             </div>
         }

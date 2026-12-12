@@ -5,21 +5,21 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cae_core::logo;
-use cae_core::notifs::{Notification, reason};
+use cae_core::notifs::{Notification, PopupHold};
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, DisplayId, IntoElement, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, Styled, Task, WeakEntity, Window, canvas, div,
+    MouseUpEvent, Pixels, Render, Resource, Styled, Task, WeakEntity, Window, canvas, div,
     prelude::*, px,
 };
 
 use super::Surfaces;
-use super::parts::Message;
+use super::drag::{Drag, What};
+use super::parts::{self, Message};
 use crate::ease::{Curve, Tween};
 use crate::feeds::Feeds;
 use crate::theme;
@@ -40,35 +40,12 @@ pub(super) const GAP: f32 = 10.;
 pub(super) const ASIDE: f32 = 428.;
 
 const GROW: Duration = Duration::from_millis(380);
-const FOLD: Duration = Duration::from_millis(320);
+pub(super) const FOLD: Duration = Duration::from_millis(320);
 const ARRIVE: Duration = Duration::from_millis(420);
-const LEAVE: Duration = Duration::from_millis(260);
+pub(super) const LEAVE: Duration = Duration::from_millis(260);
 /// How long the centre outlasts a pointer that has been in it and gone. Long
 /// enough to come back from an overshoot, short enough to feel like leaving.
 const LINGER: Duration = Duration::from_millis(600);
-
-/// Something in the column that can be dragged: sideways to throw it away,
-/// up or down to fold it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum What {
-    Toast(u32),
-    Row(u32),
-    Group(String),
-}
-
-/// A drag in progress.
-struct Drag {
-    what: What,
-    /// Where the pointer was at its first move rather than at the press, so
-    /// that the first frame of a drag asks for exactly the place the thing
-    /// already has.
-    grab: Option<Point<Pixels>>,
-    width: f32,
-    pull: f32,
-    folded: bool,
-    /// A press that never travelled is a click.
-    travelled: bool,
-}
 
 pub(super) struct Toast {
     /// As last heard of. Kept after the notification has gone, because its
@@ -77,6 +54,7 @@ pub(super) struct Toast {
     pub(super) message: Rc<Message>,
     pub(super) expanded: bool,
     pub(super) leaving: bool,
+    pub(super) hold: Option<PopupHold>,
     /// Off to the left rather than the right: the way it was thrown.
     pub(super) leftwards: bool,
     /// How tall its content would like to be, as last laid out.
@@ -97,6 +75,7 @@ impl Toast {
             message: Message::new(notif),
             expanded,
             leaving: false,
+            hold: None,
             leftwards: false,
             natural: Rc::default(),
             // Nothing until it has been laid out once and says how tall it
@@ -122,6 +101,8 @@ impl Toast {
 
     fn leave(&mut self) {
         if !std::mem::replace(&mut self.leaving, true) {
+            // Eviction from the visible stack may skip the hover-out event.
+            self.hold = None;
             self.aside.go(1., LEAVE, Curve::Leave);
             self.shown.go(0., Duration::from_millis(200), Curve::In);
             self.height.go(0., GROW, Curve::Settle);
@@ -145,10 +126,7 @@ pub(super) struct Centre {
     /// that one redrawn because its notifications changed stays as it was.
     pub(super) unfolded: HashSet<String>,
     /// Computed once per feed change while the centre is visible.
-    pub(super) groups: Vec<Vec<Arc<Notification>>>,
-    /// Only rows drawn for this snapshot of the feed. A replacement can
-    /// carry the same ID as the notification it replaces.
-    pub(super) messages: RefCell<HashMap<u32, Rc<Message>>>,
+    pub(super) groups: Vec<super::centre::Group>,
     /// The pointer has been in it. Opened from a key, the pointer may be the
     /// other side of the screen, and a centre that shut because the pointer
     /// was not already on it would never be seen.
@@ -165,7 +143,7 @@ pub struct Column {
     pub(super) toasts: Vec<Toast>,
     pub(super) waiting: usize,
     pub(super) centre: Centre,
-    drag: Option<Drag>,
+    pub(super) drag: Option<Drag>,
     /// Things on their way back to where they were, or being carried off.
     pub(super) pulls: HashMap<What, Tween>,
     /// Which bodies were copied, and when: the button says so for a moment.
@@ -178,7 +156,7 @@ pub struct Column {
     /// The pictures this column has drawn, which go when their notification
     /// does. Left to the application's own cache they would be kept, decoded,
     /// for as long as the shell runs: every avatar of every message of the day.
-    pictures: Pictures,
+    pictures: Pictures<Resource>,
     pictures_changed: bool,
     _clock: Task<()>,
     _watch: [gpui::Subscription; 2],
@@ -197,8 +175,8 @@ impl Column {
         cx: &mut Context<Self>,
     ) -> Column {
         let notifications = cx.observe(&feeds.notifs, |column, _, cx| column.hear(cx));
-        let settings = cx.observe(&feeds.settings, |column, _, cx| {
-            column.config = logo::notifs_config();
+        let settings = cx.observe(&feeds.settings, |column, feed, cx| {
+            column.config = feed.read(cx).value.notifications;
             cx.notify();
         });
 
@@ -226,7 +204,7 @@ impl Column {
             _watch: [notifications, settings],
             feeds: feeds.clone(),
             surfaces,
-            config: logo::notifs_config(),
+            config: feeds.settings.read(cx).value.notifications,
             toasts: Vec::new(),
             waiting: 0,
             centre: Centre::default(),
@@ -245,37 +223,41 @@ impl Column {
     fn hear(&mut self, cx: &mut Context<Self>) {
         let feed = &self.feeds.notifs.read(cx).value;
         let here = !feed.centre.is_empty() && feed.centre == self.output;
-        self.pictures_changed = true;
-        self.centre.messages.get_mut().clear();
-        if here || self.centre.drawn {
-            self.centre.groups = super::centre::grouped(&feed.list);
+        if (here || self.centre.drawn) && !super::centre::refresh(&mut self.centre.groups, &feed.list) {
+            self.pictures_changed = true;
+            self.centre.groups = super::centre::grouped(&feed.list, std::mem::take(&mut self.centre.groups));
         }
         self.centre.unfolded.retain(|app| feed.list.iter().any(|n| n.app_name == *app));
         self.pulls.retain(|what, _| match what {
             What::Toast(_) => true, // May still be animating out.
             What::Row(id) => feed.list.iter().any(|n| n.id == *id),
-            What::Group(app) => feed.list.iter().any(|n| n.app_name == *app),
+            What::Group(app) => feed.list.iter().any(|n| n.app_name == app.as_str()),
         });
 
         // Nothing pops up beside an open centre. The pane is glass, and
         // toasts leaving behind it would show through it.
-        let mut popups = feed.list.iter().filter(|notif| notif.popup && !here);
-        let shown: Vec<_> = popups.by_ref().take(MOST_TOASTS).collect();
+        let candidates = if here { &[][..] } else { feed.list.as_ref() };
+        let mut popups = candidates.iter().filter(|notif| notif.popup);
+        let shown: [_; MOST_TOASTS] = std::array::from_fn(|_| popups.next());
         self.waiting = popups.count();
 
         for toast in &mut self.toasts {
-            match shown.iter().find(|notif| notif.id == toast.notif.id) {
-                Some(notif) if !toast.leaving => toast.refresh(notif),
+            match shown.iter().flatten().find(|notif| notif.id == toast.notif.id) {
+                Some(notif) if !toast.leaving => {
+                    self.pictures_changed |= toast.notif.image != notif.image || toast.notif.app_icon != notif.app_icon;
+                    toast.refresh(notif);
+                }
                 _ => toast.leave(),
             }
         }
         // Each newcomer goes where the server's order puts it among the ones
         // that are staying, which for the newest is the top.
         let mut place = 0;
-        for notif in shown {
+        for notif in shown.into_iter().flatten() {
             match self.toasts.iter().position(|toast| toast.notif.id == notif.id && !toast.leaving) {
                 Some(at) => place = at + 1,
                 None => {
+                    self.pictures_changed = true;
                     self.toasts.insert(place, Toast::arriving(notif, self.config.open_expanded));
                     place += 1;
                 }
@@ -310,7 +292,6 @@ impl Column {
         if self.centre.drawn && !self.centre.open && self.centre.aside.is_some_and(|aside| aside.done()) {
             self.centre.drawn = false;
             self.centre.groups.clear();
-            self.centre.messages.get_mut().clear();
         }
         self.pictures_changed |= before != (self.toasts.len(), self.centre.drawn);
         self.pulls.retain(|what, pull| {
@@ -332,110 +313,6 @@ impl Column {
             || self.centre.shown.is_some_and(|shown| !shown.done())
     }
 
-    /// How far sideways something is, from being dragged or from settling
-    /// back after it.
-    pub(super) fn pulled(&self, what: &What) -> f32 {
-        match &self.drag {
-            Some(drag) if drag.what == *what => drag.pull,
-            _ => self.pulls.get(what).map_or(0., Tween::value),
-        }
-    }
-
-    // Dragging. Followed on the window rather than on the thing, because for
-    // most of a swipe the pointer is nowhere near it, and a release has to
-    // end the drag wherever it lands.
-
-    pub(super) fn press(&mut self, what: What, width: f32) {
-        self.pulls.remove(&what);
-        self.drag = Some(Drag { what, grab: None, width, pull: 0., folded: false, travelled: false });
-    }
-
-    fn dragged(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let fold_after = self.config.expand_threshold as f32;
-        let Some(drag) = &mut self.drag else { return };
-        let Some(grab) = drag.grab else {
-            drag.grab = Some(at);
-            return;
-        };
-        let (across, down) = (f32::from(at.x - grab.x), f32::from(at.y - grab.y));
-        drag.travelled |= across.abs() > 4. || down.abs() > 4.;
-
-        // Mostly up or down, and far enough: fold or unfold, once a gesture.
-        let mut fold = None;
-        if !drag.folded && down.abs() > fold_after && down.abs() > across.abs() * 1.5 {
-            drag.folded = true;
-            fold = Some((drag.what.clone(), down > 0.));
-        }
-        drag.pull = if drag.folded { 0. } else { across };
-        if let Some((what, open)) = fold {
-            self.fold(&what, open);
-        }
-        cx.notify();
-    }
-
-    fn released(&mut self, cx: &mut Context<Self>) {
-        let Some(drag) = self.drag.take() else { return };
-        let thrown = drag.pull.abs() > drag.width * self.config.clear_threshold as f32;
-
-        let mut pull = Tween::still(drag.pull);
-        if thrown {
-            // Carried off the way it was going, and then reported.
-            pull.go(drag.pull.signum() * drag.width * 1.4, LEAVE, Curve::Leave);
-            self.throw(&drag.what, drag.pull < 0.);
-        } else {
-            pull.go(0., FOLD, Curve::Settle);
-            if !drag.travelled {
-                self.clicked(&drag.what);
-            }
-        }
-        self.pulls.insert(drag.what, pull);
-        cx.notify();
-    }
-
-    fn fold(&mut self, what: &What, open: bool) {
-        match what {
-            What::Toast(id) => {
-                if let Some(toast) = self.toasts.iter_mut().find(|toast| toast.notif.id == *id) {
-                    toast.expanded = open;
-                }
-            }
-            What::Group(app) => {
-                if open {
-                    self.centre.unfolded.insert(app.clone());
-                } else {
-                    self.centre.unfolded.remove(app);
-                }
-            }
-            What::Row(_) => {}
-        }
-    }
-
-    fn throw(&mut self, what: &What, leftwards: bool) {
-        let server = &self.feeds.server;
-        match what {
-            // Off the screen, and into the list: it has been seen, not dealt
-            // with.
-            What::Toast(id) => {
-                if let Some(toast) = self.toasts.iter_mut().find(|toast| toast.notif.id == *id) {
-                    toast.leftwards = leftwards;
-                }
-                server.dismiss_popup(*id);
-            }
-            What::Row(id) => server.close(*id, reason::DISMISSED),
-            What::Group(app) => server.close_app(app),
-        }
-    }
-
-    /// A press that went nowhere. On a toast with exactly one thing it could
-    /// mean, and a config that says so, it means that.
-    fn clicked(&mut self, what: &What) {
-        let What::Toast(id) = what else { return };
-        let Some(toast) = self.toasts.iter().find(|toast| toast.notif.id == *id) else { return };
-        if let (true, [only]) = (self.config.action_on_click, toast.notif.actions.as_slice()) {
-            self.feeds.server.invoke(*id, &only.identifier);
-        }
-    }
-
     pub(super) fn copy(&mut self, id: u32, text: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
         self.copied.insert(id, Instant::now());
@@ -455,9 +332,10 @@ impl Column {
             (self.centre.entered, self.centre.shutting) = (true, None);
         } else if self.centre.entered && self.centre.open {
             let server = self.feeds.server.clone();
+            let output = self.output.clone();
             self.centre.shutting = Some(cx.spawn(async move |_, cx| {
                 cx.background_executor().timer(LINGER).await;
-                server.set_centre("");
+                server.move_centre_if(&output, "");
             }));
         }
     }
@@ -510,10 +388,7 @@ impl Render for Column {
         let mut shown = self.pictures_changed.then(Vec::new);
         let centre = self.centre.drawn.then(|| self.centre(cx, shown.as_mut()));
         if let Some(mut shown) = shown {
-            shown.extend(self.toasts.iter()
-                .flat_map(|toast| [&toast.notif.image, &toast.notif.app_icon])
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from));
+            shown.extend(self.toasts.iter().flat_map(|toast| parts::pictures(&toast.notif.image, &toast.notif.app_icon)));
             self.pictures.keep_only(shown, window, cx);
             self.pictures_changed = false;
         }
@@ -547,7 +422,7 @@ impl Render for Column {
                         let boxes = boxes.borrow();
                         if *boxes != *told.borrow() {
                             window.set_input_region(Some(&boxes));
-                            *told.borrow_mut() = boxes.clone();
+                            told.borrow_mut().clone_from(&boxes);
                         }
                     }}
                     paint={move |_, _, window: &mut Window, _: &mut App| {

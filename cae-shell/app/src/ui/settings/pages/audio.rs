@@ -7,7 +7,7 @@ use cae_core::{services, streams, volume};
 use gpui::{AnyElement, AppContext, Context, IntoElement, Render, Window, div, prelude::*, px};
 
 use super::super::Page;
-use super::super::frame::Reach;
+use super::super::frame::{Nav, Reach};
 use super::super::rows::{chosen_mark, group, leads, level, nothing, page, pick, press, rule, section_title};
 use super::super::store::shell;
 use crate::ui::rsx;
@@ -28,40 +28,50 @@ fn speaker(level: i64, muted: bool) -> &'static str {
 }
 
 pub struct Audio {
-    reach: Reach,
+    nav: Nav,
+    levels: volume::Levels,
+    max_volume: i64,
     sinks: Vec<services::AudioNode>,
     sources: Vec<services::AudioNode>,
     playing: usize,
     output: Slide,
     input: Slide,
+    reading: Option<gpui::Task<()>>,
 }
 
 impl Audio {
     pub fn new(reach: &Reach, cx: &mut Context<Self>) -> Audio {
-        crate::ui::redraw_on(cx, &reach.feeds.system);
-        crate::ui::redraw_on(cx, &reach.store);
+        let levels = crate::ui::watch_value(cx, &reach.feeds.system, |feed| volume::Levels {
+            volume: feed.value.volume.clone(),
+            microphone: feed.value.microphone.clone(),
+        }, |audio| &mut audio.levels);
+        let max_volume = crate::ui::watch_value(cx, &reach.store, |store| {
+            (store.number(shell("services.maxVolume"), 1.) * 100.).round() as i64
+        }, |audio| &mut audio.max_volume);
         let mut audio = Audio {
-            reach: reach.clone(),
+            nav: reach.nav.clone(),
+            levels,
+            max_volume,
             sinks: Vec::new(),
             sources: Vec::new(),
             playing: 0,
             output: Slide::default(),
             input: Slide::default(),
+            reading: None,
         };
         audio.look(Duration::ZERO, cx);
         audio
     }
 
     fn look(&mut self, after: Duration, cx: &mut Context<Self>) {
-        cx.spawn(async move |audio, cx| {
-            cx.background_executor().timer(after).await;
-            let found = cx.background_spawn(async { (services::sinks(), services::sources(), streams::list().len()) }).await;
-            let _ = audio.update(cx, |audio, cx| {
-                (audio.sinks, audio.sources, audio.playing) = found;
-                cx.notify();
-            });
-        })
-        .detach();
+        let devices = || (services::sinks(), services::sources(), streams::list().len());
+        self.reading = Some(crate::ui::read_after(cx, after, devices, |audio, (sinks, sources, playing)| {
+            if audio.sinks == sinks && audio.sources == sources && audio.playing == playing {
+                return false;
+            }
+            (audio.sinks, audio.sources, audio.playing) = (sinks, sources, playing);
+            true
+        }));
     }
 
     fn choose(&mut self, kind: &'static str, name: String, cx: &mut Context<Self>) {
@@ -71,11 +81,10 @@ impl Audio {
 
     /// One end of the wire: its level, and the devices it could be.
     fn end(&self, output: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let system = &self.reach.feeds.system.read(cx).value;
         let (now, slide, nodes, kind) = if output {
-            (system.volume.clone(), &self.output, &self.sinks, "sink")
+            (&self.levels.volume, &self.output, &self.sinks, "sink")
         } else {
-            (system.microphone.clone(), &self.input, &self.sources, "source")
+            (&self.levels.microphone, &self.input, &self.sources, "source")
         };
         let Some(now) = now else {
             return vec![
@@ -86,7 +95,7 @@ impl Audio {
 
         // As loud as the shell lets the volume keys go, which is the same
         // promise: a slider that stopped short of them would be the odd one.
-        let loudest = if output { (self.reach.store.read(cx).number(shell("services.maxVolume"), 1.) * 100.).round() as i64 } else { 100 };
+        let loudest = if output { self.max_volume } else { 100 };
         let symbol = if output { speaker(now.level, now.muted) } else if now.muted { "mic_off" } else { "mic" };
         let mute = rsx! {
             <div
@@ -98,8 +107,8 @@ impl Audio {
             />
         };
         let says = if now.muted { "Muted".to_string() } else { format!("{}%", slide.showing(now.level)) };
-        let set = move |value: i64, cx: &mut gpui::App| {
-            cx.background_spawn(async move { if output { volume::set(value, loudest) } else { volume::set_microphone(value) } }).detach();
+        let set = move |value| {
+            if output { volume::set(value, loudest) } else { volume::set_microphone(value) }
         };
 
         let mut rows = vec![
@@ -134,7 +143,7 @@ impl Render for Audio {
             1 => "1 app is playing".to_string(),
             count => format!("{count} apps are playing"),
         };
-        let nav = self.reach.nav.clone();
+        let nav = self.nav.clone();
         rsx! {
             <div base={page()}>
                 {section_title("Output", true)}
@@ -159,11 +168,12 @@ pub struct AppVolumes {
     streams: Vec<streams::Stream>,
     /// A slider's memory for each stream, by PipeWire's number for it.
     slides: Vec<(u32, Slide)>,
+    _poll: gpui::Task<()>,
 }
 
 impl AppVolumes {
     pub fn new(cx: &mut Context<Self>) -> AppVolumes {
-        cx.spawn(async move |page, cx| {
+        let poll = cx.spawn(async move |page, cx| {
             loop {
                 let found = cx.background_spawn(async { streams::list() }).await;
                 let looked = page.update(cx, |page: &mut AppVolumes, cx| {
@@ -183,9 +193,8 @@ impl AppVolumes {
                 }
                 cx.background_executor().timer(LOOK).await;
             }
-        })
-        .detach();
-        AppVolumes { streams: Vec::new(), slides: Vec::new() }
+        });
+        AppVolumes { streams: Vec::new(), slides: Vec::new(), _poll: poll }
     }
 }
 
@@ -224,9 +233,7 @@ impl Render for AppVolumes {
                                 };
                                 let label = if stream.playing.is_empty() { stream.name.clone() } else { format!("{}  ·  {}", stream.name, stream.playing) };
                                 let says = if muted { "Muted".to_string() } else { format!("{}%", slide.showing(stream.level)) };
-                                let set = move |value: i64, cx: &mut gpui::App| {
-                                    cx.background_spawn(async move { streams::set_level(index, value) }).detach();
-                                };
+                                let set = move |value| streams::set_level(index, value);
                                 rsx! {
                                     <div class="flex flex-col flex-none">
                                         {level(mute, label, says)}

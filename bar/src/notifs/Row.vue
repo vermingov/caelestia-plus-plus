@@ -6,7 +6,7 @@ import { ago } from "./ago.js";
 import { close } from "./api.js";
 import Body from "./Body.vue";
 import { CRITICAL } from "./glyph.js";
-import { plain } from "./markup.js";
+import { parseBody } from "./markup.js";
 import { useSwipe } from "./swipe.js";
 
 const props = defineProps({
@@ -16,7 +16,9 @@ const props = defineProps({
     now: { type: Number, required: true }
 });
 
-const excerpt = computed(() => plain(props.notif.body));
+// Progress pushes replace the whole notification, often with identical text.
+const body = computed(() => props.notif.body);
+const markup = computed(() => parseBody(body.value));
 const critical = computed(() => props.notif.urgency === CRITICAL);
 
 const swipe = useSwipe({ onThrow: () => close(props.notif.id) });
@@ -36,13 +38,13 @@ function pressed(event) {
     >
         <div class="line">
             <span class="summary">{{ notif.summary }}</span>
-            <span v-if="!expanded && excerpt" class="excerpt">{{ excerpt }}</span>
+            <span v-if="!expanded && markup.preview" class="excerpt">{{ markup.preview }}</span>
             <span v-if="expanded" class="time">{{ ago(notif.time, now) }}</span>
         </div>
 
         <div class="fold" :class="{ open: expanded }">
             <div class="fold-inner">
-                <Body v-if="notif.body" :body="notif.body" />
+                <Body v-if="body" :parts="markup.parts" />
                 <Actions :notif="notif" />
             </div>
         </div>

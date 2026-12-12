@@ -4,7 +4,9 @@
 //! only has to agree, or the two would disagree about where a screenshot or
 //! the scheme lives.
 
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 fn env_dir(var: &str, fallback: &str) -> PathBuf {
     match std::env::var_os(var) {
@@ -65,7 +67,13 @@ pub fn screenshots_cache_dir() -> PathBuf {
 /// emoji list and every built-in colour scheme, and those files belong to
 /// whichever copy of the CLI is installed — so they are found by looking,
 /// not by asking Python, which would cost more than the rest of this program.
-pub fn python_package_dir() -> Option<PathBuf> {
+fn python_package_dir() -> Option<&'static std::path::Path> {
+    // One command can read dozens of schemes and templates from the same package.
+    static PACKAGE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PACKAGE.get_or_init(find_package).as_deref()
+}
+
+fn find_package() -> Option<PathBuf> {
     for root in ["/usr/lib", "/usr/local/lib"] {
         let Ok(entries) = std::fs::read_dir(root) else { continue };
         for entry in entries.flatten() {
@@ -132,8 +140,6 @@ pub fn theme_dir() -> PathBuf {
 
 /// Write-then-rename, so a reader never sees half a theme file.
 pub fn atomic_write(path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    use std::io::Write;
-
     let parent = path.parent().unwrap_or(std::path::Path::new("."));
     std::fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(
@@ -151,4 +157,105 @@ pub fn atomic_write(path: &std::path::Path, content: &str) -> std::io::Result<()
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// A slow transfer can outlive a capture's name in either directory.
+fn still_at(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(open), Ok(current)) = (file.metadata(), fs::symlink_metadata(path)) else { return false };
+    open.dev() == current.dev() && open.ino() == current.ino()
+}
+
+/// Capture timestamps have one-second precision. Reserve a new name before
+/// writing so overlapping screenshots or recordings cannot replace each other.
+pub fn write_new(
+    dir: &Path,
+    stamp: &str,
+    extension: &str,
+    write: impl FnOnce(&mut File, &Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let mut path = dir.join(format!("{stamp}{extension}"));
+    let mut suffix = 0;
+    let mut file = loop {
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => break file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                suffix += 1;
+                path = dir.join(format!("{stamp}-{suffix}{extension}"));
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    if let Err(error) = write(&mut file, &path) {
+        if still_at(&file, &path) {
+            let _ = fs::remove_file(&path);
+        }
+        return Err(error);
+    }
+    Ok(path)
+}
+
+/// Keep the fast rename on one filesystem. Across devices the reserved
+/// file receives the copy, and a failed write leaves the source in place.
+pub fn move_new(source: &Path, dir: &Path, stamp: &str, extension: &str) -> io::Result<PathBuf> {
+    write_new(dir, stamp, extension, |file, path| {
+        match fs::rename(source, path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {}
+            Err(error) => return Err(error),
+        }
+        let mut input = File::open(source)?;
+        let metadata = input.metadata()?;
+        file.set_permissions(metadata.permissions())?;
+        let copied = io::copy(&mut input, file)?;
+        file.sync_all()?;
+        if copied != metadata.len() || input.metadata()?.modified()? != metadata.modified()? || !still_at(file, path) {
+            return Err(io::Error::other("capture changed while copying"));
+        }
+        // A new recording can already be using the same staging path.
+        if still_at(&input, source) {
+            fs::remove_file(source)?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_notifications_keep_the_right_images() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("cae-shots-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let capture = |bytes: &[u8]| write_new(&root, "123", "", |file, _| file.write_all(bytes));
+        let save = |path: &Path| move_new(path, &root, "123", ".png");
+
+        let first = capture(b"first")?;
+        let second = capture(b"second")?;
+        fs::write(root.join("123.png"), b"original")?;
+        let kept = save(&first)?;
+        assert_eq!(fs::read(kept)?, b"first");
+        assert_eq!(fs::read(&second)?, b"second");
+        assert_eq!(fs::read(save(&second)?)?, b"second");
+        assert_eq!(fs::read(root.join("123.png"))?, b"original");
+        assert!(save(&first).is_err());
+        assert_eq!(fs::read_dir(&root)?.count(), 3);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn failed_write_leaves_a_concurrent_replacement_alone() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("cae-replaced-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let result = write_new(&root, "123", ".mp4", |_, path| {
+            fs::remove_file(path)?;
+            fs::write(path, b"other")?;
+            Err(io::Error::other("interrupted copy"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(root.join("123.mp4"))?, b"other");
+        fs::remove_dir_all(root)
+    }
 }

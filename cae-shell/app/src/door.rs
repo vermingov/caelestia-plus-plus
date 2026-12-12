@@ -27,15 +27,15 @@
 //! `cae-shell settings network` is the same knock from a command line: run
 //! with a verb, this program says it to the shell that is running and exits.
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
+use cae_core::launcher::Control;
 use futures::StreamExt;
-use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::App;
 
-use crate::actions;
+use crate::{actions, feeds};
 use crate::ui::{Ask, dashboard, eggs, features, launcher, lock, osd, picker, security, session, settings, utilities};
 
 /// What can be said through it.
@@ -64,8 +64,7 @@ const VERBS: [&str; 21] = [
 ];
 
 fn path() -> PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
-    runtime.join("caelestia-shell.sock")
+    cae_core::commands::path("caelestia-shell.sock")
 }
 
 /// Whether these are words for a running shell rather than a shell to start.
@@ -87,8 +86,13 @@ pub fn open(cx: &mut App) -> bool {
     if UnixStream::connect(path()).is_ok() {
         return false;
     }
-    let (said, mut heard) = unbounded::<String>();
-    std::thread::spawn(move || listen(said));
+    let (mut send, mut heard) = feeds::ordered();
+    if let Err(error) = cae_core::commands::listen(&path(), move |line| {
+        send(line.to_owned());
+    }) {
+        eprintln!("cae: cannot listen on {}: {error}", path().display());
+        return false;
+    }
 
     cx.spawn(async move |cx| {
         while let Some(line) = heard.next().await {
@@ -97,6 +101,13 @@ pub fn open(cx: &mut App) -> bool {
     })
     .detach();
     true
+}
+
+/// The space after a launcher mode selects it. Only split off the
+/// outer command here, keeping the query exactly as the user typed it.
+fn launcher_request(line: &str) -> Control {
+    let (_, command) = line.trim_start().split_once(char::is_whitespace).unwrap_or((line, ""));
+    Control::parse(command.trim_start())
 }
 
 fn answer(line: &str, cx: &mut App) {
@@ -123,7 +134,7 @@ fn answer(line: &str, cx: &mut App) {
             Some("now") => crate::setup::look(cae_core::checkup::Pace::Asked, cx),
             _ => settings::open(Some("scan"), cx),
         },
-        Some("launcher") => drop(launcher::ask(words.next(), words.collect::<Vec<_>>().join(" "), cx)),
+        Some("launcher") => { launcher::ask(launcher_request(line), cx); }
         Some("centre") => actions::toggle_centre_here(Ask::named(words.next()), cx),
         Some("notifs") if words.next() == Some("clear") => actions::clear_notifications(cx),
         // Everything a reach into a corner would open, for the one key that
@@ -132,7 +143,7 @@ fn answer(line: &str, cx: &mut App) {
             dashboard::ask(Ask::Toggle, cx);
             osd::ask(Ask::Toggle, cx);
             utilities::answer(Ask::Toggle, cx);
-            launcher::ask(Some("toggle"), String::new(), cx);
+            launcher::toggle(cx);
         }
         Some("brightness") => actions::brightness(cx, words.next() != Some("down")),
         Some("volume") => match words.next() {
@@ -150,30 +161,16 @@ fn answer(line: &str, cx: &mut App) {
     }
 }
 
-fn listen(said: UnboundedSender<String>) {
-    let path = path();
-    // Left behind by a shell that was killed. Nothing is listening on it:
-    // that was checked before this was called.
-    let _ = std::fs::remove_file(&path);
-    let listener = match UnixListener::bind(&path) {
-        Ok(listener) => listener,
-        Err(error) => return eprintln!("cae: cannot listen on {}: {error}", path.display()),
-    };
-    for stream in listener.incoming().flatten() {
-        let said = said.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                if said.unbounded_send(line).is_err() {
-                    return;
-                }
-            }
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_modes_retain_the_query_separator_and_spacing() {
+        assert_eq!(launcher_request("launcher show >wallpaper "), Control::Show(">wallpaper ".into()));
+        assert_eq!(launcher_request("\tlauncher  toggle  hello  there"), Control::Toggle(" hello  there".into()));
+        assert_eq!(launcher_request("launcher"), Control::Toggle(String::new()));
+    }
 
     fn words(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_string).collect()

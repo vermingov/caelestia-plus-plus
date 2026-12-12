@@ -12,3 +12,4 @@ __pycache__/
 # checkout instead of the cache. The patch that makes it is tracked; the
 # hundreds of megabytes it applies to are not.
 /zed-fork/
+/.cae-gpui

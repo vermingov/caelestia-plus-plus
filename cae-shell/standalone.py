@@ -18,12 +18,16 @@ itself if cae does not come up.
 """
 
 import argparse
+import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+from bar_ready import UNIT, drawing_pid
 
 HERE = Path(__file__).resolve().parent
 
@@ -39,7 +43,7 @@ KEPT = ".before-cae"
 BIN = Path(os.environ.get("XDG_BIN_HOME") or Path.home() / ".local/bin")
 
 
-def spell(command):
+def spell(command, installing=False):
     """A command written so that any PATH can run it.
 
     Ours by absolute path; a packaged one — `caelestia` — left alone, since
@@ -48,28 +52,18 @@ def spell(command):
     """
     name, _, rest = command.partition(" ")
     ours = BIN / name
-    if not ours.is_file():
+    # The migration plans its edits before install.sh --standalone supplies
+    # these two executables. The optional CLI can still be system-wide.
+    if not (installing and name in (STARTS_NAME, "cae-shell")) and not ours.is_file():
         return command
-    return f"{ours} {rest}".rstrip()
+    # Lua parses the double-quoted string first, the shell parses its
+    # contents second. A custom bin directory can contain spaces or quotes.
+    command = f"{shlex.quote(str(ours.absolute()))} {rest}".rstrip()
+    return json.dumps(command, ensure_ascii=False)[1:-1]
 
 
 # Each Quickshell global, and the command that reaches cae instead.
-VERBS = {
-    "launcher": "cae-shell launcher",
-    "session": "cae-shell session",
-    "sidebar": "cae-shell centre",
-    "clearNotifs": "cae-shell notifs clear",
-    "showall": "cae-shell showall",
-    "lock": "cae-shell lock",
-    "brightnessUp": "cae-shell brightness up",
-    "brightnessDown": "cae-shell brightness down",
-    "mediaToggle": "cae-shell media play",
-    "mediaNext": "cae-shell media next",
-    "mediaPrev": "cae-shell media previous",
-    "mediaStop": "cae-shell media stop",
-    "screenshot": "caelestia screenshot -r",
-    "screenshotFreeze": "caelestia screenshot -r -f",
-}
+VERBS = json.loads((HERE.parent / "shared/shell-actions.json").read_text())
 
 # The line that starts Quickshell. It is commented out rather than repointed:
 # `cae-shell.service` is what starts cae, so that the shell has one owner,
@@ -116,27 +110,26 @@ LAYER_RULES = [
 ]
 
 
-def changed(text, name=""):
+def changed(text, name="", *, installing=False):
     """The file as it would be, and what was done to it, line by line."""
     out, notes = [], []
+    started = spell(STARTS_NAME, installing)
     for number, line in enumerate(text.splitlines(keepends=True), 1):
         was = line
         for starts, why in STOPPED:
             if starts in line and not line.lstrip().startswith("--"):
                 line = line.replace(starts, f"-- {why}: {starts}")
         for verb, command in VERBS.items():
-            wanted = spell(command)
             shortcut = f'hl.dsp.global("caelestia:{verb}")'
             if shortcut in line:
-                line = line.replace(shortcut, f'hl.dsp.exec_cmd("{wanted}")')
+                line = line.replace(shortcut, f'hl.dsp.exec_cmd("{spell(command, installing)}")')
             # An earlier version wrote these by bare name, which the
             # compositor's PATH cannot find. Same keybind, spelled so it runs.
-            elif wanted != command and f'"{command}"' in line:
-                line = line.replace(f'"{command}"', f'"{wanted}"')
+            elif f'"{command}"' in line:
+                line = line.replace(f'"{command}"', f'"{spell(command, installing)}"')
         # The same for the line that starts the shell, which an earlier
         # version also wrote by bare name — and which, unlike a keybind,
         # fails at login where nobody is watching at all.
-        started = spell(STARTS_NAME)
         if started != STARTS_NAME and f'"{STARTS_NAME}"' in line:
             line = line.replace(f'"{STARTS_NAME}"', f'"{started}"')
         if line != was:
@@ -166,7 +159,7 @@ def changed(text, name=""):
     # already been commented out — a machine left half moved by an earlier
     # version has nothing else to add it.
     at = next((i for i, line in enumerate(out) if QUICKSHELL_EXEC in line), None)
-    starts = f'hl.exec_cmd("{spell(STARTS_NAME)}")'
+    starts = f'hl.exec_cmd("{started}")'
     if at is not None and not any(STARTS_NAME in line for line in out):
         indent = out[at][: len(out[at]) - len(out[at].lstrip())]
         if not out[at].endswith("\n"):
@@ -186,9 +179,19 @@ def files():
         yield path
 
 
+def sync_custom_keys():
+    # These are generated separately from the stock keybinds. Only the
+    # helper can tell if the generated Lua still matches the user's JSON.
+    helper = BIN / "caelestia-tools"
+    if not helper.is_file() or not (Path.home() / ".config/caelestia/hyprmod-overrides.lua").is_file():
+        return
+    try:
+        subprocess.run([helper, "hyprmod", "sync-binds"], check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"standalone: could not refresh custom shortcuts ({error})", file=sys.stderr)
+
+
 QUICKSHELL = "qs -c caelestia -n -d"
-DRAWING = "caelestia-bar"
-UNIT = "cae-shell.service"
 
 
 def unit_enabled():
@@ -201,12 +204,6 @@ def unit_enabled():
     """
     done = subprocess.run(["systemctl", "--user", "is-enabled", UNIT], capture_output=True, check=False)
     return done.returncode == 0
-
-
-def shell_is_drawing():
-    """Whether anything has put the bar on the screen."""
-    layers = subprocess.run(["hyprctl", "layers"], capture_output=True, text=True, check=False)
-    return DRAWING in layers.stdout
 
 
 def hand_over():
@@ -225,14 +222,12 @@ def hand_over():
             break
         time.sleep(0.25)
 
-    subprocess.run(["systemctl", "--user", "start", "cae-shell.service"], check=False)
-    for _ in range(40):
-        if shell_is_drawing():
-            print("\ncae is drawing the desktop. Quickshell is not running.")
-            return
-        time.sleep(0.25)
+    started = subprocess.run(["systemctl", "--user", "start", UNIT], check=False)
+    if started.returncode == 0 and drawing_pid(wait=True):
+        print("\ncae is drawing the desktop. Quickshell is not running.")
+        return
 
-    subprocess.run(["systemctl", "--user", "stop", "cae-shell.service"], check=False)
+    subprocess.run(["systemctl", "--user", "stop", UNIT], check=False)
     if quickshell_to_fall_back_on():
         print("\ncae did not come up — putting Quickshell back.")
         subprocess.Popen(["setsid", "-f", "caelestia", "shell", "-d"])
@@ -262,15 +257,44 @@ def quickshell_to_fall_back_on():
                for where in (config, Path("/etc/xdg")))
 
 
-def put_back():
+def can_start_quickshell(execs):
+    """Only fall back automatically to a login that can start Quickshell."""
+    try:
+        if not any(line.strip() == QUICKSHELL_EXEC for line in execs.read_text().splitlines()):
+            return False
+        if not shutil.which("caelestia") or not quickshell_to_fall_back_on():
+            return False
+        return subprocess.run(["qs", "--version"], capture_output=True, timeout=20).returncode == 0
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return False
+
+
+def put_back(automatic=False):
     """Restores the kept copies and disables the unit. Returns how many.
 
     The unit goes too, or the next session would start cae twice: once from
     systemd and once from the line just put back.
     """
+    # Check every required path before consuming even the first backup.
+    copies = {path: path.with_suffix(path.suffix + KEPT) for path in files()}
+    if automatic:
+        # A previous migration's copies may predate the user's edits.
+        for path, kept in copies.items():
+            if kept.is_symlink() or path.is_symlink() or (kept.exists() and not kept.is_file()):
+                return 0
+            if not kept.exists():
+                continue
+            try:
+                original = kept.read_bytes().decode()
+                if path.read_bytes() != changed(original, path.name)[0].encode():
+                    return 0
+            except (OSError, UnicodeError):
+                return 0
+        if not can_start_quickshell(copies[HYPR / "execs.lua"]):
+            return 0
+
     restored = 0
-    for path in files():
-        kept = path.with_suffix(path.suffix + KEPT)
+    for path, kept in copies.items():
         if not kept.is_file():
             print(f"{path.name}: no copy kept, left alone")
             continue
@@ -278,12 +302,28 @@ def put_back():
         print(f"{path.name}: put back")
         restored += 1
     subprocess.run(["systemctl", "--user", "disable", UNIT], capture_output=True, check=False)
+    sync_custom_keys()
     print(f"{UNIT}: disabled")
     if not quickshell_to_fall_back_on():
         print("\nThe files are back as they were, but there is no Quickshell left for them")
         print("to start: the QML went when cae replaced it. `cae revert` puts the machine")
         print("back on upstream caelestia, which brings its own shell.")
     return restored
+
+
+def preflight(planned):
+    backups = []
+    for path, _ in planned:
+        if not os.access(path, os.W_OK):
+            raise OSError(f"cannot write {path}")
+        kept = path.with_suffix(path.suffix + KEPT)
+        if kept.is_symlink() or (kept.exists() and not kept.is_file()):
+            raise OSError(f"cannot keep a backup at {kept}")
+        if not kept.exists():
+            if not os.access(kept.parent, os.W_OK):
+                raise OSError(f"cannot write to {kept.parent}")
+            backups.append((path, kept))
+    return backups
 
 
 def main():
@@ -299,12 +339,16 @@ def main():
         print("\nReload Hyprland, or log in again, for it to take.")
         return
 
+    if args.now and not shutil.which("hyprctl"):
+        sys.exit("standalone: --now needs hyprctl to verify the running bar. The session was left alone.")
+
     # Worked out and shown before anything is written. What the session is
     # told to start has to be installed first — see below — so this pass only
     # reads.
+    before = {path: path.read_bytes() for path in files()}
     planned, total = [], 0
-    for path in files():
-        after, notes = changed(path.read_text(), path.name)
+    for path, original in before.items():
+        after, notes = changed(original.decode(), path.name, installing=True)
         total += len(notes)
         print(f"\n{path.name}: {len(notes)} lines")
         for number, was, now in notes:
@@ -314,24 +358,26 @@ def main():
             else:
                 print(f"  {number:>4}  + {now.strip()}")
         if notes:
-            planned.append((path, after))
+            planned.append((path, after.encode()))
 
     # Switched-over files with no unit to start anything is the state an
     # earlier version could leave behind, and it is the one that costs a
-    # login: the session has been told not to start Quickshell and nothing
-    # has been put in its place. Finish it if the unit will install, and put
-    # Quickshell back if it will not — never leave it standing.
-    half_done = not total and not unit_enabled()
+    # login. Only an unchanged migration with a working fallback can safely
+    # be undone automatically.
+    enabled = unit_enabled() if not total or args.apply else False
+    half_done = not total and not enabled
     if half_done:
         print(f"\nThe files are switched over but {UNIT} is not enabled — half done.")
         print("A desktop in this state comes up empty at the next login.")
         if not args.apply:
-            print("`--apply` finishes it, or puts Quickshell back if it cannot.")
+            print("`--apply` tries to finish installing the unit.")
             return
         total = -1  # nothing in the files to change, but the unit still wants installing
 
     if not total:
         print("\nNothing left to change: the session already points at cae.")
+        if args.apply:
+            sync_custom_keys()
         if args.now:
             hand_over()
         return
@@ -346,43 +392,57 @@ def main():
     # will not build used to leave the session told not to start Quickshell
     # and nothing put in its place, which is a desktop that comes up empty at
     # the next login and says nothing about why.
+    try:
+        preflight(planned)
+    except OSError as trouble:
+        sys.exit(f"standalone: {trouble}. The session was left alone.")
+
     print("\ncae-shell.service:")
     started = subprocess.run(["bash", str(HERE / "install.sh"), "--standalone"], check=False)
     if started.returncode != 0:
         if not half_done:
             sys.exit("standalone: the unit could not be installed, so the session was left alone.\n"
                      "           Nothing needs putting back. Fix the build and run this again.")
-        # Already half moved before this run, and the shell still will not
-        # build: put Quickshell back rather than leave a desktop that comes
-        # up empty.
-        restored = put_back()
+        restored = put_back(automatic=True)
+        if not restored:
+            sys.exit("standalone: the unit could not be installed. No safe automatic rollback was available.\n"
+                     "           Login files were left alone. Fix the build and run this again.")
         sys.exit(f"standalone: the unit could not be installed, and the session was already\n"
                  f"           half moved. Quickshell starts it again ({restored} file(s) put back).\n"
                  f"           Fix the build and run this again.")
 
     written = []
     try:
+        # Building can take minutes. Recheck the whole plan before writing.
+        backups = preflight(planned)
+        for path, original in before.items():
+            if path.read_bytes() != original:
+                raise OSError(f"{path} changed during installation")
+        for path, kept in backups:
+            shutil.copy2(path, kept)
         for path, after in planned:
-            kept = path.with_suffix(path.suffix + KEPT)
-            if not kept.exists():
-                shutil.copy2(path, kept)
-            path.write_text(after)
+            # Include a write that fails after truncating its destination.
             written.append(path)
+            path.write_bytes(after)
     except OSError as trouble:
-        for path in written:
-            kept = path.with_suffix(path.suffix + KEPT)
-            if kept.is_file():
-                shutil.copy2(kept, path)
-        subprocess.run(["systemctl", "--user", "disable", UNIT], capture_output=True, check=False)
-        sys.exit(f"standalone: {trouble}\n           The session was put back as it was.")
+        failed = []
+        for path in reversed(written):
+            try:
+                path.write_bytes(before[path])
+            except OSError:
+                failed.append(str(path))
+        if failed:
+            sys.exit(f"standalone: {trouble}\n           Could not restore {', '.join(failed)}.")
+        if not enabled and can_start_quickshell(HYPR / "execs.lua"):
+            subprocess.run(["systemctl", "--user", "disable", UNIT], capture_output=True, check=False)
+        sys.exit(f"standalone: {trouble}\n           No edits from this run were kept.")
 
+    sync_custom_keys()
     if args.now:
         hand_over()
 
     if total < 0:
         print(f"\n{UNIT} installed and enabled; the files were already switched over.")
-        if args.now:
-            hand_over()
         return
 
     print(f"\nChanged {total} lines. A copy of each file is beside it as *{KEPT};")

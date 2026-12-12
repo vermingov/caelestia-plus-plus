@@ -1,10 +1,11 @@
 //! A colour as a hue, a chroma and a tone, and the sRGB value that carries
-//! them. Setting one of the three re-solves the other two, because not every
+//! them. Changing chroma can also shift the hue and tone, since not every
 //! combination exists.
 
 use super::cam16::Cam16;
-use super::colour::lstar_from_argb;
+use super::colour::{lstar_from_y, xyz_from_argb};
 use super::solver::solve_to_int;
+use super::viewing;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hct {
@@ -16,11 +17,12 @@ pub struct Hct {
 
 impl Hct {
     pub fn from_int(argb: u32) -> Hct {
-        let cam = Cam16::from_int(argb);
+        let [x, y, z] = xyz_from_argb(argb);
+        let cam = Cam16::from_xyz_in(x, y, z, viewing::standard());
         Hct {
             hue: cam.hue,
             chroma: cam.chroma,
-            tone: lstar_from_argb(argb),
+            tone: lstar_from_y(y),
             argb,
         }
     }
@@ -45,16 +47,8 @@ impl Hct {
         self.tone
     }
 
-    pub fn set_hue(&mut self, hue: f64) {
-        *self = Hct::from_int(solve_to_int(hue, self.chroma, self.tone));
-    }
-
     pub fn set_chroma(&mut self, chroma: f64) {
-        *self = Hct::from_int(solve_to_int(self.hue, chroma, self.tone));
-    }
-
-    pub fn set_tone(&mut self, tone: f64) {
-        *self = Hct::from_int(solve_to_int(self.hue, self.chroma, tone));
+        *self = Self::from_hct(self.hue, chroma, self.tone);
     }
 
     pub fn is_blue(hue: f64) -> bool {

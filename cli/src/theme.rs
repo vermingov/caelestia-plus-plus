@@ -7,164 +7,18 @@
 //!
 //! Ported from `caelestia.utils.theme`.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::config;
 use crate::hypr;
 use crate::paths::{self, atomic_write};
 use crate::proc;
 
-/// A palette as the templates see it: ordered, because the generated Hyprland
-/// and SCSS files list every colour and their order is part of the output.
-pub type Colours = Vec<(String, String)>;
+use crate::scheme::{Colours, Scheme};
 
-fn lookup<'a>(colours: &'a Colours, name: &str) -> Option<&'a str> {
-    colours.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
-}
-
-// ---- generators ----------------------------------------------------------
-
-fn gen_conf(colours: &Colours) -> String {
-    colours.iter().map(|(name, colour)| format!("${name} = {colour}\n")).collect()
-}
-
-fn gen_lua(colours: &Colours) -> String {
-    let mut lua = String::from("return {\n");
-    for (name, colour) in colours {
-        lua.push_str(&format!("  {name} = \"{colour}\",\n"));
-    }
-    lua.push('}');
-    lua
-}
-
-fn gen_scss(colours: &Colours) -> String {
-    colours.iter().map(|(name, colour)| format!("${name}: #{colour};\n")).collect()
-}
-
-/// The plain substitution: every `{{ $name }}` becomes the colour, with or
-/// without a leading `#`.
-fn gen_replace(colours: &Colours, template: &str, hash: bool) -> String {
-    let mut out = template.to_string();
-    for (name, colour) in colours {
-        let replacement = if hash { format!("#{colour}") } else { colour.clone() };
-        out = out.replace(&format!("{{{{ ${name} }}}}"), &replacement);
-    }
-    out
-}
-
-/// One colour in the four forms a template can ask for.
-struct Colour {
-    hex: String,
-    hexalpha: String,
-    rgb: String,
-    rgbalpha: String,
-}
-
-impl Colour {
-    /// Short codes are padded with `f`, so a six-digit colour reads as fully
-    /// opaque and a four-digit one still parses.
-    fn new(code: &str) -> Colour {
-        let padded: String = format!("{code:f<8}");
-        let pairs: Vec<&str> = (0..4).map(|i| &padded[i * 2..i * 2 + 2]).collect();
-        let values: Vec<u32> = pairs.iter().map(|p| u32::from_str_radix(p, 16).unwrap_or(0)).collect();
-        let join = |v: &[u32]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
-        Colour {
-            hex: pairs[..3].concat(),
-            hexalpha: pairs.concat(),
-            rgb: format!("rgb({})", join(&values[..3])),
-            rgbalpha: format!("rgba({})", join(&values)),
-        }
-    }
-
-    fn form(&self, name: &str) -> Option<&str> {
-        match name {
-            "hex" => Some(&self.hex),
-            "hexalpha" => Some(&self.hexalpha),
-            "rgb" => Some(&self.rgb),
-            "rgbalpha" => Some(&self.rgbalpha),
-            _ => None,
-        }
-    }
-}
-
-/// The richer substitution: `{{ primary.rgba }}` and `{{ mode }}`. A hole
-/// naming something that does not exist is left alone, so a template can
-/// contain literal braces without being mangled.
-fn gen_replace_dynamic(colours: &Colours, template: &str, mode: &str) -> String {
-    let dynamic: BTreeMap<&str, Colour> =
-        colours.iter().map(|(name, code)| (name.as_str(), Colour::new(code))).collect();
-
-    let mut out = String::with_capacity(template.len());
-    let bytes = template.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if !template[i..].starts_with("{{") {
-            let ch = template[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        // The body runs to the first `}}`, and may not contain `{{` or a
-        // newline — the same shape the Python regex matches.
-        let rest = &template[i + 2..];
-        let end = rest.find("}}");
-        let body = end.map(|e| &rest[..e]);
-        let valid = body.is_some_and(|b| !b.contains("{{") && !b.contains('\n'));
-        if !valid {
-            out.push_str("{{");
-            i += 2;
-            continue;
-        }
-        let (body, end) = (body.unwrap(), end.unwrap());
-        let trimmed = body.trim();
-        let filled = if trimmed == "mode" {
-            Some(mode.to_string())
-        } else {
-            let mut parts = trimmed.split('.');
-            match (parts.next(), parts.next(), parts.next()) {
-                (Some(name), Some(form), None) => {
-                    dynamic.get(name).and_then(|c| c.form(form)).map(str::to_string)
-                }
-                _ => None,
-            }
-        };
-        match filled {
-            Some(value) => out.push_str(&value),
-            None => out.push_str(&template[i..i + 2 + end + 2]),
-        }
-        i += 2 + end + 2;
-    }
-    out
-}
-
-/// A colour as an OSC escape, e.g. `ffffff, 11` becomes `]11;rgb:ff/ff/ff`.
-fn hex_to_ansi(colour: &str, fields: &[u32]) -> String {
-    let parts: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
-    format!("\x1b]{};rgb:{}/{}/{}\x1b\\", parts.join(";"), &colour[0..2], &colour[2..4], &colour[4..6])
-}
-
-/// The escape sequence that repaints every open terminal: foreground,
-/// background, cursor, selection, then the sixteen palette slots.
-fn gen_sequences(colours: &Colours) -> String {
-    let mut out = String::new();
-    let mut push = |name: &str, fields: &[u32]| {
-        if let Some(colour) = lookup(colours, name) {
-            out.push_str(&hex_to_ansi(colour, fields));
-        }
-    };
-    push("onSurface", &[10]);
-    push("surface", &[11]);
-    push("secondary", &[12]);
-    push("secondary", &[17]);
-    for i in 0..16u32 {
-        push(&format!("term{i}"), &[4, i]);
-    }
-    push("primary", &[4, 16]);
-    push("secondary", &[4, 17]);
-    push("tertiary", &[4, 18]);
-    out
-}
+mod render;
+use render::{gen_conf, gen_lua, gen_replace, gen_replace_dynamic, gen_scss, gen_sequences, lookup};
 
 // ---- appliers ------------------------------------------------------------
 
@@ -423,7 +277,7 @@ fn sync_papirus_colours(hex: &str) {
     let (r, g, b) = (channel(0), channel(1), channel(2));
     let brightness = r.max(g).max(b);
     let min = r.min(g).min(b);
-    let saturation = if brightness == 0 { 0 } else { (brightness - min) * 100 / brightness };
+    let saturation = ((brightness - min) * 100).checked_div(brightness).unwrap_or(0);
 
     let colour = if saturation < 20 {
         if brightness < 85 {
@@ -444,8 +298,8 @@ fn sync_papirus_colours(hex: &str) {
 
 fn hue_colour(r: u32, g: u32, b: u32, brightness: u32, pale: bool) -> &'static str {
     if b > r && b > g {
-        let r_ratio = if b > 0 { r * 100 / b } else { 0 };
-        let g_ratio = if b > 0 { g * 100 / b } else { 0 };
+        let r_ratio = r * 100 / b;
+        let g_ratio = g * 100 / b;
         let rg_diff = r.abs_diff(g);
         if r_ratio > 70 && g_ratio > 70 {
             // Both channels high against blue: a light blue, and which way it
@@ -466,7 +320,7 @@ fn hue_colour(r: u32, g: u32, b: u32, brightness: u32, pale: bool) -> &'static s
         }
     } else if r > g && r > b {
         if g > b + 30 {
-            let rg_ratio = if r > 0 { g * 100 / r } else { 0 };
+            let rg_ratio = g * 100 / r;
             if pale {
                 if rg_ratio > 70 && brightness < 220 {
                     "palebrown"
@@ -478,9 +332,7 @@ fn hue_colour(r: u32, g: u32, b: u32, brightness: u32, pale: bool) -> &'static s
             } else {
                 "orange"
             }
-        } else if b > g + 20 {
-            "pink"
-        } else if pale {
+        } else if b > g + 20 || pale {
             "pink"
         } else {
             "red"
@@ -498,23 +350,24 @@ fn hue_colour(r: u32, g: u32, b: u32, brightness: u32, pale: bool) -> &'static s
 
 // ---- the whole pass ------------------------------------------------------
 
-/// Writes every enabled theme file. Held under a lock, because two scheme
-/// changes racing would interleave their writes across applications.
-pub fn apply_colours(colours: &Colours, mode: &str) {
-    let lock_path = paths::caelestia_state_dir().join("theme.lock");
-    let _ = std::fs::create_dir_all(paths::caelestia_state_dir());
-    let Some(_lock) = Lock::take(&lock_path) else { return };
+/// Serialize the read, state change and synchronous writers as one operation.
+/// A hook can invoke the CLI itself, so run it after releasing the lock.
+pub fn change(select: impl FnOnce() -> Result<Scheme, String>) -> Result<Scheme, String> {
+    let lock = crate::scheme::lock(&paths::caelestia_state_dir())?;
+    let scheme = select()?;
+    let hook = apply_colours(&scheme.colours, &scheme.mode);
+    drop(lock);
+    if let Some(hook) = hook {
+        run_post_hook(&hook, &scheme, None);
+    }
+    Ok(scheme)
+}
 
+fn apply_colours(colours: &Colours, mode: &str) -> Option<String> {
     let config = config::user_config();
-    let theme = config.get("theme").cloned();
-    let enabled = |key: &str| theme.as_ref().map_or(true, |t| t.bool_field(key, true));
-    let string = |key: &str| {
-        theme
-            .as_ref()
-            .and_then(|t| t.str_field(key))
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-    };
+    let theme = config.get("theme");
+    let enabled = |key: &str| theme.is_none_or(|t| t.bool_field(key, true));
+    let string = |key: &str| theme.and_then(|t| t.str_field(key)).filter(|v| !v.is_empty());
 
     if enabled("enableTerm") {
         apply_terms(&gen_sequences(colours));
@@ -546,10 +399,10 @@ pub fn apply_colours(colours: &Colours, mode: &str) {
     }
     let icon_theme = string(&format!("iconTheme{}", capitalise(mode))).or_else(|| string("iconTheme"));
     if enabled("enableGtk") {
-        apply_gtk(colours, mode, icon_theme.as_deref());
+        apply_gtk(colours, mode, icon_theme);
     }
     if enabled("enableQt") {
-        apply_qt(colours, mode, icon_theme.as_deref());
+        apply_qt(colours, mode, icon_theme);
     }
     if enabled("enableWarp") {
         apply_warp(colours, mode);
@@ -565,67 +418,36 @@ pub fn apply_colours(colours: &Colours, mode: &str) {
     }
     apply_user_templates(colours, mode);
 
-    if let Some(hook) = string("postHook") {
-        run_post_hook(&hook, colours);
+    string("postHook").map(str::to_owned)
+}
+
+/// A hook can trigger the other kind of change. Only suppress a hook
+/// already running in this chain of CLI invocations.
+fn hook_command(wallpaper: bool) -> Option<Command> {
+    let guard = if wallpaper { "CAELESTIA_WALLPAPER_HOOK" } else { "CAELESTIA_THEME_HOOK" };
+    if std::env::var_os(guard).is_some() {
+        return None;
     }
+    let mut command = Command::new("sh");
+    command.env(guard, "1");
+    Some(command)
 }
 
-/// An exclusive lock that is dropped, and deleted, when the pass ends.
-struct Lock {
-    file: std::fs::File,
-    path: PathBuf,
-}
-
-impl Lock {
-    fn take(path: &Path) -> Option<Lock> {
-        let file = std::fs::File::create(path).ok()?;
-        // SAFETY: the descriptor is open and owned by `file`.
-        let locked = unsafe { flock(as_raw_fd(&file), LOCK_EX | LOCK_NB) } == 0;
-        locked.then(|| Lock { file, path: path.to_path_buf() })
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        // SAFETY: as above; the lock is released before the file closes.
-        unsafe { flock(as_raw_fd(&self.file), LOCK_UN) };
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn as_raw_fd(file: &std::fs::File) -> i32 {
-    use std::os::fd::AsRawFd;
-    file.as_raw_fd()
-}
-
-const LOCK_EX: i32 = 2;
-const LOCK_NB: i32 = 4;
-const LOCK_UN: i32 = 8;
-
-unsafe extern "C" {
-    fn flock(fd: i32, operation: i32) -> i32;
-}
-
-fn run_post_hook(hook: &str, colours: &Colours) {
-    use std::process::Command;
-
-    let Some(current) = crate::scheme::current() else { return };
-    let mut json = String::from("{");
-    for (i, (name, colour)) in colours.iter().enumerate() {
-        if i > 0 {
-            json.push(',');
-        }
-        json.push_str(&format!("\"{name}\": \"{colour}\""));
-    }
-    json.push('}');
-
-    let _ = Command::new("sh")
+pub fn run_post_hook(hook: &str, current: &Scheme, wallpaper: Option<(&Path, &Path)>) {
+    let Some(mut command) = hook_command(wallpaper.is_some()) else { return };
+    let separator = if let Some((wall, thumbnail)) = wallpaper {
+        command.env("WALLPAPER_PATH", wall).env("THUMBNAIL_PATH", thumbnail);
+        ", "
+    } else {
+        ","
+    };
+    let _ = command
         .args(["-c", hook])
         .env("SCHEME_NAME", &current.name)
         .env("SCHEME_FLAVOUR", &current.flavour)
         .env("SCHEME_MODE", &current.mode)
         .env("SCHEME_VARIANT", &current.variant)
-        .env("SCHEME_COLOURS", json)
+        .env("SCHEME_COLOURS", crate::scheme::dump_object(&current.colours, separator))
         .stderr(std::process::Stdio::null())
         .status();
 }
@@ -634,68 +456,19 @@ fn run_post_hook(hook: &str, colours: &Colours) {
 mod tests {
     use super::*;
 
-    fn palette() -> Colours {
-        vec![
-            ("primary".to_string(), "aabbcc".to_string()),
-            ("surface".to_string(), "112233".to_string()),
-        ]
-    }
-
     #[test]
-    fn the_three_flat_formats_list_every_colour() {
-        let colours = palette();
-        assert_eq!(gen_conf(&colours), "$primary = aabbcc\n$surface = 112233\n");
-        assert_eq!(gen_scss(&colours), "$primary: #aabbcc;\n$surface: #112233;\n");
-        assert_eq!(gen_lua(&colours), "return {\n  primary = \"aabbcc\",\n  surface = \"112233\",\n}");
-    }
+    fn hooks_only_guard_their_own_kind() {
+        use std::ffi::OsStr;
 
-    #[test]
-    fn replacement_honours_the_hash_flag() {
-        let colours = palette();
-        assert_eq!(gen_replace(&colours, "a {{ $primary }} b", false), "a aabbcc b");
-        assert_eq!(gen_replace(&colours, "a {{ $primary }} b", true), "a #aabbcc b");
-        assert_eq!(gen_replace(&colours, "{{ $missing }}", true), "{{ $missing }}");
-    }
-
-    #[test]
-    fn dynamic_replacement_covers_every_form() {
-        let colours = palette();
-        let filled = gen_replace_dynamic(
-            &colours,
-            "{{ primary.hex }} {{ primary.hexalpha }} {{ primary.rgb }} {{ primary.rgbalpha }} {{ mode }}",
-            "dark",
-        );
-        assert_eq!(filled, "aabbcc aabbccff rgb(170,187,204) rgba(170,187,204,255) dark");
-    }
-
-    #[test]
-    fn a_hole_naming_nothing_is_left_alone() {
-        let colours = palette();
-        for template in ["{{ nope.hex }}", "{{ primary.nope }}", "{{ primary }}", "{{ a.b.c }}", "{{ unclosed"] {
-            assert_eq!(gen_replace_dynamic(&colours, template, "dark"), template, "{template}");
+        for (wallpaper, guard) in [(true, "CAELESTIA_WALLPAPER_HOOK"), (false, "CAELESTIA_THEME_HOOK")] {
+            let command = hook_command(wallpaper);
+            if std::env::var_os(guard).is_some() {
+                assert!(command.is_none());
+            } else {
+                let command = command.unwrap();
+                assert!(command.get_envs().eq([(OsStr::new(guard), Some(OsStr::new("1")))]));
+            }
         }
-    }
-
-    #[test]
-    fn a_hole_spanning_a_newline_is_not_a_hole() {
-        let colours = palette();
-        let template = "{{ primary.\nhex }}";
-        assert_eq!(gen_replace_dynamic(&colours, template, "dark"), template);
-    }
-
-    #[test]
-    fn sequences_carry_the_sixteen_terminal_slots() {
-        let mut colours = palette();
-        colours.push(("onSurface".to_string(), "ffffff".to_string()));
-        colours.push(("secondary".to_string(), "00ff00".to_string()));
-        colours.push(("tertiary".to_string(), "0000ff".to_string()));
-        for i in 0..16 {
-            colours.push((format!("term{i}"), format!("{:02x}0000", i * 16)));
-        }
-        let sequences = gen_sequences(&colours);
-        assert!(sequences.contains("\x1b]11;rgb:11/22/33\x1b\\"), "background");
-        assert!(sequences.contains("\x1b]4;15;rgb:f0/00/00\x1b\\"), "bright white slot");
-        assert_eq!(sequences.matches("\x1b]").count(), 23);
     }
 
     #[test]
@@ -705,75 +478,5 @@ mod tests {
         assert_eq!(hue_colour(0x22, 0xcc, 0x11, 0xcc, false), "green");
         assert_eq!(hue_colour(0xcc, 0xaa, 0x11, 0xcc, false), "orange");
         assert_eq!(hue_colour(0x11, 0x11, 0x11, 0x11, false), "grey");
-    }
-
-    fn digest(text: &str) -> String {
-        let mut hasher = crate::sha256::Sha256::new();
-        hasher.update(text.as_bytes());
-        crate::sha256::hex(&hasher.finish())
-    }
-
-    /// Every template the CLI ships, rendered three ways against four real
-    /// palettes, against what the Python produces for the same inputs.
-    #[test]
-    fn templates_render_exactly_as_python_renders_them() {
-        use redcommon::json::Json;
-
-        let vectors = redcommon::json::parse(include_str!("../tests/theme-vectors.json"))
-            .expect("reference vectors are readable");
-        let probe = vectors.str_field("probe").expect("probe template");
-        let Some(Json::Arr(entries)) = vectors.get("palettes") else { panic!("no palettes") };
-
-        let Some(templates_dir) = paths::templates_dir() else {
-            eprintln!("no caelestia package installed; skipping");
-            return;
-        };
-
-        let mut checked = 0usize;
-        for entry in entries {
-            let label = entry.str_field("label").expect("label");
-            let mode = entry.str_field("mode").expect("mode");
-            let Some(Json::Arr(pairs)) = entry.get("colours") else { panic!("no colours") };
-            let colours: Colours = pairs
-                .iter()
-                .map(|pair| {
-                    let Json::Arr(pair) = pair else { panic!("pairs") };
-                    match (&pair[0], &pair[1]) {
-                        (Json::Str(k), Json::Str(v)) => (k.clone(), v.clone()),
-                        _ => panic!("pairs are strings"),
-                    }
-                })
-                .collect();
-
-            assert_eq!(digest(&gen_conf(&colours)), entry.str_field("conf").unwrap(), "{label}: conf");
-            assert_eq!(digest(&gen_lua(&colours)), entry.str_field("lua").unwrap(), "{label}: lua");
-            assert_eq!(digest(&gen_scss(&colours)), entry.str_field("scss").unwrap(), "{label}: scss");
-            assert_eq!(gen_sequences(&colours), entry.str_field("sequences").unwrap(), "{label}: sequences");
-            assert_eq!(
-                gen_replace_dynamic(&colours, probe, mode),
-                entry.str_field("probe").unwrap(),
-                "{label}: the awkward-cases probe"
-            );
-            checked += 5;
-
-            let Some(Json::Obj(templates)) = entry.get("templates") else { panic!("no templates") };
-            for (name, expected) in templates {
-                let source = std::fs::read_to_string(templates_dir.join(name))
-                    .unwrap_or_else(|e| panic!("{name}: {e}"));
-                for (how, ours) in [
-                    ("plain", gen_replace(&colours, &source, false)),
-                    ("hash", gen_replace(&colours, &source, true)),
-                    ("dynamic", gen_replace_dynamic(&colours, &source, mode)),
-                ] {
-                    assert_eq!(
-                        digest(&ours),
-                        expected.str_field(how).unwrap(),
-                        "{label}: {name} rendered {how}"
-                    );
-                    checked += 1;
-                }
-            }
-        }
-        assert!(checked >= 200, "only {checked} renders checked");
     }
 }

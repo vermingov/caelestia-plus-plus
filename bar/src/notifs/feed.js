@@ -1,11 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { useListen } from "../listen.js";
 import { onMounted, ref, shallowRef } from "vue";
 
 /**
  * What the server knows, kept current.
  *
- * The server pushes the whole feed on every change, so there is nothing to
+ * The server pushes this surface's list on every change, so there is nothing to
  * merge and nothing to get out of step: whatever arrived last is the truth.
  * The opening snapshot only fills in until the first push, and must not
  * overwrite one that has already landed.
@@ -23,6 +23,7 @@ export function useFeed() {
     // opened here or on another screen.
     const output = ref("");
 
+    const listen = useListen();
     onMounted(async () => {
         let pushed = false;
         await listen("notifs", event => {
@@ -37,7 +38,7 @@ export function useFeed() {
         const snapshot = await invoke("notifs");
         if (!pushed) feed.value = snapshot;
         invoke("notifs_log", {
-            message: `ready on ${output.value || "an unnamed output"}, ${snapshot.list.length} in the list, ${window.innerWidth}x${window.innerHeight}`
+            message: `ready on ${output.value || "an unnamed output"}, ${feed.value.list.length} on this surface, ${window.innerWidth}x${window.innerHeight}`
         });
     });
 

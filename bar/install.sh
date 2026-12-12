@@ -50,7 +50,6 @@ stop_running() {
     # By the command line the bar starts it with, old form and new: a bare
     # `pkill -x pw-record` also ends whatever else is being recorded.
     pkill -f '^pw-record --raw .*--channels=1 --format=f32 --latency=20ms -$' 2>/dev/null || true
-    rm -f "${XDG_RUNTIME_DIR:-/tmp}/caelestia-launcher.sock"
 }
 
 if [[ ${1:-} == --uninstall ]]; then
@@ -77,12 +76,13 @@ else
 fi
 
 echo ">> Building the bar"
-cargo build --release --manifest-path "$here/src-tauri/Cargo.toml" "${features[@]}"
+target_dir=${CARGO_TARGET_DIR:-$here/src-tauri/target}
+cargo build --release --manifest-path "$here/src-tauri/Cargo.toml" --target-dir "$target_dir" "${features[@]}"
 
 mkdir -p "$(dirname "$target")"
-install -m755 "$here/src-tauri/target/release/caelestia-bar" "$target.new"
+install -m755 "$target_dir/release/caelestia-bar" "$target.new"
 mv -f "$target.new" "$target"
-install -m755 "$here/src-tauri/target/release/caelestia-launcher" "$client.new"
+install -m755 "$target_dir/release/caelestia-launcher" "$client.new"
 mv -f "$client.new" "$client"
 
 # Stopped only once the new binary is where the old one was. The shell

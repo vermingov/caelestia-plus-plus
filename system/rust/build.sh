@@ -29,11 +29,14 @@ run_cargo() {
 }
 
 echo ">> Building $pkg (Rust)" >&2
+# Cargo runs in the workspace, even when called from a different directory.
+target_dir=${CARGO_TARGET_DIR:-$here/target}
+[[ $target_dir = /* ]] || target_dir="$here/$target_dir"
+args=(build --release --target-dir "$target_dir" -p "$pkg")
 # Offline first: a machine with the toolchain but no network still builds,
 # and neither daemon has a dependency to fetch anyway.
-run_cargo build --release --offline -p "$pkg" >&2 \
-    || run_cargo build --release -p "$pkg" >&2
+run_cargo "${args[@]}" --offline >&2 || run_cargo "${args[@]}" >&2
 
-binary="$here/target/release/$pkg"
+binary="$target_dir/release/$pkg"
 [[ -x $binary ]] || { echo "$pkg did not build" >&2; exit 1; }
 echo "$binary"
