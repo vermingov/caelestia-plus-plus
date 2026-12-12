@@ -66,7 +66,7 @@ impl Column {
 
         let height = toast.height.value();
         let natural = toast.natural.get().max(1.);
-        let aside = toast.aside.value() * ASIDE * if toast.leftwards { -1. } else { 1. };
+        let aside = toast.aside.value() * crate::ease::travel(ASIDE) * if toast.leftwards { -1. } else { 1. };
         let measure = toast.natural.clone();
 
         let (holding, letting_go) = (self.feeds.server.clone(), self.feeds.server.clone());

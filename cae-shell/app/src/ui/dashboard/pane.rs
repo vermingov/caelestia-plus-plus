@@ -30,7 +30,7 @@ const TAB_MARKER: Size<Pixels> = Size { width: px(156.), height: px(34.) };
 
 const ENTER: Duration = Duration::from_millis(260);
 const LEAVE: Duration = Duration::from_millis(170);
-const SLIDE: Duration = Duration::from_millis(220);
+const SLIDE: Duration = Duration::from_millis(180);
 /// Crossing from the edge of the screen onto the pane takes the pointer off
 /// both for a moment, and that must not count as leaving.
 const GRACE: Duration = Duration::from_millis(260);
@@ -220,7 +220,7 @@ impl Render for Pane {
                         left={tab_width * (marker + 0.5) - TAB_MARKER.width / 2.}
                         w={TAB_MARKER.width}
                         h={TAB_MARKER.height}
-                        bg={theme::glass_tile()}
+                        bg={theme::accent_tint(0.14)}
                     />
                 })}
                 {for (index, tab) in self.tabs.iter().copied().enumerate() {
@@ -230,7 +230,7 @@ impl Render for Pane {
                         w={tab_width}
                         text_size={px(13.5)}
                         font_weight={FontWeight::MEDIUM}
-                        text_color={if tab == self.tab { theme::accent() } else { theme::text_dim() }}
+                        text_color={if tab == self.tab { theme::accent_ink() } else { theme::text_dim() }}
                         when={(tab != self.tab, |tab| tab.hover(|style| style.text_color(theme::text())))}
                         onClick={cx.listener(move |pane, _, _, cx| pane.turn_to(tab, cx))}
                     >
@@ -270,7 +270,8 @@ impl Render for Pane {
                         // appearing and fading up: the height is the
                         // animation, and what is inside keeps its own so the
                         // contents are uncovered rather than squashed.
-                        h={px(1.) + HEIGHT * shown}
+                        h={px(1.) + HEIGHT * if crate::ease::reduced() { 1. } else { shown }}
+                        opacity={if crate::ease::reduced() { shown } else { 1. }}
                         // Square where it meets the bar, round where it ends:
                         // one shape continuing out of another, rather than a
                         // second shape parked under the first.

@@ -48,7 +48,20 @@ fn picture(entry: &Entry) -> impl IntoElement + use<> {
         }
         .into_any_element();
     }
-    glyph("apps", px(26.)).text_color(theme::text_dim()).into_any_element()
+    // Give applications without a desktop icon a recognisable initial.
+    if entry.trailing == "Application" && let Some(initial) = entry.name.chars().find(|c| c.is_alphanumeric()) {
+        return rsx! {
+            <div
+                class="flex flex-none items-center justify-center size-[26px]"
+                rounded={px(8.)}
+                bg={theme::accent_tint(0.13)}
+                text_color={theme::accent_ink()}
+                text_size={px(14.)}
+                font_weight={FontWeight::SEMIBOLD}
+            >{initial.to_string()}</div>
+        }.into_any_element();
+    }
+    glyph("apps", px(24.)).text_color(theme::text_dim()).into_any_element()
 }
 
 /// The heart on a favourite, the tick on whatever is already in use.
@@ -58,14 +71,14 @@ fn mark(entry: &Entry) -> Option<impl IntoElement + use<>> {
         (true, "Application") => "favorite",
         (true, _) => "check",
     };
-    Some(glyph(symbol, px(16.)).text_color(theme::accent()))
+    Some(glyph(symbol, px(16.)).text_color(theme::accent_ink()))
 }
 
 pub fn row(entry: &Entry, selected: bool) -> Div {
     let failed = entry.marked && entry.trailing == "Calculator";
     let danger = entry.trailing == "Dangerous";
     rsx! {
-        <div class="relative flex flex-none items-center gap-[14px] px-[16px] cursor-pointer" h={ROW}>
+        <div class="relative flex flex-none items-center gap-[13px] px-[18px] cursor-pointer" h={ROW}>
             {picture(entry)}
             <div class="flex flex-col flex-1 min-w-[0px] justify-center gap-[2px]">
                 <div
@@ -87,7 +100,7 @@ pub fn row(entry: &Entry, selected: bool) -> Div {
                     {SharedString::from(entry.trailing.clone())}
                 </div>
             })}
-            {...selected.then(|| glyph("keyboard_return", px(18.)).text_color(theme::accent()))}
+            {...selected.then(|| glyph("keyboard_return", px(18.)).text_color(theme::accent_ink()))}
         </div>
     }
 }
@@ -143,21 +156,6 @@ pub fn tile(entry: &Entry, width: Pixels, current: bool) -> Div {
                     {glyph("check", px(15.))}
                 </div>
             })}
-        </div>
-    }
-}
-
-/// A key, named in the footer and the hint.
-pub fn key(name: &'static str) -> impl IntoElement {
-    rsx! {
-        <div
-            class="flex flex-none items-center justify-center min-w-[20px] h-[20px] px-[5px]"
-            rounded={px(6.)}
-            bg={theme::glass_tile()}
-            text_size={px(11.)}
-            text_color={theme::text_dim()}
-        >
-            {name}
         </div>
     }
 }

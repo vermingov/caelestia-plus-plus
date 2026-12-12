@@ -107,6 +107,13 @@ pub fn accent() -> Hsla {
     coloured("primary", 0xff5449ff)
 }
 
+/// A scheme can choose a deep primary for filled controls. On a dark
+/// translucent panel, use a lighter shade of that hue for small symbols.
+pub fn accent_ink() -> Hsla {
+    let colour = accent();
+    Hsla { l: colour.l.max(0.78), ..colour }
+}
+
 /// Amber, and not the scheme's: a warning that turned the scheme's own
 /// colour would stop reading as a warning on half of them.
 pub fn warn() -> Hsla {

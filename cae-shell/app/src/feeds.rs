@@ -235,9 +235,13 @@ impl Feeds {
         pump(cx, &feeds.services, move |tx| sample_services(tx, watcher, asked));
         // A single subscription keeps already-open panels in sync, including
         // those with no other reason to listen to bar preferences.
-        crate::theme::set_glass(feeds.settings.read(cx).value.layout.glass);
+        let layout = &feeds.settings.read(cx).value.layout;
+        crate::theme::set_glass(layout.glass);
+        crate::ease::set_reduced(layout.reduce_motion);
         cx.observe(&feeds.settings, |settings, cx| {
-            if crate::theme::set_glass(settings.read(cx).value.layout.glass) {
+            let layout = &settings.read(cx).value.layout;
+            let changed = crate::ease::set_reduced(layout.reduce_motion);
+            if crate::theme::set_glass(layout.glass) || changed {
                 cx.refresh_windows();
             }
         }).detach();

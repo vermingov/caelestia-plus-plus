@@ -463,7 +463,7 @@ impl Render for Panel {
                 // finished arriving.
                 (ease::cubic_bezier(0., 0., 0.58, 1.)((progress / 0.7).min(1.)), ease::settle()(progress))
             };
-            panel.opacity(shown).mt(TRAVEL * travelled)
+            panel.opacity(shown).mt(TRAVEL * if ease::reduced() { 1. } else { travelled })
         });
 
         rsx! {

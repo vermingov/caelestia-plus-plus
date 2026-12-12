@@ -153,6 +153,11 @@ time. Each panel has a translucent graphite tint. With compositor blur
 enabled, Hyprland softens the desktop behind it, including animated
 wallpapers such as the helix. The shell needs no copy of the wallpaper.
 
+Turn on **Reduce motion** in **Appearance** to keep short fades while
+panels, switches and workspace indicators move directly to their new
+positions. This preference only applies to the shell. To position the
+desktop clock, pick a spot on the nine-point grid in Settings.
+
 On a stock Hyprland setup, `cae` offers to update the shell blur rules.
 Run `cae migrate` to apply the change later. From this directory,
 `python3 glass_rules.py --undo` restores the saved rules if they have

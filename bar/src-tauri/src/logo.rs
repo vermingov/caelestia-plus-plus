@@ -108,6 +108,8 @@ pub struct Layout {
     /// Native surfaces share the bar's existing configuration watch.
     #[serde(skip)]
     pub glass: Glass,
+    #[serde(skip)]
+    pub reduce_motion: bool,
     pub status: Status,
     pub stats: Stats,
 }
@@ -299,6 +301,7 @@ pub fn layout() -> Layout {
     Layout {
         entries,
         glass: glass(&config),
+        reduce_motion: config.pointer("/appearance/reduceMotion").and_then(serde_json::Value::as_bool).unwrap_or(false),
         stats,
         status: Status {
             show_network: flag("showNetwork", fallback.show_network),

@@ -250,6 +250,7 @@ pub const LOOK: &[Section] = &[
                 ("Balanced", Pick::Word("balanced")),
                 ("Dense", Pick::Word("dense")),
             ]).needs(shell("appearance.transparency.enabled"), true),
+            switch("Reduce motion", shell("appearance.reduceMotion"), false).noted("Limit movement in panels and controls"),
         ],
     },
     Section {

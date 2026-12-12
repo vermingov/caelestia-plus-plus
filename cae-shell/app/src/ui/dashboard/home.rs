@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use cae_core::{machine, weather};
-use gpui::{AnyElement, AppContext, Context, FontWeight, IntoElement, ObjectFit, Render, ScrollWheelEvent, Window, div, img, prelude::*, px, relative};
+use gpui::{App, Bounds, PathBuilder, Pixels, canvas, linear_color_stop, linear_gradient, point, AnyElement, AppContext, Context, FontWeight, IntoElement, ObjectFit, Render, ScrollWheelEvent, Window, div, img, prelude::*, px, relative};
 
 use super::pane::Reach;
 use crate::ui::glyph::glyph;
@@ -35,13 +35,16 @@ fn said(uptime: Duration) -> String {
 
 impl Home {
     pub fn new(reach: &Reach, cx: &mut Context<Self>) -> Home {
-        crate::ui::redraw_on(cx, &reach.feeds.system);
+        // A microphone or network change cannot alter this page.
+        crate::ui::redraw_when(cx, &reach.feeds.system, |feed| {
+            (feed.value.cpu.round() as i64, feed.value.memory.round() as i64)
+        });
         crate::ui::redraw_on(cx, &reach.feeds.media);
         crate::ui::redraw_on(cx, &reach.forecast);
         reach.forecast.update(cx, |forecast, cx| forecast.refresh(cx));
 
         // The minute turns while it is open.
-        cx.spawn(async move |home, cx| {
+        let minute = cx.spawn(async move |home, cx| {
             loop {
                 cx.background_executor().timer(clock::until_next_minute()).await;
                 if home.update(cx, |home: &mut Home, cx| {
@@ -51,8 +54,8 @@ impl Home {
                     break;
                 }
             }
-        })
-        .detach();
+        });
+        cx.on_release(move |_, _| drop(minute)).detach();
 
         cx.spawn(async move |home, cx| {
             let disk = cx.background_spawn(async { machine::disks().first().map_or(0., machine::Disk::percent) }).await;
@@ -76,22 +79,31 @@ impl Home {
     fn now(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (hour, minute, half) = clock::hour_and_minute(self.reach.units.twelve_hour);
         let forecast = self.reach.forecast.read(cx).weather.as_ref();
+        // Without a forecast, use the local clock for the illustration.
+        let day = forecast.map_or_else(|| {
+            let (hour, _, _) = clock::hour_and_minute(false);
+            (6..18).contains(&hour.parse::<u8>().unwrap_or_default())
+        }, |weather| weather.now.daylight);
         let sky = forecast.map(|weather| {
             let now = &weather.now;
             rsx! {
-                <div class="flex flex-col gap-[6px]">
-                    <div class="flex items-center gap-[12px]">
-                        <div text_color={theme::accent()}>{glyph(weather::symbol(now.code, now.daylight), px(36.))}</div>
-                        <div text_size={px(32.)} font_weight={FontWeight::MEDIUM} font_features={theme::tabular()}>
+                <div class="flex flex-col gap-[10px]">
+                    <div class="flex items-center gap-[10px]">
+                        {glyph(weather::symbol(now.code, now.daylight), px(29.)).text_color(theme::accent_ink())}
+                        <div text_size={px(30.)} font_weight={FontWeight::MEDIUM} font_features={theme::tabular()}>
                             {self.reach.units.degrees(now.celsius)}
                         </div>
                     </div>
-                    <div text_size={px(14.)}>{weather::condition(now.code)}</div>
-                    <div class="truncate" text_size={px(13.)} text_color={theme::text_dim()}>{weather.place.city.clone()}</div>
+                    <div class="flex flex-col gap-[3px]">
+                        <div text_size={px(14.)} font_weight={FontWeight::MEDIUM}>{weather::condition(now.code)}</div>
+                        {...(!weather.place.city.is_empty()).then(|| rsx! {
+                            <div class="truncate" text_size={px(13.)} text_color={theme::text_dim()}>{weather.place.city.clone()}</div>
+                        })}
+                    </div>
                     {...weather.days.first().map(|day| rsx! {
-                        <div class="flex items-center gap-[16px] pt-[6px]" text_size={px(13.)} text_color={theme::text_dim()} font_features={theme::tabular()}>
-                            {format!("High {}", self.reach.units.degrees(day.high))}
-                            {format!("Low {}", self.reach.units.degrees(day.low))}
+                        <div class="flex items-center gap-[14px]" text_size={px(12.5)} text_color={theme::text_dim()} font_features={theme::tabular()}>
+                            <div class="flex items-center gap-[3px]">{glyph("arrow_upward", px(14.))}{self.reach.units.degrees(day.high)}</div>
+                            <div class="flex items-center gap-[3px]">{glyph("arrow_downward", px(14.))}{self.reach.units.degrees(day.low)}</div>
                         </div>
                     })}
                 </div>
@@ -99,11 +111,12 @@ impl Home {
         });
 
         rsx! {
-            <div class="flex flex-col flex-none justify-between w-[244px] h-full px-[24px] py-[36px]" rounded_bl={theme::RADIUS} bg={theme::glass_well()}>
+            <div class="relative flex flex-col flex-none justify-between w-[244px] h-full px-[24px] py-[30px]" rounded_bl={theme::RADIUS} bg={theme::glass_well()}>
+                {horizon(day)}
                 <div class="flex flex-col gap-[4px]">
                     <div class="flex items-baseline" text_size={px(if half.is_empty() { 62. } else { 51. })} line_height={px(68.)} font_weight={FontWeight::MEDIUM} font_features={theme::tabular()}>
                         {hour}
-                        <div text_color={theme::accent()}>{":"}</div>
+                        <div text_color={theme::accent_ink()}>{":"}</div>
                         {minute}
                         {...(!half.is_empty()).then(|| rsx! {
                             <div class="pl-[6px]" text_size={px(16.)} font_weight={FontWeight::MEDIUM} text_color={theme::text_dim()}>{half}</div>
@@ -112,6 +125,11 @@ impl Home {
                     <div text_size={px(13.5)} text_color={theme::text_dim()}>{clock::long_date()}</div>
                 </div>
                 {...sky}
+                {...forecast.is_none().then(|| rsx! {
+                    <div class="flex items-center gap-[8px]" text_size={px(13.)} text_color={theme::text_dim()}>
+                        {glyph("cloud_off", px(18.))}{"No forecast available"}
+                    </div>
+                })}
             </div>
         }
     }
@@ -137,7 +155,7 @@ impl Home {
                 rsx! {
                     <div
                         class="flex flex-none items-center justify-center size-[40px]"
-                        rounded={px(12.)}
+                        rounded={px(20.)}
                         text_size={px(13.5)}
                         font_features={theme::tabular()}
                         text_color={if is_today { theme::on_accent() } else if weekend { theme::text_dim() } else { theme::text() }}
@@ -213,7 +231,7 @@ impl Home {
                     Some(face) => rsx! { <img src={face.clone()} class="flex-none size-[52px]" rounded={px(26.)} object_fit={ObjectFit::Cover} /> }
                         .into_any_element(),
                     None => rsx! {
-                        <div class="flex flex-none items-center justify-center size-[52px] rounded-full" bg={theme::glass_tile()} text_color={theme::text_dim()}>
+                        <div class="flex flex-none items-center justify-center size-[52px] rounded-full" bg={theme::accent_tint(0.13)} text_color={theme::accent_ink()}>
                             {glyph("person", px(26.))}
                         </div>
                     }
@@ -238,8 +256,8 @@ impl Home {
                         <div text_color={theme::text_dim()}>{glyph(symbol, px(18.))}</div>
                         {name}
                     </div>
-                    <div class="flex-1 h-[5px] rounded-full overflow-hidden" bg={theme::white(0.09)}>
-                        <div class="h-full rounded-full" w={relative((percent / 100.).clamp(0., 1.) as f32)} bg={theme::accent()} />
+                    <div class="flex-1 h-[6px] rounded-full overflow-hidden" bg={theme::white(0.10)}>
+                        <div class="h-full rounded-full" w={relative((percent.round() / 100.).clamp(0., 1.) as f32)} bg={theme::accent()} />
                     </div>
                     <div class="flex-none w-[40px] text-right" font_features={theme::tabular()} font_weight={FontWeight::MEDIUM}>
                         {format!("{}%", percent.round() as i64)}
@@ -267,11 +285,11 @@ impl Home {
             rsx! {
                 <div
                     id={id}
-                    class="flex flex-none items-center justify-center size-[32px] rounded-full"
-                    text_color={if there { theme::text() } else { theme::text_faint() }}
-                    when={(there && id == "play", |button| button.bg(theme::highlight()).text_color(theme::accent()))}
-                    when={(there, |button| button.cursor_pointer().hover(|style| style.bg(theme::white(0.09)).text_color(theme::text())))}
-                    onClick={move |_, _, cx| if there { actions::media(cx, action) }}
+                    class="flex flex-none items-center justify-center size-[32px] rounded-full cursor-pointer"
+                    text_color={theme::text()}
+                    when={(id == "play", |button| button.bg(theme::highlight()).text_color(theme::accent_ink()))}
+                    hover={|style| style.bg(theme::white(0.09)).text_color(theme::text())}
+                    onClick={move |_, _, cx| actions::media(cx, action)}
                 >
                     {glyph(symbol, px(20.))}
                 </div>
@@ -286,13 +304,62 @@ impl Home {
                         <div class="truncate" text_size={px(13.)} text_color={theme::text_dim()}>{artist}</div>
                     })}
                 </div>
-                <div class="flex flex-none items-center gap-[2px]">
-                    {press("skip_previous", "previous", "Previous")}
-                    {press(if is_playing { "pause" } else { "play_arrow" }, "play", "PlayPause")}
-                    {press("skip_next", "next", "Next")}
-                </div>
+                {...there.then(|| rsx! {
+                    <div class="flex flex-none items-center gap-[2px]">
+                        {press("skip_previous", "previous", "Previous")}
+                        {press(if is_playing { "pause" } else { "play_arrow" }, "play", "PlayPause")}
+                        {press("skip_next", "next", "Next")}
+                    </div>
+                })}
             </div>
         }
+    }
+}
+
+/// A small landscape between time and forecast. Three paths at the
+/// final size, no image decode, timer, wallpaper copy or additional feed.
+fn horizon(day: bool) -> impl IntoElement {
+    let light = if day { theme::alert() } else { theme::accent_ink() };
+    let tint = linear_gradient(150., linear_color_stop(theme::accent_tint(0.04), 0.), linear_color_stop(light.opacity(0.23), 1.));
+    rsx! {
+        <div class="absolute size-full" left={px(0.)} top={px(0.)} rounded_bl={theme::RADIUS} bg={tint}>
+            {...(!day).then(|| rsx! {
+                <div class="absolute size-full">
+                    {for (x, y, d) in [(25., 156., 2.), (62., 185., 1.5), (95., 143., 2.), (113., 175., 2.5), (155., 130., 1.5), (218., 151., 2.)] {
+                        <div class="absolute rounded-full" left={px(x)} top={px(y)} size={px(d)} bg={theme::white(0.60)} />
+                    }}
+                </div>
+            })}
+            <div class="absolute flex items-center justify-center size-[58px] rounded-full" left={px(148.)} top={px(134.)} bg={light.opacity(0.10)}>
+                <div class="flex items-center justify-center size-[44px] rounded-full" bg={light.opacity(0.14)}>
+                    <div class="size-[30px] rounded-full" bg={if day { light } else { theme::white(0.88) }} />
+                </div>
+            </div>
+            <canvas
+                class="absolute size-full"
+                prepaint={|_, _, _| ()}
+                paint={|bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+                    let at = |x: f32, y: f32| point(bounds.origin.x + bounds.size.width * x, bounds.origin.y + bounds.size.height * y);
+                    let bottom = at(0., 1.);
+                    for (left, high, low, right, shade) in [
+                        (0.50, 0.63, 0.35, 0.45, theme::accent_tint(0.24)),
+                        (0.44, 0.39, 0.70, 0.48, theme::black(0.23)),
+                        (0.56, 0.63, 0.43, 0.55, theme::black(0.43)),
+                    ] {
+                        let mut ridge = PathBuilder::fill();
+                        ridge.move_to(at(0., left));
+                        ridge.cubic_bezier_to(at(1., right), at(0.36, high), at(0.72, low));
+                        ridge.line_to(at(1., 1.));
+                        ridge.line_to(point(bottom.x + theme::RADIUS, bottom.y));
+                        ridge.curve_to(point(bottom.x, bottom.y - theme::RADIUS), bottom);
+                        ridge.close();
+                        if let Ok(path) = ridge.build() {
+                            window.paint_path(path, shade);
+                        }
+                    }
+                }}
+            />
+        </div>
     }
 }
 

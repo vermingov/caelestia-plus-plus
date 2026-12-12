@@ -171,7 +171,7 @@ impl Column {
         };
 
         let (dnd, quietening, clearing) = (feed.dnd, self.feeds.server.clone(), self.feeds.server.clone());
-        let aside = self.centre.aside.map_or(0., |aside| aside.value()) * ASIDE;
+        let aside = self.centre.aside.map_or(0., |aside| aside.value()) * crate::ease::travel(ASIDE);
         rsx! {
             <div
                 id="centre"

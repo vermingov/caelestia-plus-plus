@@ -8,9 +8,34 @@ use super::rows::{chosen_mark, figure, figure_text, group, leads, page, pick, pr
 use super::schema::{CLOCK_POSITION, Control, Item, Row, Section};
 use super::store::Source;
 use crate::theme;
-use crate::ui::controls::{segment, switch, warning};
+use crate::ui::controls::{segment, switch, transition, warning};
 use crate::ui::field::Field;
 use crate::ui::{gpu, rsx};
+
+/// The clock picker has the same left-to-right, top-to-bottom order
+/// as CLOCK_SPOTS. The visible label follows the stored choice.
+fn position(index: usize) -> (f32, f32) {
+    ((index % 3) as f32 * 42., (index / 3) as f32 * 24.)
+}
+
+#[derive(gpui::IntoElement)]
+struct ClockMarker(usize);
+
+impl gpui::RenderOnce for ClockMarker {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let (x, y) = position(self.0);
+        let x = transition("clock-x", x, window, cx);
+        let y = transition("clock-y", y, window, cx);
+        rsx! {
+            <div
+                class="absolute w-[24px] h-[12px] rounded-full"
+                left={px(13. + x)}
+                top={px(10. + y)}
+                bg={theme::accent()}
+            />
+        }
+    }
+}
 
 pub struct ListPage {
     reach: Reach,
@@ -193,22 +218,45 @@ impl ListPage {
             }
             Control::Choice { otherwise, options } => {
                 let chosen = store.get(at).and_then(|value| options.iter().position(|(_, pick)| pick.matches(value))).unwrap_or(otherwise);
-                // Three 96px cells with 3px gaps and padding fit beside the
-                // label even at the smallest supported window width.
-                let positions = at == CLOCK_POSITION;
+                if at == CLOCK_POSITION {
+                    return rsx! {
+                        <div base={row(setting.label, options[chosen].0, live)}>
+                            <div
+                                id="clock-position"
+                                class="relative flex-none w-[134px] h-[80px]"
+                                rounded={px(12.)}
+                                bg={theme::glass_well()}
+                                shadow={theme::edge(0.10)}
+                            >
+                                {for (option, (_, pick)) in options.iter().enumerate() {
+                                    <div
+                                        id={("choice", option)}
+                                        class="absolute flex items-center justify-center w-[42px] h-[24px]"
+                                        left={px(4. + position(option).0)}
+                                        top={px(4. + position(option).1)}
+                                        rounded={px(8.)}
+                                        when={(live, |cell| cell.cursor_pointer().hover(|style| style.bg(theme::white(0.11)))
+                                            .on_click(cx.listener(move |page, _, _, cx| page.set(at, pick.to_json(), cx))))}
+                                    >
+                                        <div class="size-[5px] rounded-full" bg={theme::white(0.48)} />
+                                    </div>
+                                }}
+                                {ClockMarker(chosen)}
+                            </div>
+                        </div>
+                    }.into_any_element();
+                }
                 rsx! {
-                    <div base={line} when={(positions, |row| row.flex_wrap())}>
+                    <div base={line}>
                         <div
                             class="flex flex-wrap justify-end items-center gap-[3px] p-[3px] min-w-[0px]"
                             rounded={px(10.)}
                             bg={theme::glass_well()}
-                            when={(positions, |grid| grid.flex_none().w(px(300.)))}
                         >
                             {for (option, (label, pick)) in options.iter().enumerate() {
                                 <div
                                     base={segment(*label, option == chosen, live)}
                                     id={("choice", index * 16 + option)}
-                                    when={(positions, |cell| cell.w(px(96.)).px(px(3.)))}
                                     when={(live, |chip| chip.on_click(cx.listener(move |page, _, _, cx| page.set(at, pick.to_json(), cx))))}
                                 />
                             }}
@@ -332,3 +380,19 @@ impl Render for ListPage {
     }
 }
 
+
+#[cfg(test)]
+mod position_tests {
+    use super::*;
+
+    #[test]
+    fn clock_slots_fill_three_rows_of_three() {
+        assert_eq!(position(0), (0., 0.));
+        assert_eq!(position(4), (42., 24.));
+        assert_eq!(position(8), (84., 48.));
+        for n in 0..9 {
+            let (x, y) = position(n);
+            assert!(4. + x + 42. <= 134. && 4. + y + 24. <= 80.);
+        }
+    }
+}

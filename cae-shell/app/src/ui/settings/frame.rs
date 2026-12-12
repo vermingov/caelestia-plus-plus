@@ -129,7 +129,7 @@ const TRAVEL: Duration = Duration::from_millis(210);
 const ARRIVE: Duration = Duration::from_millis(190);
 /// How far a page slides as it arrives, and from which side: forward comes
 /// from the right, back from the left.
-const SLIDE: f32 = 14.;
+const SLIDE: f32 = 8.;
 
 pub struct Frame {
     reach: Reach,
@@ -331,7 +331,7 @@ impl Frame {
                                     when={(root.page != *open, |row| row.hover(|style| style.bg(theme::white(0.065)).text_color(theme::text())))}
                                     onClick={cx.listener(|frame, _, window, cx| frame.show(root.page.clone(), window, cx))}
                                 >
-                                    {glyph(root.glyph, px(19.)).text_color(if root.page == *open { theme::accent() } else { theme::text_dim() })}
+                                    {glyph(root.glyph, px(19.)).text_color(if root.page == *open { theme::accent_ink() } else { theme::text_dim() })}
                                     <div class="min-w-[0px] truncate">{root.page.title()}</div>
                                 </div>
                             }}
@@ -356,16 +356,16 @@ impl Frame {
                     font_weight={FontWeight::SEMIBOLD}
                     onMouseDown={(MouseButton::Left, |_, window: &mut Window, _: &mut App| window.start_window_move())}
                 >
-                    {glyph("tune", px(22.)).text_color(theme::accent())}
+                    {glyph("tune", px(22.)).text_color(theme::accent_ink())}
                     {"Settings"}
                 </div>
                 <div
                     id="search-settings"
                     key_context="SettingsSearch"
                     class="flex flex-none items-center w-full h-[36px] gap-[8px] px-[10px] mb-[5px]"
-                    rounded={px(9.)}
-                    bg={theme::white(0.065)}
-                    shadow={if focused { theme::edge_in(theme::accent()) } else { theme::edge(0.075) }}
+                    rounded={px(10.)}
+                    bg={theme::black(0.16)}
+                    shadow={if focused { theme::edge_in(theme::accent_ink()) } else { theme::edge(0.15) }}
                     text_size={px(13.5)}
                     onMouseDown={(MouseButton::Left, cx.listener(|frame, _, window, cx| window.focus(&frame.search.focus_handle(cx), cx)))}
                     on_action={cx.listener(|frame, _: &NextMatch, _, cx| frame.move_match(1, cx))}
@@ -375,7 +375,7 @@ impl Frame {
                     {glyph("search", px(18.)).text_color(if focused { theme::accent() } else { theme::text_dim() })}
                     {self.search.clone()}
                     {...(!focused && self.found.is_none()).then(|| rsx! {
-                        <div class="flex-none" text_size={px(11.5)} text_color={theme::text_faint()}>{"Ctrl+F"}</div>
+                        <div class="flex-none">{crate::ui::controls::key("Ctrl+F")}</div>
                     })}
                     {...self.found.is_some().then(|| rsx! {
                         <div
@@ -414,13 +414,14 @@ impl Frame {
                                     hover={|style| style.bg(theme::white(0.10))}
                                     onClick={cx.listener(move |frame, _, window, cx| frame.open_match(index, window, cx))}
                                 >
-                                    {glyph(hit.glyph.unwrap_or("tune"), px(18.)).text_color(theme::accent())}
+                                    {glyph(hit.glyph.unwrap_or("tune"), px(18.)).text_color(theme::accent_ink())}
                                     <div class="flex flex-col flex-1 gap-[3px] min-w-[0px]">
                                         <div class="truncate" text_size={px(13.5)}>{hit.label.clone()}</div>
                                         {...(!hit.place.is_empty()).then(|| rsx! {
                                             <div class="truncate" text_size={px(11.5)} text_color={theme::text_dim()}>{hit.place.clone()}</div>
                                         })}
                                     </div>
+                                    {...(index == self.selected).then(|| glyph("keyboard_return", px(16.)).text_color(theme::accent_ink()))}
                                 </div>
                             }}
                         </div>
@@ -651,7 +652,7 @@ impl Render for Frame {
                         mb={FRAME}
                         track_scroll={&self.scroll}
                         opacity={arrived}
-                        ml={px((1. - arrived) * SLIDE * self.arrives_from)}
+                        ml={px(crate::ease::travel((1. - arrived) * SLIDE * self.arrives_from))}
                     >
                         {...failure.map(|failure| rsx! { <div class="flex-none pb-[14px]" max_w={super::rows::COLUMN}>{warning(failure)}</div> })}
                         {self.view.clone()}

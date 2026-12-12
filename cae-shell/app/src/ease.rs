@@ -5,6 +5,25 @@
 //! solved rather than approximated, so a marker that slid a certain way in the
 //! webview slides that way here.
 
+// GPUI renders on one thread. The existing settings feed updates this
+// once per change, so individual controls never need a watcher or timer.
+thread_local! {
+    static REDUCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_reduced(value: bool) -> bool {
+    REDUCED.replace(value) != value
+}
+
+pub fn reduced() -> bool {
+    REDUCED.get()
+}
+
+/// Keep the fade when a surface would otherwise travel across the desktop.
+pub fn travel(distance: f32) -> f32 {
+    if reduced() { 0. } else { distance }
+}
+
 /// A CSS `cubic-bezier(x1, y1, x2, y2)`, as a function from progress in time
 /// to progress in space.
 pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32) -> impl Fn(f32) -> f32 {
@@ -112,6 +131,12 @@ impl Tween {
     /// Heads for `to` from wherever it has got to, which is what makes
     /// changing its mind mid-way a bend rather than a jump.
     pub fn go(&mut self, to: f32, length: std::time::Duration, curve: Curve) {
+        // Position and size changes settle immediately in reduced motion.
+        // Opacity and the lifetimes of closing windows remain independent.
+        if curve == Curve::Settle && reduced() {
+            self.jump(to);
+            return;
+        }
         *self = Tween { from: self.value(), to, started: std::time::Instant::now(), length, curve };
     }
 
@@ -124,6 +149,21 @@ impl Tween {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reduced_motion_settles_movement_but_allows_a_fade() {
+        let mut tween = Tween::still(0.);
+        assert!(set_reduced(true));
+        assert!(!set_reduced(true));
+        assert_eq!(travel(18.), 0.);
+        tween.go(1., std::time::Duration::from_secs(5), Curve::Settle);
+        assert!(tween.done());
+        assert_eq!(tween.value(), 1.);
+        tween.go(0., std::time::Duration::from_secs(5), Curve::In);
+        assert!(!tween.done());
+        assert!(set_reduced(false));
+        assert_eq!(travel(18.), 18.);
+    }
 
     #[test]
     fn a_tween_at_rest_is_where_it_was_put_and_wants_no_frames() {

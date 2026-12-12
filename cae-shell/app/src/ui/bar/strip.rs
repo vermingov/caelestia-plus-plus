@@ -124,7 +124,7 @@ impl Strip {
         self.changed(cx);
     }
 
-    fn entry(&mut self, name: &str, cx: &App) -> Option<AnyElement> {
+    fn entry(&mut self, name: &str, window: &mut Window, cx: &App) -> Option<AnyElement> {
         let hypr = &self.feeds.hypr.read(cx).value;
         let settings = &self.feeds.settings.read(cx).value;
         let system = &self.feeds.system.read(cx).value;
@@ -144,7 +144,7 @@ impl Strip {
                 let own = settings.workspaces.per_monitor && known;
                 let shown: Vec<_> =
                     hypr.workspaces.iter().filter(|w| !own || w.monitor == self.output).collect();
-                workspaces::row(&shown, &settings.workspaces, &mut self.marker).into_any_element()
+                workspaces::row(&shown, &settings.workspaces, &mut self.marker, window).into_any_element()
             }
             "specials" => specials(&hypr.specials)?,
             "activeWindow" => active_window(&hypr.active, &self.hover),
@@ -192,7 +192,7 @@ impl Render for Strip {
         self.readings = self.visible_readings(cx);
         self.icons.refresh(&self.feeds, window, cx);
         let entries = &self.feeds.settings.read(cx).value.layout.entries;
-        let row: Vec<AnyElement> = entries.iter().filter_map(|name| self.entry(name, cx)).collect();
+        let row: Vec<AnyElement> = entries.iter().filter_map(|name| self.entry(name, window, cx)).collect();
 
         rsx! {
             <div

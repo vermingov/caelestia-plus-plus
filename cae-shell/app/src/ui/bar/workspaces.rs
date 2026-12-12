@@ -2,11 +2,11 @@
 //! rather than a filled box that jumps from one to the next. The thing that
 //! moves should look like one thing moving.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cae_core::{hypr, logo};
 use gpui::{
-    Animation, AnimationExt, App, ElementId, FontWeight, IntoElement, ScrollWheelEvent, Styled, Window, div,
+    App, FontWeight, IntoElement, ScrollWheelEvent, Styled, Window, div,
     prelude::*, px,
 };
 
@@ -21,26 +21,49 @@ const PITCH: f32 = 24.;
 /// The track's own padding, which is where the first pip starts.
 const INSET: f32 = 3.;
 
-/// Where the marker was, where it is going, and which journey this is.
-///
-/// The journey number names the animation, so a change of destination is a
-/// new animation from wherever the last one was heading rather than the old
-/// one carrying on to a place nobody is looking at any more.
-#[derive(Clone, Copy, Default, PartialEq)]
+const TRAVEL: Duration = Duration::from_millis(210);
+
+/// The marker can be stretched across several slots when another
+/// workspace is requested. Start the next move at both visible edges.
+#[derive(Default)]
 pub struct Marker {
-    from: usize,
-    to: usize,
-    journey: usize,
+    slot: Option<usize>,
+    edges: (f32, f32),
+    flight: Option<Flight>,
+}
+
+struct Flight {
+    start: Instant,
+    from: (f32, f32),
 }
 
 impl Marker {
-    /// Points the marker at a pip, starting a journey if that is news.
-    fn aim(&mut self, slot: usize) {
-        if slot != self.to {
-            self.from = self.to;
-            self.to = slot;
-            self.journey += 1;
+    fn step(&mut self, slot: usize, trail: bool, reduced: bool, now: Instant) {
+        let target = INSET + slot as f32 * PITCH;
+        if reduced || self.slot.is_none() {
+            self.flight = None;
+        } else if self.slot != Some(slot) {
+            self.flight = Some(Flight { start: now, from: self.edges });
         }
+        self.slot = Some(slot);
+        if let Some(flight) = &self.flight {
+            let time = now.saturating_duration_since(flight.start);
+            if time < TRAVEL {
+                let t = time.as_secs_f32() / TRAVEL.as_secs_f32();
+                let (left, right) = flight.from;
+                let settle = ease::settle();
+                let front = settle((t * 1.3).min(1.));
+                let back = if trail { settle(((t - 0.12) / 0.88).max(0.)) } else { front };
+                // Move both sides together when contracting around an
+                // intermediate slot, so the edges can never cross.
+                let a = if target > right - PIP { back } else { front };
+                let b = if target < left { back } else { front };
+                self.edges = (left + (target - left) * a, right + (target + PIP - right) * b);
+                return;
+            }
+        }
+        self.flight = None;
+        self.edges = (target, target + PIP);
     }
 }
 
@@ -87,9 +110,13 @@ fn pips(workspaces: &[&hypr::Workspace], options: &logo::BarConfig) -> (Vec<Pip>
     (pips, (focused - 1 - offset).max(0) as usize)
 }
 
-pub fn row(workspaces: &[&hypr::Workspace], options: &logo::BarConfig, marker: &mut Marker) -> impl IntoElement + use<> {
+pub fn row(workspaces: &[&hypr::Workspace], options: &logo::BarConfig, marker: &mut Marker, window: &mut Window) -> impl IntoElement + use<> {
     let (pips, focused) = pips(workspaces, options);
-    marker.aim(focused);
+    marker.step(focused, options.active_trail, ease::reduced(), Instant::now());
+    if marker.flight.is_some() {
+        window.request_animation_frame();
+    }
+    let (left, right) = marker.edges;
 
     // The run of workspaces that have something on them: it says which part
     // of the row is in use without marking each one.
@@ -125,7 +152,7 @@ pub fn row(workspaces: &[&hypr::Workspace], options: &logo::BarConfig, marker: &
             }}
         >
             {...occupied_run}
-            {travelling(*marker, options.active_trail)}
+            <div class="absolute h-[20px]" top={px(3.)} left={px(left)} w={px(right - left)} rounded={px(6.)} bg={theme::accent()} />
             {for pip in pips {
                 {number(pip, show_windows)}
             }}
@@ -173,35 +200,6 @@ fn number(pip: Pip, show_windows: bool) -> impl IntoElement {
     }
 }
 
-/// The marker on its way from one pip to another.
-///
-/// While it travels it stretches to cover the ground between where it was and
-/// where it is going, then settles: the edge in front runs ahead and the one
-/// behind catches up. Without that, a jump between distant workspaces reads as
-/// a teleport.
-fn travelling(marker: Marker, trail: bool) -> impl IntoElement {
-    let edge = |slot: usize| INSET + slot as f32 * PITCH;
-    let (from, to) = (edge(marker.from), edge(marker.to));
-
-    let marker_shape = rsx! { <div class="absolute h-[20px]" top={px(3.)} rounded={px(6.)} bg={theme::accent()} /> };
-
-    marker_shape.with_animation(
-        ElementId::NamedInteger("workspace-marker".into(), marker.journey as u64),
-        Animation::new(Duration::from_millis(260)),
-        move |marker, progress| {
-            let settle = ease::settle();
-            let leading = settle((progress * 1.5).min(1.));
-            let trailing = if trail { settle(((progress - 0.2) / 0.8).max(0.)) } else { leading };
-
-            // Moving right, the right edge leads; moving left, the left one.
-            let (left, right) = if to >= from { (trailing, leading) } else { (leading, trailing) };
-            let left_edge = from + (to - from) * left;
-            let right_edge = from + PIP + (to - from) * right;
-            marker.left(px(left_edge)).w(px(right_edge - left_edge))
-        },
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,8 +216,29 @@ mod tests {
         assert_eq!(shown[0].windows, 2);
 
         let mut marker = Marker::default();
-        marker.aim(slot);
-        marker.aim(slot);
-        assert_eq!((marker.from, marker.to, marker.journey), (0, 3, 1));
+        marker.step(slot, true, false, Instant::now());
+        assert_eq!(marker.edges.0, INSET + 3. * PITCH);
+        assert!(marker.flight.is_none());
+    }
+
+    #[test]
+    fn reversing_keeps_both_visible_edges_and_stops_at_the_new_slot() {
+        let mut marker = Marker::default();
+        let start = Instant::now();
+        marker.step(0, true, false, start);
+        marker.step(4, true, false, start);
+        let turn = start + Duration::from_millis(47);
+        marker.step(4, true, false, turn);
+        let before = marker.edges;
+        assert!(before.1 - before.0 > PIP);
+        marker.step(0, true, false, turn);
+        assert!((marker.edges.0 - before.0).abs() < 0.001);
+        assert!((marker.edges.1 - before.1).abs() < 0.001);
+        marker.step(0, true, false, turn + TRAVEL);
+        assert!(marker.flight.is_none());
+        assert_eq!(marker.edges, (INSET, INSET + PIP));
+        marker.step(4, true, true, turn + TRAVEL);
+        assert!(marker.flight.is_none());
+        assert_eq!(marker.edges.0, INSET + 4. * PITCH);
     }
 }

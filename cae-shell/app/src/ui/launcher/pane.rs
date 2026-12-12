@@ -16,7 +16,7 @@ use super::{Index, Launchers};
 use crate::ui::field::{self, Field, FieldEvent};
 use crate::ui::glyph::glyph;
 use crate::ui::pictures::Pictures;
-use crate::ui::{pointer, rsx};
+use crate::ui::{controls::key, pointer, rsx};
 use crate::ease::{Curve, Tween};
 use crate::theme;
 
@@ -53,7 +53,7 @@ const PAD: Pixels = px(20.);
 const TILE_GAP: Pixels = px(10.);
 
 const RESIZE: Duration = Duration::from_millis(190);
-const TRAVEL: Duration = Duration::from_millis(210);
+const TRAVEL: Duration = Duration::from_millis(120);
 /// The calculator is another program, so it waits for a pause in the typing
 /// rather than being started once a character.
 const CALCULATOR_PAUSE: Duration = Duration::from_millis(90);
@@ -439,7 +439,9 @@ impl Render for Pane {
                     h={ROW}
                     rounded={px(12.)}
                     bg={theme::highlight()}
-                />
+                >
+                    <div class="absolute w-[3px] h-[20px] rounded-full" top={(ROW - px(20.)) / 2.} left={px(0.)} bg={theme::accent()} />
+                </div>
             };
 
             rsx! {
@@ -486,14 +488,14 @@ impl Render for Pane {
                 shadow={theme::pane_shadows()}
                 text_color={theme::text()}
             >
-                <div class="flex flex-none items-center gap-[12px]" h={SEARCH} px={PAD} text_size={px(17.)}>
-                    {glyph("search", px(22.)).text_color(theme::accent())}
+                <div class="flex flex-none items-center gap-[12px]" rounded_t={px(22.)} bg={theme::black(0.12)} h={SEARCH} px={PAD} text_size={px(17.)}>
+                    {glyph("search", px(22.)).text_color(theme::accent_ink())}
                     {self.field.clone()}
                     // What Tab would do, named rather than guessed at.
                     {...self.completion(cx).map(|_| rsx! {
                         <div class="flex flex-none items-center gap-[7px]" text_size={px(12.)} text_color={theme::text_faint()}>
                             {"Autocomplete"}
-                            {rows::key("Tab")}
+                            {key("Tab")}
                         </div>
                     })}
                 </div>
@@ -511,18 +513,27 @@ impl Render for Pane {
                     {if calculated {
                         rsx! {
                             <div class="flex items-center gap-[4px]">
-                                {rows::key("Ctrl")}
-                                {rows::key("↵")}
+                                {key("Ctrl")}
+                                {key("↵")}
                                 <div class="pl-[4px]">{"to open in a calculator"}</div>
                             </div>
                         }
                     } else {
                         rsx! { <div class="flex items-center">{tally}</div> }
                     }}
-                    <div class="flex items-center gap-[8px]" text_color={theme::text_dim()}>
-                        {SharedString::from(self.found.action.clone())}
-                        {rows::key("↵")}
-                    </div>
+                    {...(count > 0).then(|| rsx! {
+                        <div class="flex items-center gap-[7px]" text_color={theme::text_dim()}>
+                            {...(count > 1 && !calculated && pane_width(screen, strip) >= px(480.)).then(|| rsx! {
+                                <div class="flex items-center gap-[4px] pr-[10px]">
+                                    {key("↑")}
+                                    {key("↓")}
+                                    <div class="pl-[3px]">{"Navigate"}</div>
+                                </div>
+                            })}
+                            {key("↵")}
+                            {SharedString::from(self.found.action.clone())}
+                        </div>
+                    })}
                 </div>
             </div>
         };

@@ -186,15 +186,20 @@ impl Look {
 fn active_colours() -> gpui::Div {
     let swatches = [
         theme::accent(),
-        theme::coloured("secondary", 0),
+        theme::coloured("secondary", 0xe7bab6ff),
         theme::alert(),
-        theme::coloured("error", 0),
-        theme::coloured("surface", 0),
+        theme::coloured("error", 0xff6879ff),
+        theme::coloured("surface", 0x191415ff),
     ];
     rsx! {
-        <div class="flex flex-none items-center gap-[5px]">
-            {for colour in swatches.into_iter().filter(|colour| colour.a > 0.) {
-                <div class="flex-1 h-[18px]" rounded={px(5.)} bg={colour} />
+        <div class="flex flex-none items-center h-[24px]">
+            {for (index, colour) in swatches.into_iter().enumerate() {
+                <div
+                    class="flex-1 h-full"
+                    when={(index == 0, |swatch| swatch.flex_none().w(gpui::relative(0.32)).rounded_l(px(8.)))}
+                    when={(index == swatches.len() - 1, |swatch| swatch.rounded_r(px(8.)))}
+                    bg={colour}
+                />
             }}
         </div>
     }
@@ -238,7 +243,7 @@ impl Render for Look {
                                 {"Wallpaper"}
                             </div>
                             <div class="flex items-center gap-[6px]">
-                                <div class="flex-1 min-w-[0px] truncate" text_size={px(16.)} font_weight={FontWeight::MEDIUM}>{name}</div>
+                                <div class="flex-1 min-w-[0px] truncate" text_size={px(18.)} font_weight={FontWeight::SEMIBOLD}>{name}</div>
                                 {glyph("chevron_right", px(18.))}
                             </div>
                         </div>
@@ -247,18 +252,18 @@ impl Render for Look {
                     <div class="flex flex-col flex-1 min-w-[0px] px-[18px]" h={height} rounded={ROUNDED} bg={theme::settings_group()}>
                         <div
                             id="colours"
-                            class="flex flex-col flex-1 justify-center gap-[7px] cursor-pointer mx-[-12px] px-[12px] my-[5px]"
+                            class="flex flex-col flex-1 justify-center gap-[9px] cursor-pointer mx-[-12px] px-[12px] my-[5px]"
                             rounded={px(10.)}
                             hover={|style| style.bg(theme::white(0.05))}
                             onClick={move |_, window, cx| to_colours.go(Page::Colours, window, cx)}
                         >
                             <div class="flex items-center gap-[7px]" text_size={px(13.)} text_color={theme::text_dim()}>
-                                {glyph("palette", px(17.)).text_color(theme::accent())}
+                                {glyph("palette", px(17.)).text_color(theme::accent_ink())}
                                 <div class="flex-1">{"Colour scheme"}</div>
                                 {glyph("chevron_right", px(18.))}
                             </div>
                             <div class="flex flex-col gap-[2px] min-w-[0px]">
-                                <div class="truncate" text_size={px(16.)} font_weight={FontWeight::MEDIUM}>{scheme_name(&self.set.name, &self.set.flavour)}</div>
+                                <div class="truncate" text_size={px(18.)} font_weight={FontWeight::SEMIBOLD}>{scheme_name(&self.set.name, &self.set.flavour)}</div>
                                 {...(!self.set.variant.is_empty()).then(|| rsx! {
                                     <div class="truncate" text_size={px(13.)} text_color={theme::text_dim()}>
                                         {SharedString::from(variant_name(&self.set.variant))}
@@ -274,7 +279,7 @@ impl Render for Look {
                             class="flex flex-none items-center gap-[8px] h-[44px] my-[5px]"
                             onClick={cx.listener(move |look, _, _, cx| look.set_dark(!dark, cx))}
                         >
-                            {glyph(if dark { "dark_mode" } else { "light_mode" }, px(18.)).text_color(theme::accent())}
+                            {glyph(if dark { "dark_mode" } else { "light_mode" }, px(18.)).text_color(theme::accent_ink())}
                             <div class="flex-1" text_size={px(14.)}>{"Dark theme"}</div>
                             {switch(dark)}
                         </div>

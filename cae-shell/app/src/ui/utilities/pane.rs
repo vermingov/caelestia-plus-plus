@@ -16,7 +16,7 @@ use crate::ui::{pointer, rsx};
 const WIDTH: Pixels = px(430.);
 /// As tall as the cards make it, and never taller than this: the surface has
 /// to be made before they are laid out, and what is not the pane is nothing.
-const TALLEST: Pixels = px(452.);
+const TALLEST: Pixels = px(478.);
 /// How far it stands off the edges of the screen, which is how far the bar
 /// does.
 const FLOAT: Pixels = px(12.);
@@ -24,10 +24,10 @@ const FLOAT: Pixels = px(12.);
 const TRAVEL: f32 = 18.;
 /// The float, the pane, and 48 above and to the left for the shadow it
 /// casts. In numbers, because pixels cannot be added up in a constant.
-pub const SURFACE: Size<Pixels> = Size { width: px(48. + 430. + 12.), height: px(48. + 452. + 12.) };
+pub const SURFACE: Size<Pixels> = Size { width: px(48. + 430. + 12.), height: px(48. + 478. + 12.) };
 
-const ENTER: Duration = Duration::from_millis(260);
-const LEAVE: Duration = Duration::from_millis(170);
+const ENTER: Duration = Duration::from_millis(200);
+const LEAVE: Duration = Duration::from_millis(140);
 /// Crossing from one thing in it to another takes the pointer off both for a
 /// moment, and that must not count as leaving.
 const GRACE: Duration = Duration::from_millis(260);
@@ -136,7 +136,7 @@ impl Render for Pane {
                         w={WIDTH}
                         max_h={TALLEST}
                         opacity={shown}
-                        mt={px(TRAVEL * (1. - shown))}
+                        mt={px(crate::ease::travel(TRAVEL * (1. - shown)))}
                         mb={FLOAT}
                         rounded={px(25.)}
                         bg={theme::pane()}

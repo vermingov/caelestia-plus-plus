@@ -342,6 +342,7 @@ mod tests {
         let mut layout = logo::Layout {
             entries: vec!["sysStats".into()],
             glass: logo::Glass::Balanced,
+            reduce_motion: false,
             stats: logo::Stats::default(),
             status: logo::Status::default(),
         };

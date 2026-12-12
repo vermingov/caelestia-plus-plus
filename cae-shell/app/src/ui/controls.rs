@@ -7,6 +7,7 @@
 
 use gpui::{Div, FontWeight, Hsla, IntoElement, SharedString, Styled, div, prelude::*, px, relative, rgba};
 
+use crate::ease::{Curve, Tween};
 use crate::theme;
 use crate::ui::glyph::glyph;
 use crate::ui::rsx;
@@ -28,7 +29,7 @@ pub fn meter_in(percent: f64, fill: Hsla) -> impl IntoElement {
 /// A small pill that is pressed: filled when it is on, or when it is the
 /// thing to press.
 pub fn chip(label: impl Into<SharedString>, lit: bool) -> Div {
-    let (fill, ink) = if lit { (theme::accent_tint(0.18), theme::accent()) } else { (theme::white(0.07), theme::text_dim()) };
+    let (fill, ink) = if lit { (theme::accent_tint(0.18), theme::accent_ink()) } else { (theme::white(0.07), theme::text_dim()) };
     rsx! {
         <div
             class="flex flex-none items-center h-[24px] px-[10px] font-medium cursor-pointer"
@@ -154,23 +155,93 @@ pub fn warning(text: impl Into<SharedString>) -> impl IntoElement {
     }
 }
 
-/// The thumb changes sides and uses a check or cross to convey the
-/// state even when the scheme colours are hard to distinguish.
-pub fn switch(on: bool) -> impl IntoElement {
+/// A shared shape for keyboard hints in Settings and the launcher.
+pub fn key(name: &'static str) -> impl IntoElement {
     rsx! {
         <div
-            class="relative flex-none w-[42px] h-[24px] rounded-full"
-            bg={if on { theme::accent() } else { theme::white(0.19) }}
+            class="flex flex-none items-center justify-center min-w-[20px] h-[20px] px-[5px]"
+            rounded={px(5.)}
+            bg={theme::white(0.075)}
+            text_size={px(11.)}
+            text_color={theme::text_dim()}
         >
-            <div
-                class="absolute flex items-center justify-center size-[18px] rounded-full"
-                top={px(3.)}
-                left={px(if on { 21. } else { 3. })}
-                bg={if on { theme::on_accent() } else { theme::white(0.8) }}
-                text_color={if on { theme::accent() } else { rgba(0x15171dff).into() }}
-            >
-                {glyph(if on { "check" } else { "close" }, px(13.))}
-            </div>
+            {name}
         </div>
+    }
+}
+
+/// Each control lives under its row's element ID. GPUI discards that
+/// element's state when the row disappears, including on page changes.
+pub(super) fn transition(
+    key: impl Into<gpui::ElementId>, target: f32, window: &mut gpui::Window, cx: &mut gpui::App,
+) -> f32 {
+    let state = window.use_keyed_state(key, cx, |_, _| std::cell::Cell::new(Tween::still(target)));
+    let state = state.read(cx);
+    let mut slide = state.get();
+    if crate::ease::reduced() {
+        slide.jump(target);
+        state.set(slide);
+    } else if slide.target() != target {
+        slide.go(target, std::time::Duration::from_millis(150), Curve::Settle);
+        state.set(slide);
+    }
+    if !slide.done() {
+        window.request_animation_frame();
+    }
+    slide.value()
+}
+
+/// Keep both endpoints exact, particularly the translucent off state.
+pub(super) fn mix(off: Hsla, on: Hsla, at: f32) -> Hsla {
+    if at <= 0. { return off; }
+    if at >= 1. { return on; }
+    let (a, b) = (gpui::Rgba::from(off), gpui::Rgba::from(on));
+    let lerp = |a: f32, b: f32| a + (b - a) * at;
+    gpui::Rgba { r: lerp(a.r, b.r), g: lerp(a.g, b.g), b: lerp(a.b, b.b), a: lerp(a.a, b.a) }.into()
+}
+
+#[derive(gpui::IntoElement)]
+struct Switch(bool);
+
+pub fn switch(on: bool) -> impl IntoElement {
+    Switch(on)
+}
+
+impl gpui::RenderOnce for Switch {
+    fn render(self, window: &mut gpui::Window, cx: &mut gpui::App) -> impl IntoElement {
+        let at = transition("switch-thumb", if self.0 { 1. } else { 0. }, window, cx);
+        let checked = at >= 0.5;
+        let accent = theme::accent();
+        rsx! {
+            <div
+                class="relative flex-none w-[42px] h-[24px] rounded-full"
+                bg={mix(theme::white(0.19), accent, at)}
+            >
+                <div
+                    class="absolute flex items-center justify-center size-[18px] rounded-full"
+                    top={px(3.)}
+                    left={px(3. + 18. * at)}
+                    bg={if checked { theme::on_accent() } else { theme::white(0.86) }}
+                    text_color={if checked { accent } else { rgba(0x15171dff).into() }}
+                >
+                    {glyph(if checked { "check" } else { "close" }, px(13.))}
+                </div>
+            </div>
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_colour_keeps_exact_endpoints_and_blends_alpha() {
+        let (off, on) = (theme::white(0.2), theme::black(1.));
+        assert_eq!(mix(off, on, 0.), off);
+        assert_eq!(mix(off, on, 1.), on);
+        let middle = mix(off, on, 0.5);
+        assert!((middle.a - 0.6).abs() < 0.0001);
+        assert!((middle.l - 0.5).abs() < 0.0001);
     }
 }

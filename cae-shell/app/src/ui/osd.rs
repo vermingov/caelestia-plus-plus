@@ -553,7 +553,7 @@ impl Render for Pane {
                         class="flex flex-none items-center justify-center h-full"
                         w={width}
                         opacity={shown}
-                        ml={px(TRAVEL * (1. - shown))}
+                        ml={px(crate::ease::travel(TRAVEL * (1. - shown)))}
                         rounded={px(20.)}
                         bg={theme::pane()}
                         shadow={theme::compact_pane_shadows()}

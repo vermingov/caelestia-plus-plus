@@ -216,7 +216,7 @@ impl Render for Menu {
                 occlude
                 w={WIDTH}
                 opacity={shown}
-                mr={px(18. - 14. * (1. - shown))}
+                mr={px(18. - crate::ease::travel(14. * (1. - shown)))}
                 rounded={px(20.)}
                 bg={theme::pane()}
                 shadow={theme::pane_shadows()}
